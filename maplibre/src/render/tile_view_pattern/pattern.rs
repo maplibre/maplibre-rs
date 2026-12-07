@@ -2,6 +2,7 @@ use std::{collections::HashSet, marker::PhantomData};
 
 use crate::{
     coords::{ViewRegion, Zoom},
+    projection::renderer_data::tile_mercator_coordinates,
     render::{
         camera::ViewProjection,
         resource::{BackingBufferDescriptor, Queue},
@@ -17,6 +18,8 @@ use crate::{
 // when completely zoomed out.
 pub const DEFAULT_TILE_VIEW_PATTERN_SIZE: wgpu::BufferAddress = 512;
 pub const CHILDREN_SEARCH_DEPTH: usize = 4;
+/// How many zoom levels down a complete set of finer tiles is preferred over a coarser parent.
+pub const COMPLETE_CHILDREN_SEARCH_DEPTH: usize = 2;
 
 #[derive(Debug)]
 struct BackingBuffer<B> {
@@ -36,7 +39,19 @@ impl<B> BackingBuffer<B> {
 pub struct TileViewPattern<Q, B> {
     view_tiles: Vec<ViewTile>,
     view_tiles_buffer: BackingBuffer<B>,
+    /// Metadata entries written by the last `upload_pattern`; extra entries follow them.
+    uploaded: u64,
     phantom_q: PhantomData<Q>,
+}
+
+/// The metadata buffer cannot hold every requested entry.
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("tile metadata buffer holds {capacity} entries, {requested} were requested")]
+pub struct TileMetadataOverflow {
+    /// Entries the buffer can hold.
+    pub capacity: u64,
+    /// Entries needed this frame.
+    pub requested: u64,
 }
 
 impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
@@ -47,8 +62,47 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 view_tiles_buffer.buffer,
                 view_tiles_buffer.inner_size,
             ),
+            uploaded: 0,
             phantom_q: Default::default(),
         }
+    }
+
+    /// Appends metadata entries after this frame's view tiles and returns their buffer ranges.
+    ///
+    /// Drape draws use these entries to place source shapes inside a tile texture instead of on
+    /// the screen; call after [`Self::upload_pattern`] so the view entries stay intact.
+    /// Number of extra metadata entries that still fit behind the uploaded pattern.
+    pub fn remaining_metadata_capacity(&self) -> usize {
+        let capacity = self.view_tiles_buffer.inner_size / size_of::<ShaderTileMetadata>() as u64;
+        capacity.saturating_sub(self.uploaded) as usize
+    }
+
+    pub fn upload_extra_metadata(
+        &mut self,
+        queue: &Q,
+        entries: &[ShaderTileMetadata],
+    ) -> Result<Vec<std::ops::Range<wgpu::BufferAddress>>, TileMetadataOverflow> {
+        const STRIDE: u64 = size_of::<ShaderTileMetadata>() as u64;
+        let capacity = self.view_tiles_buffer.inner_size / STRIDE;
+        let requested = self.uploaded + entries.len() as u64;
+        if requested > capacity {
+            return Err(TileMetadataOverflow {
+                capacity,
+                requested,
+            });
+        }
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let offset = self.uploaded * STRIDE;
+        queue.write_buffer(
+            &self.view_tiles_buffer.inner,
+            offset,
+            bytemuck::cast_slice(entries),
+        );
+        Ok((0..entries.len() as u64)
+            .map(|index| offset + index * STRIDE..offset + (index + 1) * STRIDE)
+            .collect())
     }
 
     #[tracing::instrument(skip_all)]
@@ -71,6 +125,15 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
             let source_shapes = {
                 if container.has_tile(coords, world) {
                     SourceShapes::SourceEqTarget(TileShape::new(coords, zoom))
+                } else if let Some(children_coords) =
+                    container.get_complete_children(coords, world, COMPLETE_CHILDREN_SEARCH_DEPTH)
+                {
+                    SourceShapes::Children(
+                        children_coords
+                            .iter()
+                            .map(|child_coord| TileShape::new(*child_coord, zoom))
+                            .collect(),
+                    )
                 } else if let Some(parent_coords) = container.get_available_parent(coords, world) {
                     log::debug!("Could not find data at {coords}. Falling back to {parent_coords}");
 
@@ -133,9 +196,20 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
         viewport_width: f32,
         viewport_height: f32,
     ) {
+        let capacity = (self.view_tiles_buffer.inner_size
+            / std::mem::size_of::<ShaderTileMetadata>() as wgpu::BufferAddress)
+            as usize;
         let mut buffer = Vec::with_capacity(self.view_tiles.len());
+        let mut skipped = 0_usize;
 
         let mut add_to_buffer = |shape: &mut TileShape| {
+            if buffer.len() >= capacity {
+                // A pitched view falling back to many small child tiles can exceed the
+                // buffer; shapes past the end stay unrendered until their own tiles load.
+                shape.clear_buffer_range();
+                skipped += 1;
+                return;
+            }
             shape.set_buffer_range(buffer.len() as u64);
             // TODO: Name `ShaderTileMetadata` is unfortunate here, because for raster rendering it actually is a layer
             let transform = view_proj
@@ -149,6 +223,13 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 zoom_factor: shape.zoom_factor as f32,
                 viewport_width,
                 viewport_height,
+                tile_mercator_coords: tile_mercator_coordinates(
+                    shape
+                        .coords()
+                        .into_tile(crate::style::source::TileAddressingScheme::XYZ),
+                )
+                .into(),
+                clip_antimeridian: u32::from(u8::from(shape.coords().z) == 0),
             });
         };
 
@@ -167,12 +248,15 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
             }
         }
 
-        let raw_buffer = bytemuck::cast_slice(buffer.as_slice());
-        if raw_buffer.len() as wgpu::BufferAddress > self.view_tiles_buffer.inner_size {
-            /* TODO: We need to avoid this case by either choosing a proper size
-            TODO: (DEFAULT_TILE_VIEW_PATTERN_SIZE), or resizing the buffer */
-            panic!("Buffer is too small to store the tile pattern!");
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                capacity,
+                "tile pattern exceeds its buffer; distant shapes are skipped this frame"
+            );
         }
+        self.uploaded = buffer.len() as u64;
+        let raw_buffer = bytemuck::cast_slice(buffer.as_slice());
         queue.write_buffer(&self.view_tiles_buffer.inner, 0, raw_buffer);
     }
 }

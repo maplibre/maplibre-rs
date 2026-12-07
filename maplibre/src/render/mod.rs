@@ -60,9 +60,11 @@ pub mod builder;
 pub mod camera;
 pub mod error;
 pub mod eventually;
+pub mod projection;
 pub mod render_commands;
 pub mod render_phase;
 pub mod settings;
+pub mod tile_mesh;
 pub mod tile_view_pattern;
 pub mod view_state;
 
@@ -193,6 +195,7 @@ impl Renderer {
         )
         .await?;
 
+        let settings = settings.with_float_depth_if_supported(device.features());
         let surface = Surface::from_surface(surface, &adapter, window, &settings);
 
         match surface.head() {
@@ -238,6 +241,7 @@ impl Renderer {
         )
         .await?;
 
+        let settings = settings.with_float_depth_if_supported(device.features());
         let surface = Surface::from_image(&device, window, &settings);
 
         Ok(Self {
@@ -539,7 +543,7 @@ pub mod main_graph {
 }
 
 /// Labels for the "draw" graph
-mod draw_graph {
+pub mod draw_graph {
     pub const NAME: &str = "draw";
     // Labels for input nodes
     pub mod input {}
@@ -610,6 +614,8 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
         resources.init::<RenderPhase<TranslucentItem>>();
         // tile_view_pattern:
         resources.insert(Eventually::<WgpuTileViewPattern>::Uninitialized);
+        resources.insert(Eventually::<projection::ProjectionGpuResources>::Uninitialized);
+        resources.init::<tile_mesh::GlobeTileMeshCache>();
         resources.init::<ViewTileSources>();
         // masks
         resources.insert(Eventually::<MaskPipeline>::Uninitialized);
