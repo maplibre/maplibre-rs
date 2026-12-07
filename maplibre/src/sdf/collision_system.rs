@@ -1,236 +1,414 @@
+//! Places elevated text and icons on discrete placement epochs, interpolating fades on the GPU.
 use std::borrow::Cow;
 
-use cgmath::{Matrix3, Vector3};
+pub use controller::PlacementConfig;
+use controller::{PlacementController, PlacementTriggers};
+use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(test)]
+use signatures::obstructed_grid;
+use signatures::{
+    content_signature, has_symbol_depth_occluders, terrain_signature, visible_layers, VisibleLayer,
+};
 
+#[cfg(test)]
+use super::placement::canonical_tile;
 use crate::{
     context::MapContext,
-    coords::{EXTENT, TILE_SIZE},
-    euclid::Point2D,
-    legacy::{
-        buckets::symbol_bucket::PlacedSymbol,
-        collision_feature::{CollisionBox, CollisionFeature},
-        collision_index::CollisionIndex,
-        geometry::feature_index::{IndexedSubfeature, RefIndexedSubfeature},
-        geometry_tile_data::GeometryCoordinates,
-        MapMode,
-    },
+    coords::WorldTileCoords,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        shaders::SDFShaderFeatureMetadata,
-        tile_view_pattern::WgpuTileViewPattern,
-        Renderer,
+        projection::projection_data_for_view,
     },
-    sdf::{SymbolBufferPool, SymbolLayersDataComponent},
+    sdf::SymbolBufferPool,
     tcs::system::{System, SystemError, SystemResult},
 };
 
-pub struct CollisionSystem {}
+mod controller;
+mod draw_sort;
+mod family;
+mod layer_pass;
+mod repeat_spacing;
+mod rules;
+mod signatures;
+mod sliced;
+mod temporal;
+mod upload_diff;
 
-impl Default for CollisionSystem {
-    fn default() -> Self {
-        Self::new()
-    }
+#[cfg(test)]
+mod tests;
+
+type ViewSignature = (cgmath::Matrix4<f64>, (f64, f64));
+
+/// Places visible symbols across tiles on throttled epochs and shares placement between eyes.
+#[derive(Default)]
+pub struct CollisionSystem {
+    runs: u32,
+    controller: PlacementController,
+    active_epoch: Option<sliced::ActiveEpoch>,
+    /// View the last committed placement epoch ran for.
+    placed_view: Option<ViewSignature>,
+    /// View seen on the immediately preceding frame, used to detect single-step XR movement.
+    last_frame_view: Option<ViewSignature>,
+    last_content_signature: Option<u64>,
+    last_terrain_signature: Option<u64>,
+    last_external_view: Option<bool>,
+    history: temporal::PlacementHistory,
+    uploaded:
+        FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), upload_diff::CachedBucketMetadata>,
+    scratch: upload_diff::MetadataScratchPool,
+    draw_sort: draw_sort::DrawSort,
+    /// Persistent scratch set of currently visible covering tile coordinates.
+    seen: FxHashSet<WorldTileCoords>,
+    /// Revision of the host's label obstacles the last placement kept clear.
+    obstacles: u64,
+}
+
+/// World-level counter recording how many times [`CollisionSystem`] has executed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollisionStats {
+    /// Total non-short-circuited [`CollisionSystem`] ticks on this world.
+    pub runs: u32,
 }
 
 impl CollisionSystem {
+    /// Starts with no placement history or uploaded metadata cache.
     pub fn new() -> Self {
-        Self {}
+        Self::default()
+    }
+
+    /// Number of times placement checks have executed on this system instance.
+    pub fn runs(&self) -> u32 {
+        self.runs
     }
 }
 
 impl System for CollisionSystem {
     fn name(&self) -> Cow<'static, str> {
-        "sdf_populate_world_system".into()
+        "sdf_collision_system".into()
     }
 
     fn run(
         &mut self,
         MapContext {
             world,
+            style,
             view_state,
-            renderer: Renderer { device, queue, .. },
+            renderer,
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        let Some((Initialized(tile_view_pattern), Initialized(symbol_buffer_pool))) =
-            world.resources.query_mut::<(
-                &mut Eventually<WgpuTileViewPattern>,
-                &mut Eventually<SymbolBufferPool>,
-            )>()
-        else {
-            return Err(SystemError::Dependencies);
+        if renderer.settings.symbol_pools.is_empty() {
+            return Ok(());
+        }
+        let config = world
+            .resources
+            .get::<PlacementConfig>()
+            .copied()
+            .unwrap_or_default();
+        if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+            sync_symbol_depth_fade(
+                world,
+                &renderer.queue,
+                &renderer.render_graph,
+                &self.history,
+            );
+            self.prune_inactive_symbol_draws(world);
+            return Ok(());
+        }
+
+        let now = world
+            .resources
+            .get::<crate::render::frame_input::FrameInput>()
+            .map_or(std::time::Duration::ZERO, |input| input.timestamp);
+        self.history.set_fade_duration(config.fade_duration);
+        self.history.advance_clock(now);
+
+        self.runs = self.runs.wrapping_add(1);
+        let stats = world.resources.get_or_init_mut::<CollisionStats>();
+        stats.runs = stats.runs.wrapping_add(1);
+
+        self.seen.clear();
+        if let Some(covering) = world.resources.get::<super::covering::SymbolCovering>() {
+            self.seen.extend(covering.tiles.iter().copied());
+        }
+        let zoom = view_state.style_zoom().value();
+        let mut layers = visible_layers(world, style, zoom, &self.seen);
+
+        let content_sig = content_signature(world, &layers);
+        let terrain_sig = terrain_signature(world);
+        let external_view = view_state.has_external_view();
+        let view = (view_state.view_projection().0, view_state.viewport_size());
+        let view_valid = AsRef::<[[f64; 4]; 4]>::as_ref(&view.0)
+            .iter()
+            .flatten()
+            .all(|value| value.is_finite());
+        let prev_frame_view = self.last_frame_view;
+        let moved = !external_view && view_valid && self.placed_view.as_ref() != Some(&view);
+        let moving_this_frame = !external_view
+            && view_valid
+            && prev_frame_view.is_some()
+            && prev_frame_view.as_ref() != Some(&view);
+        let external_moved = external_view && view_valid && prev_frame_view.as_ref() != Some(&view);
+        if view_valid {
+            self.last_frame_view = Some(view);
+        }
+
+        let obstacles = world
+            .resources
+            .get::<super::obstacles::LabelObstacles>()
+            .map_or(0, super::obstacles::LabelObstacles::revision);
+        let triggers = PlacementTriggers {
+            moved,
+            moving_this_frame,
+            external_view,
+            external_moved,
+            new_content: self.last_content_signature != Some(content_sig),
+            environment_changed: self.last_terrain_signature != Some(terrain_sig)
+                || self.last_external_view != Some(external_view),
+            obstructed: obstacles != self.obstacles,
         };
 
-        if !view_state.did_camera_change() {
-            // TODO
-            // return Ok(());
-        }
-
-        let mut collision_index = CollisionIndex::new(view_state, MapMode::Continuous);
-
-        for view_tile in tile_view_pattern.iter() {
-            let coords = view_tile.coords();
-            if let Some(component) = world.tiles.query::<&SymbolLayersDataComponent>(coords) {
-                for layer in &component.layers {
-                    let metadata_count = if layer.features.is_empty() {
-                        layer.new_buffer.buffer.vertices.len()
-                    } else {
-                        layer
-                            .features
-                            .last()
-                            .map(|feature| feature.indices.end)
-                            .unwrap_or_default()
-                    };
-                    let mut feature_metadata =
-                        vec![SDFShaderFeatureMetadata { opacity: 1.0 }; metadata_count];
-
-                    for feature in &layer.features {
-                        // calculate where tile is
-
-                        let transform = coords.transform_for_zoom(view_state.zoom());
-
-                        let pos_matrix = view_state
-                            .view_projection()
-                            .to_model_view_projection(transform);
-
-                        let zoom_factor = view_state.zoom().scale_to_tile(&coords);
-
-                        let font_scale = 6.0;
-                        let scaling = Matrix3::from_cols(
-                            Vector3::new(zoom_factor * font_scale, 0.0, 0.0),
-                            Vector3::new(0.0, zoom_factor * font_scale, 0.0),
-                            Vector3::new(0.0, 0.0, 1.0),
-                        );
-
-                        let vec3 = Vector3::new(
-                            feature.bbox.max.x as f64,
-                            feature.bbox.max.y as f64,
-                            0.0f64,
-                        );
-                        let text_anchor = Vector3::new(
-                            feature.text_anchor.x as f64,
-                            feature.text_anchor.y as f64,
-                            0.0f64,
-                        );
-
-                        let shader = pos_matrix.get()
-                            * (scaling * (vec3 - text_anchor) + text_anchor).extend(1.0);
-                        let window = view_state.clip_to_window(&shader);
-
-                        //println!("{:?}", window);
-
-                        let anchor_point =
-                            Point2D::new(feature.bbox.min.x as f64, feature.bbox.min.y as f64); // TODO
-
-                        let boxes = vec![CollisionBox {
-                            anchor: anchor_point,
-                            x1: 0.0 * (EXTENT / TILE_SIZE),
-                            y1: 0. * (EXTENT / TILE_SIZE),
-                            x2: (feature.bbox.max.x - feature.bbox.min.x) as f64, //* (EXTENT / TILE_SIZE),
-                            y2: (feature.bbox.max.y - feature.bbox.min.y) as f64, // * (EXTENT / TILE_SIZE),
-                            signed_distance_from_anchor: 0.0,
-                        }]; // TODO
-
-                        let mut projected_boxes = vec![];
-                        let collision_feature = CollisionFeature {
-                            boxes,
-                            indexed_feature: IndexedSubfeature {
-                                ref_: RefIndexedSubfeature {
-                                    index: 0,
-                                    sort_index: 0,
-                                    source_layer_name: "".to_string(),
-                                    bucket_leader_id: "".to_string(),
-                                    bucket_instance_id: 0,
-                                    collision_group_id: 0,
-                                },
-                                source_layer_name_copy: "".to_string(),
-                                bucket_leader_idcopy: "".to_string(),
-                            },
-                            along_line: false, // false if point, else true
-                        };
-                        let (placed_text, is_offscreen) = collision_index.place_feature(
-                            &collision_feature,
-                            Point2D::zero(), // shift
-                            &pos_matrix,
-                            &pos_matrix.get(), // TODO
-                            //TILE_SIZE / EXTENT,
-                            1.0,
-                            &PlacedSymbol {
-                                anchor_point,
-                                segment: 0,
-                                lower_size: 0.0,
-                                upper_size: 0.0,
-                                line_offset: [0., 0.],
-                                writing_modes: Default::default(),
-                                line: GeometryCoordinates(vec![anchor_point.cast()]), // TODO can be linestring or just a single point
-                                tile_distances: vec![],                               // TODO
-                                glyph_offsets: vec![0., 0.],                          // TODO
-                                hidden: false,
-                                vertex_start_index: 0,
-                                cross_tile_id: 0,
-                                placed_orientation: None,
-                                angle: 0.0,
-
-                                placed_icon_index: None,
-                            },
-                            view_state.zoom().scale_to_zoom_level(coords.z),
-                            6.0,
-                            false,
-                            false,
-                            false,
-                            None,                               // avoidEdges
-                            Some(|f: &IndexedSubfeature| true), // collisionGroupPredicate
-                            &mut projected_boxes,               // output
-                        );
-                        if feature.str.starts_with("Ette") {
-                            //println!("{}", feature.str);
-                            //println!("{:?}", &collision_feature.boxes);
-                            //println!("proj {:?}", &projected_boxes.get(0));
-                        }
-
-                        if placed_text {
-                            collision_index.insert_feature(
-                                collision_feature,
-                                &projected_boxes,
-                                false,
-                                55,
-                                66,
-                            );
-
-                            for index in feature.indices.clone() {
-                                let index = layer.new_buffer.buffer.indices[index] as usize;
-                                feature_metadata[index].opacity = 1.0;
-                            }
-                        } else {
-                            for index in feature.indices.clone() {
-                                let index = layer.new_buffer.buffer.indices[index] as usize;
-                                feature_metadata[index].opacity = 0.0;
-                            }
-
-                            //feature_metadata.extend(iter::repeat(SDFShaderFeatureMetadata { opacity: 0.0 }).take(feature.indices.len()))
-                        }
-                    }
-
-                    if let Some(layer_at_coords) = symbol_buffer_pool.index().get_layers(coords) {
-                        for entry in layer_at_coords {
-                            debug_assert_eq!(entry.coords, coords);
-
-                            let source_layer = entry.style_layer.source_layer.as_ref().unwrap();
-
-                            if source_layer != &layer.source_layer {
-                                continue;
-                            }
-
-                            symbol_buffer_pool.update_feature_metadata(
-                                queue,
-                                entry,
-                                &feature_metadata,
-                            );
-                        }
-                    }
+        let earlier_stage_spent = world
+            .resources
+            .get::<crate::tcs::system::timings::FrameTimings>()
+            .map_or(
+                std::time::Duration::ZERO,
+                crate::tcs::system::timings::FrameTimings::elapsed_this_frame,
+            );
+        if self.active_epoch.is_some() {
+            if triggers.obstructed || config.fade_duration.is_zero() || !view_valid {
+                if let Some(epoch) = self.active_epoch.take() {
+                    epoch.abort(&mut self.scratch);
                 }
+            } else {
+                self.controller.advance_clock(now);
+                self.controller.note_background_dirty(zoom, triggers);
+                let Some(mut epoch) = self.active_epoch.take() else {
+                    return Ok(());
+                };
+                if triggers.new_content || triggers.environment_changed {
+                    epoch.saw_background_change = true;
+                }
+                // If earlier upload/drape stages already spent >2 ms while the camera is actively
+                // moving, defer this symbol collision slice to the next frame to prevent combined
+                // upload + placement spikes.
+                if moving_this_frame
+                    && !config.fade_duration.is_zero()
+                    && earlier_stage_spent > std::time::Duration::from_micros(2_000)
+                {
+                    self.active_epoch = Some(epoch);
+                    sync_symbol_depth_fade(
+                        world,
+                        &renderer.queue,
+                        &renderer.render_graph,
+                        &self.history,
+                    );
+                    self.prune_inactive_symbol_draws(world);
+                    crate::render::frame_signals::keep_animating(world);
+                    return Ok(());
+                }
+                if epoch.step(
+                    world,
+                    style,
+                    &renderer.queue,
+                    &mut self.history,
+                    &mut self.uploaded,
+                    &mut self.scratch,
+                    true,
+                    moving_this_frame,
+                ) {
+                    let followup =
+                        self.history.repeats.yielded_to_previous() || epoch.saw_background_change;
+                    self.controller
+                        .record_commit(epoch.zoom, epoch.has_symbols, followup);
+                    if !moving_this_frame
+                        && self.draw_sort.needs_bearing_sort(
+                            world,
+                            (view_state.camera().get_bearing().0, zoom),
+                            &layers,
+                        )
+                    {
+                        self.draw_sort.follow_bearing(
+                            world,
+                            &renderer.queue,
+                            (view_state.camera().get_bearing().0, zoom),
+                            &layers,
+                        );
+                    }
+                    world.resources.insert(epoch.take_placed());
+                    world
+                        .resources
+                        .insert(super::query::PlacementBearing(epoch.bearing));
+                } else {
+                    self.active_epoch = Some(epoch);
+                }
+                sync_symbol_depth_fade(
+                    world,
+                    &renderer.queue,
+                    &renderer.render_graph,
+                    &self.history,
+                );
+                self.prune_inactive_symbol_draws(world);
+                if self.active_epoch.is_some()
+                    || self.history.is_fading()
+                    || self.controller.is_pending()
+                {
+                    crate::render::frame_signals::keep_animating(world);
+                }
+                return Ok(());
             }
         }
+
+        let bearing = view_state.camera().get_bearing().0;
+        if !moving_this_frame
+            && self
+                .draw_sort
+                .needs_bearing_sort(world, (bearing, zoom), &layers)
+        {
+            self.draw_sort
+                .follow_bearing(world, &renderer.queue, (bearing, zoom), &layers);
+        }
+
+        if !self.controller.should_place(now, zoom, config, triggers)
+            || (moving_this_frame
+                && !config.fade_duration.is_zero()
+                && earlier_stage_spent > std::time::Duration::from_micros(2_200)
+                && self.controller.defer_for_frame_budget(triggers))
+        {
+            sync_symbol_depth_fade(
+                world,
+                &renderer.queue,
+                &renderer.render_graph,
+                &self.history,
+            );
+            self.prune_inactive_symbol_draws(world);
+            if self.history.is_fading() || self.controller.is_pending() {
+                crate::render::frame_signals::keep_animating(world);
+            }
+            return Ok(());
+        }
+
+        self.obstacles = obstacles;
+        if view_valid {
+            self.placed_view = Some(view);
+        }
+        self.last_content_signature = Some(content_sig);
+        self.last_terrain_signature = Some(terrain_sig);
+        self.last_external_view = Some(external_view);
+
+        let use_slicing = self.controller.is_initialized()
+            && self.controller.last_dt_non_zero()
+            && !config.fade_duration.is_zero()
+            && !triggers.obstructed;
+        if !moving_this_frame || !use_slicing {
+            self.draw_sort
+                .follow_bearing(world, &renderer.queue, (bearing, zoom), &layers);
+        }
+        layers.sort_by_key(|(index, layer, _)| {
+            (
+                std::cmp::Reverse(*index),
+                std::cmp::Reverse(u8::from(layer.coords.z)),
+                layer.coords.x,
+                layer.coords.y,
+            )
+        });
+        let projection = projection_data_for_view(style, view_state).map_err(|error| {
+            tracing::error!(%error, "symbol projection failed");
+            SystemError::Setup
+        })?;
+        let has_symbols = !layers.is_empty();
+        self.history.begin_with_duration(now, config.fade_duration);
+        self.uploaded.retain(|(coords, _), cached| {
+            let keep = self.seen.contains(coords);
+            if !keep {
+                self.scratch.recycle(std::mem::take(&mut cached.vertices));
+            }
+            keep
+        });
+        let mut epoch = sliced::ActiveEpoch::begin(world, style, view_state, projection, layers);
+        if epoch.step(
+            world,
+            style,
+            &renderer.queue,
+            &mut self.history,
+            &mut self.uploaded,
+            &mut self.scratch,
+            use_slicing,
+            moving_this_frame,
+        ) {
+            let followup_needed = self.history.repeats.yielded_to_previous();
+            self.controller
+                .record_commit(zoom, has_symbols, followup_needed);
+            world.resources.insert(epoch.take_placed());
+            world
+                .resources
+                .insert(super::query::PlacementBearing(bearing));
+        } else {
+            self.active_epoch = Some(epoch);
+        }
+        sync_symbol_depth_fade(
+            world,
+            &renderer.queue,
+            &renderer.render_graph,
+            &self.history,
+        );
+        self.prune_inactive_symbol_draws(world);
+        if self.active_epoch.is_some() || self.history.is_fading() || self.controller.is_pending() {
+            crate::render::frame_signals::keep_animating(world);
+        }
         Ok(())
+    }
+}
+
+fn sync_symbol_depth_fade(
+    world: &mut crate::tcs::world::World,
+    queue: &crate::render::upload_queue::UploadQueue,
+    render_graph: &crate::render::graph::RenderGraph,
+    history: &temporal::PlacementHistory,
+) {
+    let time_ms = history.effective_shader_time_ms();
+    let duration_ms = history.fade_duration_ms();
+    let skip_depth_occlusion = !has_symbol_depth_occluders(world, render_graph);
+    if let Some(Initialized(depth)) = world
+        .resources
+        .get_mut::<Eventually<super::depth::SymbolDepth>>()
+    {
+        depth.write_fade_time(queue, time_ms, duration_ms, skip_depth_occlusion);
+    }
+}
+
+impl CollisionSystem {
+    fn prune_inactive_symbol_draws(&self, world: &mut crate::tcs::world::World) {
+        use crate::{
+            render::render_phase::{Draw, DrawState, RenderPhase, TranslucentItem},
+            sdf::render_commands::DrawSymbols,
+        };
+        let now_ms = self.history.effective_shader_time_ms();
+        let fade_duration_ms = self.history.fade_duration_ms();
+        let Some((phase, Initialized(pool))) = world.resources.query_mut::<(
+            &mut RenderPhase<TranslucentItem>,
+            &Eventually<SymbolBufferPool>,
+        )>() else {
+            return;
+        };
+        let symbol_draw: &dyn Draw<TranslucentItem> =
+            &DrawState::<TranslucentItem, DrawSymbols>::INSTANCE;
+        phase.retain(|item| {
+            if !std::ptr::addr_eq(item.draw_function, symbol_draw) {
+                return true;
+            }
+            let Some(entry) =
+                pool.index()
+                    .resolve_entry(item.tile.coords, item.style_layer, item.entry_slot)
+            else {
+                return false;
+            };
+            self.uploaded
+                .get(&(item.tile.coords, item.style_layer))
+                .is_some_and(|cached| {
+                    cached.allocation_id == entry.allocation_id()
+                        && cached.is_active_at(now_ms, fade_duration_ms)
+                })
+        });
     }
 }

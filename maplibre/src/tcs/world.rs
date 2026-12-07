@@ -1,11 +1,6 @@
-use std::default::Default;
+//! Map-owned resource and tile stores passed to systems during a frame.
 
-use crate::tcs::{resources::Resources, tiles::Tiles};
+use crate::io::geometry_index::GeometryIndex;
 
-#[derive(Default)]
-pub struct World {
-    pub resources: Resources,
-    pub tiles: Tiles,
-}
-
-impl World {}
+/// Mutable state of one map; its stores are independently borrowable by a system.
+pub type World = maplibre_tcs::world::World<GeometryIndex>;

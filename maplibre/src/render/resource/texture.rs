@@ -1,9 +1,19 @@
-//! Utility for a texture view which can either be created by a [`TextureView`](wgpu::TextureView)
-//! or [`SurfaceTexture`](wgpu::SurfaceTexture)
+//! Texture allocations and attachment views that retain ownership of presentation frames.
 
-use std::ops::Deref;
+use std::{ops::Deref, sync::Arc};
 
 use crate::render::{eventually::HasChanged, settings::Msaa};
+
+/// Sole owner of a [`wgpu::Texture`] that calls [`wgpu::Texture::destroy`] once every
+/// [`Texture`] handle sharing the allocation has been dropped.
+#[derive(Debug)]
+struct OwnedTexture(wgpu::Texture);
+
+impl Drop for OwnedTexture {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
 
 /// Describes a [`TextureView`].
 ///
@@ -19,13 +29,16 @@ pub enum TextureView {
     SurfaceTexture {
         // NOTE: The order of these fields is important because the view must be dropped before the
         // frame is dropped
+        /// Attachment view, dropped before the retained presentation frame.
         view: wgpu::TextureView,
+        /// Frame to present after rendering, or drop to discard it.
         texture: wgpu::SurfaceTexture,
     },
 }
 
 impl TextureView {
-    /// Returns the [`SurfaceTexture`](wgpu::SurfaceTexture) of the texture view if it is of that type.
+    /// Drops the attachment view and returns its presentation frame for the caller to present.
+    /// Consumes ordinary texture views as well, returning `None` for them.
     #[inline]
     pub fn take_surface_texture(self) -> Option<wgpu::SurfaceTexture> {
         match self {
@@ -64,13 +77,24 @@ impl Deref for TextureView {
     }
 }
 
+/// An allocated two-dimensional GPU texture and a view spanning its layers and mip levels.
 pub struct Texture {
+    /// Allocated physical-pixel dimensions, with one array layer.
     pub size: wgpu::Extent3d,
+    /// Allocation whose format, sample count and usages are fixed at creation.
     pub texture: wgpu::Texture,
+    /// View of the allocation for rendering or sampling, subject to its usages.
     pub view: TextureView,
+    /// Shared ownership guard; declared last so `view` drops before `wgpu::Texture::destroy`.
+    owner: Arc<OwnedTexture>,
 }
 
 impl Texture {
+    /// Allocates a one-layer, one-mip-level texture with the requested physical-pixel dimensions.
+    ///
+    /// The caller must provide nonzero dimensions within device limits, a format supporting
+    /// `usage`, and a supported sample count. This does not validate or reduce MSAA requests;
+    /// unsupported descriptors are reported through wgpu's validation mechanism.
     pub fn new(
         label: wgpu::Label,
         device: &wgpu::Device,
@@ -97,10 +121,78 @@ impl Texture {
             view_formats: &[format],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let owner = super::shared::share_gpu(OwnedTexture(texture.clone()));
         Self {
             size,
             texture,
             view: TextureView::TextureView(view),
+            owner,
+        }
+    }
+
+    /// A single-sample texture with a full mip chain, its view spanning every level, for
+    /// textures sampled far smaller than they are drawn. The levels below the first are
+    /// filled by a [`MipmapGenerator`](super::MipmapGenerator).
+    pub fn new_mipmapped(
+        label: wgpu::Label,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        usage: wgpu::TextureUsages,
+    ) -> Texture {
+        Self::new_mipmapped_capped(label, device, format, width, height, u32::MAX, usage)
+    }
+
+    /// Like [`new_mipmapped`](Self::new_mipmapped), capping the mip chain depth to at most
+    /// `max_mip_levels` (`>= 1`) to bound per-texture mipmap render-pass count.
+    pub fn new_mipmapped_capped(
+        label: wgpu::Label,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        max_mip_levels: u32,
+        usage: wgpu::TextureUsages,
+    ) -> Texture {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let mip_level_count = super::mip_level_count(width, height).min(max_mip_levels.max(1));
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label,
+            size,
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[format],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let owner = super::shared::share_gpu(OwnedTexture(texture.clone()));
+        Self {
+            size,
+            texture,
+            view: TextureView::TextureView(view),
+            owner,
+        }
+    }
+
+    /// Clones the underlying GPU texture and view handles without allocating additional GPU memory.
+    ///
+    /// Returns `None` for presentation [`SurfaceTexture`](wgpu::SurfaceTexture) attachments.
+    pub fn clone_handle(&self) -> Option<Self> {
+        match &self.view {
+            TextureView::TextureView(view) => Some(Self {
+                size: self.size,
+                texture: self.texture.clone(),
+                view: TextureView::TextureView(view.clone()),
+                owner: Arc::clone(&self.owner),
+            }),
+            TextureView::SurfaceTexture { .. } => None,
         }
     }
 }

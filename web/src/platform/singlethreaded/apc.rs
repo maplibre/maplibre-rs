@@ -1,274 +1,358 @@
-use std::{cell::RefCell, rc::Rc, vec::IntoIter};
+//! Main-thread transport for tile calls served by single-threaded web workers.
 
-use js_sys::{ArrayBuffer, Uint8Array};
+// A failure here must reach the map as a typed error: a panic on the render thread stops it.
+#![deny(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+#[cfg(any(test, feature = "renderer"))]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+#[cfg(any(test, feature = "renderer"))]
 use maplibre::{
     environment::{OffscreenKernel, OffscreenKernelConfig},
     io::{
-        apc::{
-            AsyncProcedure, AsyncProcedureCall, CallError, Context, Input, IntoMessage, Message,
-            MessageTag, SendError,
-        },
-        source_client::SourceClient,
+        apc::{AsyncProcedure, AsyncProcedureCall, CallError, Input, Message, ProcedureTag},
+        scheduler::ScheduleError,
     },
 };
-use rand::{prelude::SliceRandom, thread_rng};
-use thiserror::Error;
-use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{DedicatedWorkerGlobalScope, Worker};
+#[cfg(any(test, feature = "renderer"))]
+use wasm_bindgen::JsValue;
 
-use crate::{
-    error::WebError,
-    platform::singlethreaded::{
-        transferables::FlatBufferTransferable, UsedContext, UsedHttpClient,
-    },
+#[cfg(any(test, feature = "renderer"))]
+pub use self::raw_queue::PassingReceiveIter;
+pub use self::tag::WebMessageTag;
+#[cfg(test)]
+pub(crate) use self::wire::{encode_call_finished, prepare_message};
+pub(crate) use self::wire::{post_call_finished, set_worker_reply_port};
+#[cfg(any(test, feature = "renderer"))]
+use self::{assignments::Assignments, style_revisions::StyleRevisions};
+#[cfg(any(test, feature = "renderer"))]
+pub(crate) use self::{
+    raw_queue::QueuedMessage,
+    wire::{decode_call_finished, decode_message, TrackedPayloadError},
 };
+#[cfg(any(test, feature = "renderer"))]
+use crate::{error::WebError, platform::singlethreaded::UsedContext};
 
-/// Error which happens during serialization or deserialization of the tag
-#[derive(Error, Debug)]
-#[error("failed to deserialize message tag")]
-pub struct MessageTagDeserializeError;
-
-impl MessageTag for WebMessageTag {
-    fn dyn_clone(&self) -> Box<dyn MessageTag> {
-        Box::new(*self)
-    }
+/// What the workers sent since the last receive.
+#[cfg(any(test, feature = "renderer"))]
+#[derive(Default)]
+pub struct Received {
+    /// Pre-decoded results (used by unit tests), in delivery order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) messages: Vec<Message>,
+    /// Wire payloads held in JS `ArrayBuffer`s until a consumer pulls them one at a time.
+    pub(crate) queued: Vec<QueuedMessage>,
+    /// Attempts whose calls a worker stopped running.
+    pub(crate) finished: Vec<u64>,
+    /// Main-thread redraw waker invoked when results transition from empty to non-empty.
+    pub(crate) waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum WebMessageTag {
-    TileTessellated = 1,
-    LayerMissing = 2,
-    LayerTessellated = 3,
-    LayerIndexed = 4,
-    LayerRaster = 5,
-    LayerRasterMissing = 6,
-    SymbolLayerTessellated = 7,
-}
+#[cfg(any(test, feature = "renderer"))]
+pub type ReceivedType = RefCell<Received>;
 
-impl WebMessageTag {
-    pub fn to_static(&self) -> &'static WebMessageTag {
-        match self {
-            WebMessageTag::LayerRaster => &WebMessageTag::LayerRaster,
-            WebMessageTag::LayerMissing => &WebMessageTag::LayerMissing,
-            WebMessageTag::LayerIndexed => &WebMessageTag::LayerIndexed,
-            WebMessageTag::TileTessellated => &WebMessageTag::TileTessellated,
-            WebMessageTag::LayerTessellated => &WebMessageTag::LayerTessellated,
-            WebMessageTag::LayerRasterMissing => &WebMessageTag::LayerRasterMissing,
-            WebMessageTag::SymbolLayerTessellated => &WebMessageTag::SymbolLayerTessellated,
-        }
-    }
-
-    pub fn from_u32(tag: u32) -> Result<Self, MessageTagDeserializeError> {
-        match tag {
-            x if x == WebMessageTag::LayerMissing as u32 => Ok(WebMessageTag::LayerMissing),
-            x if x == WebMessageTag::LayerTessellated as u32 => Ok(WebMessageTag::LayerTessellated),
-            x if x == WebMessageTag::TileTessellated as u32 => Ok(WebMessageTag::TileTessellated),
-            x if x == WebMessageTag::LayerIndexed as u32 => Ok(WebMessageTag::LayerIndexed),
-            x if x == WebMessageTag::LayerRaster as u32 => Ok(WebMessageTag::LayerRaster),
-            x if x == WebMessageTag::LayerRasterMissing as u32 => {
-                Ok(WebMessageTag::LayerRasterMissing)
-            }
-            x if x == WebMessageTag::SymbolLayerTessellated as u32 => {
-                Ok(WebMessageTag::SymbolLayerTessellated)
-            }
-            _ => Err(MessageTagDeserializeError),
-        }
-    }
-}
-
-impl From<WebMessageTag> for u32 {
-    fn from(val: WebMessageTag) -> Self {
-        val as u32
-    }
-}
-
-#[derive(Clone)]
-pub struct PassingContext {
-    pub source_client: SourceClient<UsedHttpClient>,
-}
-
-impl Context for PassingContext {
-    fn send_back<T: IntoMessage>(&self, message: T) -> Result<(), SendError> {
-        let message = message.into();
-        let tag = if WebMessageTag::LayerRaster.dyn_clone().as_ref() == message.tag() {
-            &WebMessageTag::LayerRaster
-        } else if WebMessageTag::LayerTessellated.dyn_clone().as_ref() == message.tag() {
-            &WebMessageTag::LayerTessellated
-        } else if WebMessageTag::TileTessellated.dyn_clone().as_ref() == message.tag() {
-            &WebMessageTag::TileTessellated
-        } else if WebMessageTag::LayerMissing.dyn_clone().as_ref() == message.tag() {
-            &WebMessageTag::LayerMissing
-        } else if WebMessageTag::LayerIndexed.dyn_clone().as_ref() == message.tag() {
-            &WebMessageTag::LayerIndexed
-        } else if WebMessageTag::SymbolLayerTessellated.dyn_clone().as_ref() == message.tag() {
-            &WebMessageTag::SymbolLayerTessellated
-        } else {
-            unreachable!()
-        };
-        let transferable = message.into_transferable::<FlatBufferTransferable>();
-        let data = transferable.data();
-
-        let buffer = ArrayBuffer::new(data.len() as u32);
-        let byte_buffer = Uint8Array::new(&buffer);
-        unsafe {
-            byte_buffer.set(&Uint8Array::view(data), 0);
-        }
-
-        log::debug!(
-            "sending message ({tag:?}) with {}bytes to main thread",
-            data.len()
-        );
-
-        let global: DedicatedWorkerGlobalScope = js_sys::global()
-            .dyn_into()
-            .map_err(|_e| SendError::Transmission)?;
-        global
-            .post_message_with_transfer(
-                &js_sys::Array::of2(&JsValue::from(*tag as u32), &buffer),
-                &js_sys::Array::of1(&buffer),
-            )
-            .map_err(|_e| SendError::Transmission)
-    }
-}
-
-pub type ReceivedType = RefCell<Vec<Message>>;
-
+#[cfg(any(test, feature = "renderer"))]
 pub struct PassingAsyncProcedureCall {
-    workers: Vec<Worker>,
+    workers: Vec<recycle::WorkerEndpoint>,
+    listeners: Vec<recycle::WorkerMessageClosure>,
 
-    buffer: RefCell<Vec<Message>>,
+    buffer: RefCell<Vec<QueuedMessage>>,
+    batch_open: Cell<bool>,
 
-    received: Rc<ReceivedType>, // FIXME: Is RefCell fine?
+    received: Rc<ReceivedType>,
+
+    /// The worker each running call was sent to, so a cancel reaches it.
+    assignments: RefCell<Assignments>,
+
+    /// The style the workers hold, so calls name it instead of carrying it.
+    styles: RefCell<StyleRevisions>,
 }
 
+#[cfg(any(test, feature = "renderer"))]
 impl PassingAsyncProcedureCall {
     pub fn new(
         new_worker: js_sys::Function,
         initial_workers: usize,
         config: OffscreenKernelConfig,
     ) -> Result<Self, WebError> {
-        let received = Rc::new(RefCell::new(vec![]));
-
-        let create_new_worker = || {
-            new_worker
-                .call1(
-                    &JsValue::undefined(),
-                    &JsValue::from(Rc::into_raw(received.clone())),
-                )
-                .map_err(WebError::from)?
-                .dyn_into::<Worker>()
-                .map_err(|_e| WebError::TypeError("Unable to cast to Worker".into()))
-        };
-
-        let mut workers = Vec::with_capacity(initial_workers);
-
-        for _ in 0..initial_workers {
-            let worker: Worker = create_new_worker()?;
-
-            worker
-                .post_message(
-                    &js_sys::Object::from_entries(&js_sys::Array::of2(
-                        &js_sys::Array::of2(
-                            &JsValue::from("type"),
-                            &js_sys::JsString::from("wasm_init"),
-                        ),
-                        &js_sys::Array::of2(&JsValue::from("module"), &wasm_bindgen::module()),
-                    ))
-                    .expect("can not fail"),
-                )
-                .map_err(WebError::from)?;
-
-            worker
-                .post_message(
-                    &js_sys::Object::from_entries(&js_sys::Array::of2(
-                        &js_sys::Array::of2(
-                            &JsValue::from("type"),
-                            &js_sys::JsString::from("kernel_config"),
-                        ),
-                        &js_sys::Array::of2(
-                            &JsValue::from("config"),
-                            &js_sys::JsString::from(serde_json::to_string(&config).expect("TODO")), // FIXME: Handle this error correctly
-                        ),
-                    ))
-                    .expect("can not fail"),
-                )
-                .map_err(WebError::from)?;
-
-            workers.push(worker);
-        }
+        let received = Rc::new(RefCell::new(Received::default()));
+        let config_json = serde_json::to_string(&config).map_err(WebError::KernelConfigEncoding)?;
+        let (workers, listeners) =
+            recycle::acquire_workers(&new_worker, initial_workers, &config_json, &received)?;
 
         Ok(Self {
             workers,
+            listeners,
             buffer: RefCell::new(Vec::default()),
+            batch_open: Cell::new(true),
             received,
+            assignments: RefCell::default(),
+            styles: RefCell::default(),
         })
+    }
+
+    fn post_style_to_workers(&self, revision: u64, style: &str) -> Result<(), WebError> {
+        let message = worker_message(
+            "style",
+            &[
+                ("revision", &JsValue::from(revision)),
+                ("style", &JsValue::from(style)),
+            ],
+        )?;
+        self.workers
+            .iter()
+            .try_for_each(|worker| worker.post_message(&message).map_err(WebError::from))
+    }
+
+    fn dispatch_tagged(&self, tag: ProcedureTag, input: Input) -> Result<(), CallError> {
+        let attempt = input.attempt;
+        if self.workers.is_empty() {
+            return Err(CallError::Schedule(ScheduleError::NoWorkers));
+        }
+        // The input leaves its style out; the workers hold it, sent once per revision.
+        let style_revision = self
+            .styles
+            .borrow_mut()
+            .revision(&input.style, |revision, style| {
+                self.post_style_to_workers(revision, style)
+            })
+            .map_err(|error| CallError::Serialize(Box::new(error)))?;
+        let input = serde_json::to_string(&input).map_err(|e| CallError::Serialize(Box::new(e)))?;
+
+        // The worker reads the attempt without decoding the input, so a cancel can overtake
+        // a call that waits for the worker to start.
+        let message = worker_message(
+            "call",
+            &[
+                ("procedure_tag", &JsValue::from(tag.as_u8())),
+                ("attempt", &JsValue::from(attempt)),
+                ("style_revision", &JsValue::from(style_revision)),
+                ("input", &JsValue::from(input)),
+            ],
+        )
+        .map_err(|error| CallError::Serialize(Box::new(error)))?;
+
+        if let Ok(mut received) = self.received.try_borrow_mut() {
+            let mut assignments = self.assignments.borrow_mut();
+            for finished_attempt in received.finished.drain(..) {
+                assignments.finished(finished_attempt);
+            }
+        }
+        let index = self
+            .assignments
+            .borrow_mut()
+            .least_loaded_worker(self.workers.len());
+        let worker = self
+            .workers
+            .get(index)
+            .ok_or(CallError::Schedule(ScheduleError::NoWorkers))?;
+
+        worker.post_message(&message).map_err(|error| {
+            CallError::Schedule(ScheduleError::Scheduling(Box::new(WebError::from(error))))
+        })?;
+        self.assignments.borrow_mut().assign(attempt, index);
+        Ok(())
     }
 }
 
+/// Builds a worker message `{ type: kind, <key>: value, ... }`.
+#[cfg(any(test, feature = "renderer"))]
+pub(super) fn worker_message(
+    kind: &str,
+    fields: &[(&str, &JsValue)],
+) -> Result<js_sys::Object, WebError> {
+    let entries = js_sys::Array::of1(&js_sys::Array::of2(
+        &JsValue::from("type"),
+        &JsValue::from(kind),
+    ));
+    for (key, value) in fields {
+        entries.push(&js_sys::Array::of2(&JsValue::from(*key), value));
+    }
+    js_sys::Object::from_entries(&entries).map_err(WebError::from)
+}
+
+#[cfg(any(test, feature = "renderer"))]
 impl<K: OffscreenKernel> AsyncProcedureCall<K> for PassingAsyncProcedureCall {
     type Context = UsedContext;
-    type ReceiveIterator<F: FnMut(&Message) -> bool> = IntoIter<Message>;
+    type ReceiveIterator<F: FnMut(&Message) -> bool> = PassingReceiveIter;
 
     fn receive<F: FnMut(&Message) -> bool>(&self, mut filter: F) -> Self::ReceiveIterator<F> {
+        const MAX_RAW_BYTES_PER_BATCH: usize = 4 * 1024 * 1024;
         let mut buffer = self.buffer.borrow_mut();
-        let mut ret = Vec::new();
+        let mut admitted_bytes: usize = buffer.iter().map(QueuedMessage::raw_byte_len).sum();
+        let mut admitted_attempts: std::collections::HashSet<u64> =
+            buffer.iter().filter_map(QueuedMessage::attempt).collect();
+        // Partial and final tile completions must retain the worker's delivery order.
+        let mut ret: Vec<QueuedMessage> = buffer
+            .extract_if(.., |item| item.matches(&mut filter))
+            .collect();
 
-        // FIXME tcs: Verify this!
-        let mut index = 0usize;
-        let mut max_len = buffer.len();
-        while index < max_len {
-            if filter(&buffer[index]) {
-                ret.push(buffer.swap_remove(index));
-                max_len -= 1;
-            }
-            index += 1;
+        let Ok(mut received) = self.received.try_borrow_mut() else {
+            return PassingReceiveIter::new(ret);
+        };
+        let mut assignments = self.assignments.borrow_mut();
+        for attempt in received.finished.drain(..) {
+            assignments.finished(attempt);
         }
-
-        // TODO: (optimize) Using while instead of if means that we are processing all that is
-        // TODO available this might cause frame drops.
-        while let Some(message) = self
-            .received
-            .try_borrow_mut()
-            .expect("Failed to borrow in receive of APC")
-            .pop()
-        {
-            log::debug!("Data reached main thread: {message:?}");
-
+        for message in received.messages.drain(..) {
             if filter(&message) {
-                ret.push(message);
+                ret.push(QueuedMessage::Decoded(message));
             } else {
-                buffer.push(message)
+                buffer.push(QueuedMessage::Decoded(message));
             }
         }
+        if !self.batch_open.get() {
+            return PassingReceiveIter::new(ret);
+        }
+        let mut attempt_totals: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for item in &received.queued {
+            if let Some(id) = item.attempt() {
+                let entry = attempt_totals.entry(id).or_insert(0);
+                *entry = entry.saturating_add(item.raw_byte_len());
+            }
+        }
+        let mut deferred = Vec::new();
+        for item in received.queued.drain(..) {
+            let attempt = item.attempt();
+            let admit = match attempt {
+                None => admitted_bytes < MAX_RAW_BYTES_PER_BATCH || admitted_attempts.is_empty(),
+                Some(id) => {
+                    admitted_attempts.contains(&id)
+                        || admitted_attempts.is_empty()
+                        || admitted_bytes
+                            .saturating_add(attempt_totals.get(&id).copied().unwrap_or(0))
+                            <= MAX_RAW_BYTES_PER_BATCH
+                }
+            };
+            if !admit {
+                deferred.push(item);
+                continue;
+            }
+            if let Some(id) = attempt {
+                admitted_attempts.insert(id);
+            }
+            admitted_bytes = admitted_bytes.saturating_add(item.raw_byte_len());
+            if item.matches(&mut filter) {
+                ret.push(item);
+            } else {
+                buffer.push(item);
+            }
+        }
+        if !deferred.is_empty() {
+            self.batch_open.set(false);
+        }
+        received.queued = deferred;
 
-        ret.into_iter()
+        PassingReceiveIter::new(ret)
     }
 
     fn call(
         &self,
-        input: Input,
-        procedure: AsyncProcedure<K, UsedContext>,
+        _input: Input,
+        _procedure: AsyncProcedure<K, UsedContext>,
     ) -> Result<(), CallError> {
-        let procedure_ptr = procedure as *mut AsyncProcedure<K, UsedContext>; // TODO: Verify how these pointer are converted to pointers
-        let input = serde_json::to_string(&input).map_err(|e| CallError::Serialize(Box::new(e)))?;
+        Err(CallError::Schedule(ScheduleError::Scheduling(Box::new(
+            WebError::InvalidMessage,
+        ))))
+    }
 
-        let message = js_sys::Object::from_entries(&js_sys::Array::of3(
-            &js_sys::Array::of2(&JsValue::from("type"), &JsValue::from("call")),
-            &js_sys::Array::of2(
-                &JsValue::from("procedure_ptr"),
-                &JsValue::from(procedure_ptr),
-            ),
-            &js_sys::Array::of2(&JsValue::from("input"), &JsValue::from(input)),
-        ))
-        .expect("can not fail");
+    fn call_tagged(
+        &self,
+        tag: ProcedureTag,
+        input: Input,
+        _procedure: AsyncProcedure<K, UsedContext>,
+    ) -> Result<(), CallError> {
+        self.dispatch_tagged(tag, input)
+    }
 
-        let worker = self
-            .workers
-            .choose(&mut thread_rng())
-            .ok_or(CallError::Schedule)?;
+    fn supports_prewarm(&self) -> bool {
+        true
+    }
 
-        worker
-            .post_message(&message)
-            .map_err(|_e| CallError::Schedule)
+    fn prewarm_call(&self, tag: ProcedureTag, input: Input) -> Result<(), CallError> {
+        self.dispatch_tagged(tag, input)
+    }
+
+    fn cancel(&self, attempt: u64) {
+        let Some(index) = self.assignments.borrow_mut().cancel(attempt) else {
+            return;
+        };
+        let Some(worker) = self.workers.get(index) else {
+            return;
+        };
+        let posted = worker_message("cancel", &[("attempt", &JsValue::from(attempt))])
+            .and_then(|message| worker.post_message(&message).map_err(WebError::from));
+        if let Err(error) = posted {
+            // The call finishes and the map ignores its result.
+            tracing::warn!(attempt, %error, "cancelling a worker call failed");
+        }
+    }
+
+    fn has_arrivals(&self) -> bool {
+        self.batch_open.set(true);
+        self.received
+            .try_borrow()
+            .is_ok_and(|received| !received.messages.is_empty() || !received.queued.is_empty())
+    }
+
+    fn supports_waker(&self) -> bool {
+        true
+    }
+
+    fn set_waker(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut received) = self.received.try_borrow_mut() {
+            received.waker = Some(wake);
+        }
+    }
+
+    fn warm_style(&self, style: &maplibre::style::Style) {
+        if self.workers.is_empty() {
+            return;
+        }
+        if let Err(error) = self.styles.borrow_mut().warm(style, |revision, json| {
+            self.post_style_to_workers(revision, json)
+        }) {
+            tracing::warn!(%error, "pre-warming worker style failed");
+        }
     }
 }
+
+#[cfg(any(test, feature = "renderer"))]
+impl Drop for PassingAsyncProcedureCall {
+    fn drop(&mut self) {
+        let mut busy = vec![false; self.workers.len()];
+        for (_, idx) in self.assignments.get_mut().drain() {
+            if let Some(slot) = busy.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        let workers = std::mem::take(&mut self.workers);
+        let listeners = std::mem::take(&mut self.listeners);
+        recycle::release_workers(workers, listeners, &busy);
+        self.buffer.get_mut().clear();
+        if let Ok(mut received) = self.received.try_borrow_mut() {
+            received.messages.clear();
+            received.queued.clear();
+            received.finished.clear();
+            received.waker = None;
+        }
+    }
+}
+
+#[cfg(any(test, feature = "renderer"))]
+mod assignments;
+#[cfg(any(test, feature = "renderer"))]
+mod raw_queue;
+#[cfg(any(test, feature = "renderer"))]
+mod recycle;
+#[cfg(any(test, feature = "renderer"))]
+mod style_revisions;
+pub mod tag;
+#[cfg(test)]
+mod tests;
+pub(crate) mod wire;

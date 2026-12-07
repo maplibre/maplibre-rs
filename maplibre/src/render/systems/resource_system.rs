@@ -5,7 +5,9 @@ use std::{borrow::Cow, mem};
 use crate::{
     context::MapContext,
     render::{
+        depth_copy::DepthCopyPipeline,
         eventually::Eventually,
+        projection::ProjectionGpuResources,
         resource::{BackingBufferDescriptor, RenderPipeline, Texture, TilePipeline},
         settings::Msaa,
         shaders,
@@ -31,6 +33,8 @@ impl System for ResourceSystem {
                 Renderer {
                     settings,
                     device,
+                    queue,
+                    adapter,
                     resources: state,
                     ..
                 },
@@ -38,23 +42,49 @@ impl System for ResourceSystem {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        let Some((tile_view_pattern, mask_pipeline)) = world.resources.query_mut::<(
-            &mut Eventually<WgpuTileViewPattern>,
-            &mut Eventually<MaskPipeline>,
-        )>() else {
+        if world
+            .resources
+            .get::<crate::render::tracked_pass::DrawCapabilities>()
+            .is_none()
+        {
+            world.resources.insert(
+                crate::render::tracked_pass::DrawCapabilities::from_adapter_and_device(
+                    adapter, device,
+                ),
+            );
+        }
+        let Some((tile_view_pattern, mask_pipeline, projection_resources, depth_copy)) =
+            world.resources.query_mut::<(
+                &mut Eventually<WgpuTileViewPattern>,
+                &mut Eventually<MaskPipeline>,
+                &mut Eventually<ProjectionGpuResources>,
+                &mut Eventually<DepthCopyPipeline>,
+            )>()
+        else {
             return Err(SystemError::Dependencies);
         };
 
         let surface = &mut state.surface;
 
-        let size = surface.size();
-
         surface.reconfigure(device);
 
-        state
-            .render_target
-            .initialize(|| surface.create_view(device));
+        let size = surface.size();
 
+        let projection_resources =
+            projection_resources.initialize(|| ProjectionGpuResources::new(device, queue));
+
+        if matches!(state.render_target, Eventually::Uninitialized) {
+            let view = surface
+                .create_view(device)
+                .map_err(crate::render::error::RenderError::from)?;
+            state.render_target = Eventually::Initialized(view);
+        }
+
+        let depth_msaa = if surface.is_multisampling_supported(settings.msaa) {
+            settings.msaa
+        } else {
+            Msaa { samples: 1 }
+        };
         state.depth_texture.reinitialize(
             || {
                 Texture::new(
@@ -63,16 +93,39 @@ impl System for ResourceSystem {
                     settings.depth_texture_format,
                     size.width(),
                     size.height(),
-                    if surface.is_multisampling_supported(settings.msaa) {
-                        settings.msaa
-                    } else {
-                        Msaa { samples: 1 }
-                    },
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    depth_msaa,
+                    // A host compositor reads the depth back through the depth copy pass.
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 )
             },
             &(size.width(), size.height()),
         );
+        if settings.depth_readout {
+            state.depth_readout_texture.reinitialize(
+                || {
+                    Texture::new(
+                        Some("depth readout texture"),
+                        device,
+                        DepthCopyPipeline::TARGET_FORMAT,
+                        size.width(),
+                        size.height(),
+                        Msaa { samples: 1 },
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                    )
+                },
+                &(size.width(), size.height()),
+            );
+        } else {
+            state.depth_readout_texture.take();
+        }
+        if state.eye_depth_target.is_some() || settings.depth_readout {
+            depth_copy.reinitialize(
+                || DepthCopyPipeline::new(device, depth_msaa.samples),
+                &depth_msaa.samples,
+            );
+        }
 
         state.multisampling_texture.reinitialize(
             || {
@@ -108,31 +161,47 @@ impl System for ResourceSystem {
                 device.create_buffer(&tile_view_buffer_desc),
                 tile_view_buffer_desc.size,
             ))
+            .with_buffer_destroyer(wgpu::Buffer::destroy)
         });
 
         mask_pipeline.initialize(|| {
-            let mask_shader = shaders::TileMaskShader {
+            let options = crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: true,
+                debug_stencil: false,
+                wireframe: false,
+                multisampling: surface.is_multisampling_supported(settings.msaa),
+                textured: false,
+            };
+            let flat_shader = shaders::FlatTileMaskShader {
+                format: surface.surface_format(),
+            };
+            let flat = TilePipeline::new(
+                "mask_pipeline_flat".into(),
+                *settings,
+                flat_shader.describe_vertex(),
+                flat_shader.describe_fragment(),
+                options,
+            )
+            .describe_render_pipeline()
+            .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
+
+            let globe_shader = shaders::TileMaskShader {
                 format: surface.surface_format(),
                 draw_colors: false,
                 debug_lines: false,
             };
-
-            let pipeline = TilePipeline::new(
+            let globe = TilePipeline::new(
                 "mask_pipeline".into(),
                 *settings,
-                mask_shader.describe_vertex(),
-                mask_shader.describe_fragment(),
-                true,
-                true,
-                false,
-                false,
-                surface.is_multisampling_supported(settings.msaa),
-                false,
-                false,
+                globe_shader.describe_vertex(),
+                globe_shader.describe_fragment(),
+                options,
             )
             .describe_render_pipeline()
-            .initialize(device);
-            MaskPipeline(pipeline)
+            .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
+
+            MaskPipeline { flat, globe }
         });
 
         Ok(())

@@ -29,7 +29,7 @@ jobs:
             platform: iOS Simulator
     name: Build ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
         uses: ./.github/actions/setup
         with:
@@ -49,7 +49,7 @@ jobs:
         if: ${{ matrix.fat-arch }}
         shell: bash
         run: just xcodebuild-archive-fat ${{ matrix.arch }} "${{ matrix.platform }}" ${{ matrix.fat-arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.name }}
           path: apple/build/*.xcarchive
@@ -59,6 +59,9 @@ jobs:
       - name: Test
         if: ${{ matrix.arch == 'x86_64' }} # TODO: We can only test on x86_64, this is current limitation
         shell: bash
+        env:
+          MTL_SHADER_VALIDATION: "1"
+          MTL_DEBUG_LAYER: "1"
         run: just test apple ${{ matrix.target }}
       - name: Check fat
         if: ${{ matrix.fat-target }}
@@ -67,13 +70,16 @@ jobs:
       - name: Test fat
         if: ${{ matrix.fat-target && matrix.fat-arch == 'x86_64' }} # TODO: We can only test on x86_64, this is current limitation
         shell: bash
+        env:
+          MTL_SHADER_VALIDATION: "1"
+          MTL_DEBUG_LAYER: "1"
         run: just check apple ${{ matrix.fat-target }}
 
   library-apple-test-xcode-project:
     name: Test XCode project
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
         uses: ./.github/actions/setup
         with:
@@ -90,21 +96,21 @@ jobs:
     needs:
       - library-apple
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
         uses: ./.github/actions/setup
       - name: Download fat-aarch64-x86_64-apple-darwin
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fat-aarch64-x86_64-apple-darwin
           path: apple/build/
       - name: Download aarch64-apple-ios
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aarch64-apple-ios
           path: apple/build/
       - name: Download aarch64-apple-ios-sim
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aarch64-apple-ios-sim
           path: apple/build/
@@ -117,4 +123,3 @@ jobs:
       - name: Build Swift Package (x86_64)
         shell: bash
         run: cd apple/MapLibreRs && swift build -v --arch=x86_64 --scratch-path .build-x86_64
-

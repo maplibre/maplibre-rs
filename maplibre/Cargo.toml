@@ -12,33 +12,84 @@ keywords.workspace = true
 categories.workspace = true
 authors.workspace = true
 
+[lints]
+workspace = true
+
 [features]
-# FIXME tcs: Remove raster from default
-default = ["raster"]
+default = ["native-io", "raster", "geojson", "mlt", "font-shaping"]
+# Enables the default native Tokio task scheduler and Reqwest HTTP transport.
+# Disable (`default-features = false`) to embed `maplibre` in pure-Rust apps with a custom runtime/loader.
+native-io = [
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:env_logger",
+    "dep:reqwest",
+    "dep:http-cache-reqwest",
+    "dep:reqwest-middleware",
+    "dep:rusqlite",
+]
 web-webgl = ["wgpu/webgl"]
 # Enable tracing using tracy on desktop/mobile and the chrome profiler on web
-trace = ["tracing-subscriber", "tracing-tracy"]
+trace = ["tracing-subscriber", "tracing-tracy", "wgpu/trace"]
 thread-safe-futures = []
 embed-static-tiles = ["maplibre-build-tools/sqlite"]
 headless = ["png"]
-raster = ["image"]
-geojson = []
+raster = []
+geojson = ["geozero/with-geojson"]
+# Reads MapLibre Tile (MLT) vector tiles. Its encoder dependencies reach `getrandom` 0.1,
+# which can be disabled on targets where tokio/reqwest native IO is unavailable.
+mlt = ["dep:mlt-core"]
+# Full in-process OpenType GSUB/GPOS complex text shaping (`harfrust`), outline SDF rasterization
+# (`skrifa` + `ab_glyph_rasterizer`), and WOFF2 Brotli decompression. On `wasm32` without this
+# feature, local CJK/fallback SDF glyphs are rasterized zero-download via browser `OffscreenCanvas`.
+font-shaping = [
+    "dep:harfrust",
+    "dep:skrifa",
+    "dep:read-fonts",
+    "dep:ab_glyph_rasterizer",
+    "dep:brotli-decompressor",
+    "dep:fontdb",
+]
 
 
-[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))'.dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
-tokio-util.workspace = true
-env_logger.workspace = true
-reqwest.workspace = true
-http-cache-reqwest.workspace = true
-reqwest-middleware.workspace = true
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos", target_os = "linux", target_os = "android", target_os = "windows"))'.dependencies]
+tokio = { workspace = true, optional = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true, optional = true }
+env_logger = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+http-cache-reqwest = { workspace = true, optional = true }
+reqwest-middleware = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 tracing-tracy = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "android")'.dependencies]
-reqwest.workspace = true
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontdb = { workspace = true, optional = true }
+image = { workspace = true, features = ["jpeg", "webp", "png", "gif"] }
+tile-grid.workspace = true
+moxcms = "0.9.1"
+fixed_decimal = { version = "0.7", features = ["ryu"] }
+icu_collator = "2.4"
+icu_decimal = { version = "2.4", features = ["alloc", "ryu"] }
+icu_locale_core = "2.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+image.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Blob", "Cache", "CacheStorage", "ImageBitmap", "Request", "RequestCache", "RequestInit",
+    "Response", "ResponseInit", "Headers", "Window", "WorkerGlobalScope", "WorkerLocation",
+    "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "TextMetrics", "ImageData",
+] }
 
 [dependencies]
+maplibre-coords = { path = "../crates/maplibre-coords", version = "0.1.0" }
+maplibre-tcs = { path = "../crates/maplibre-tcs", version = "0.1.0" }
+unicode-bidi = "0.3"
 async-trait.workspace = true
+futures.workspace = true
+flate2.workspace = true
 instant.workspace = true
 
 # Tracing
@@ -52,13 +103,15 @@ cgmath.workspace = true
 geo.workspace = true
 geo-types.workspace = true
 rstar.workspace = true
-geozero = { workspace = true, features = ["with-geojson"] }
-tile-grid.workspace = true
+geozero.workspace = true
+mlt-core = { workspace = true, optional = true }
+unicode-normalization.workspace = true
 
 # Rendering
 wgpu.workspace = true
 #wgpu = { git = "https://github.com/gfx-rs/wgpu.git", rev = "" }
 lyon.workspace = true
+earcut.workspace = true
 
 # cached = "0.32"
 
@@ -84,19 +137,51 @@ cint.workspace = true
 # Required by bevy renderer
 downcast-rs.workspace = true
 smallvec.workspace = true
+rustc-hash.workspace = true
 
-# Headless
+# Headless / Image decoding
 png = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
 
-# Text/glyphs
-prost = "0.13.1"
+# Text/glyphs and optional OpenType shaping
+prost = "0.14.4"
+harfrust = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
+read-fonts = { workspace = true, optional = true }
+ab_glyph_rasterizer = { workspace = true, optional = true }
+brotli-decompressor = { workspace = true, optional = true }
 
-# Symbols
-bitflags = { workspace = true }
-widestring = "1.1.0"
-guillotiere = "0.6.2"
+[dev-dependencies]
+futures = { workspace = true, features = ["executor", "async-await"] }
+geozero = { workspace = true, features = ["with-geojson"] }
+# Shaders stay WGSL; a native render node gets them through naga's own backends.
+naga = { workspace = true, features = ["msl-out", "spv-out"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+env_logger.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+image = { workspace = true, features = ["png"] }
+wasm-bindgen-test.workspace = true
+web-sys = { workspace = true, features = ["Window"] }
+
+[[test]]
+name = "headless_symbol_render"
+required-features = ["headless"]
+
+[[test]]
+name = "web_local_scheduler"
+required-features = ["headless"]
+
+[[test]]
+name = "web_sources"
+required-features = ["headless"]
+
+[[test]]
+name = "web_host_gpu_render"
+required-features = ["headless", "raster"]
 
 [build-dependencies]
 maplibre-build-tools = { path = "../maplibre-build-tools", version = "0.1.0" }
-prost-build = "0.13.1"
+prost-build = "0.14.4"
+serde_json.workspace = true
