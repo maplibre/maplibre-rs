@@ -5,7 +5,7 @@
 //! overlapping labels covers the other however the map is turned; the index buffer of each such
 //! layer is rewritten here when the bearing it was sorted for changes.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
     coords::WorldTileCoords,
@@ -37,10 +37,14 @@ fn bucket_angle_rad(bucket: u16) -> f64 {
 /// The quantized bearing bucket each layer's indices were last sorted for, by tile and allocation.
 #[derive(Default)]
 pub(super) struct DrawSort {
-    sorted: HashMap<(WorldTileCoords, String), (u64, u16)>,
+    sorted: HashMap<(WorldTileCoords, crate::style::StyleLayerId), (u64, u16)>,
 }
 
 impl DrawSort {
+    pub(super) fn might_need_sort(&self, bearing: f64) -> bool {
+        !self.sorted.is_empty() || bearing_bucket(bearing) != 0
+    }
+
     /// Returns `true` when any height-sorted symbol bucket in `layers` has not yet been ordered
     /// for `bearing`'s discrete angular bucket.
     pub(super) fn needs_bearing_sort(
@@ -49,24 +53,28 @@ impl DrawSort {
         (bearing, zoom): (f64, f64),
         layers: &[(u32, &SymbolLayerData, &SymbolPaint)],
     ) -> bool {
+        let bucket = bearing_bucket(bearing);
+        if self.sorted.is_empty() && bucket == 0 {
+            return false;
+        }
         let Some(Initialized(pool)) = world.resources.get::<Eventually<SymbolBufferPool>>() else {
             return false;
         };
-        let bucket = bearing_bucket(bearing);
         for (_, layer, paint) in layers {
             if !sorts_by_height(paint, zoom) {
                 continue;
             }
+            let layer_id = crate::style::StyleLayerId::intern(&layer.style_layer_id);
             let Some(entry) = pool.index().get_layers(layer.coords).and_then(|entries| {
                 entries
                     .iter()
-                    .find(|entry| entry.style_layer.id == layer.style_layer_id)
+                    .find(|entry| entry.style_layer_id == layer_id)
             }) else {
                 continue;
             };
             let sorted_for = self
                 .sorted
-                .get(&(layer.coords, layer.style_layer_id.clone()))
+                .get(&(layer.coords, layer_id))
                 .filter(|(allocation, _)| *allocation == entry.allocation_id())
                 .map_or(0_u16, |(_, b)| *b);
             if sorted_for != bucket {
@@ -78,18 +86,22 @@ impl DrawSort {
 
     /// Rewrites the indices of the `layers` that sort by height and were sorted for another
     /// bearing bucket; an upload that has not been sorted yet holds the unrotated (`0`) order.
+    /// Returns `true` when `budget` stopped work early with more buckets still needing sorting.
     pub(super) fn follow_bearing(
         &mut self,
         world: &crate::tcs::world::World,
         queue: &crate::render::upload_queue::UploadQueue,
         (bearing, zoom): (f64, f64),
         layers: &[(u32, &SymbolLayerData, &SymbolPaint)],
-    ) {
+        budget: Option<(std::time::Duration, usize)>,
+    ) -> bool {
         let Some(Initialized(pool)) = world.resources.get::<Eventually<SymbolBufferPool>>() else {
-            return;
+            return false;
         };
         let bucket = bearing_bucket(bearing);
         let sort_bearing = bucket_angle_rad(bucket);
+        let started = instant::Instant::now();
+        let mut sorted_this_call = 0_usize;
         // Uploads that left the pool take their entries with them.
         self.sorted
             .retain(|(coords, _), _| pool.index().get_layers(*coords).is_some());
@@ -97,26 +109,36 @@ impl DrawSort {
             if !sorts_by_height(paint, zoom) {
                 continue;
             }
+            let layer_id = crate::style::StyleLayerId::intern(&layer.style_layer_id);
             let Some(entry) = pool.index().get_layers(layer.coords).and_then(|entries| {
                 entries
                     .iter()
-                    .find(|entry| entry.style_layer.id == layer.style_layer_id)
+                    .find(|entry| entry.style_layer_id == layer_id)
             }) else {
                 continue;
             };
-            let key = (layer.coords, layer.style_layer_id.clone());
+            let key = (layer.coords, layer_id);
             let sorted_for = self
                 .sorted
                 .get(&key)
                 .filter(|(allocation, _)| *allocation == entry.allocation_id())
                 .map_or(0_u16, |(_, b)| *b);
             if sorted_for != bucket {
+                if let Some((max_time, max_buckets)) = budget {
+                    if sorted_this_call > 0
+                        && (sorted_this_call >= max_buckets || started.elapsed() >= max_time)
+                    {
+                        return true;
+                    }
+                }
                 if let Some(indices) = indices_in_order(layer, sort_bearing) {
                     pool.update_indices(queue, entry, &indices);
                 }
+                sorted_this_call += 1;
             }
             self.sorted.insert(key, (entry.allocation_id(), bucket));
         }
+        false
     }
 }
 
@@ -134,7 +156,8 @@ fn indices_in_order(layer: &SymbolLayerData, bearing: f64) -> Option<Vec<u32>> {
     }
     let mut indices = Vec::with_capacity(source.len());
     for index in drawn_order(&layer.features, bearing) {
-        indices.extend_from_slice(source.get(layer.features[index].indices.clone())?);
+        let feature = layer.features.get(index)?;
+        indices.extend_from_slice(source.get(feature.indices.clone())?);
     }
     Some(indices)
 }

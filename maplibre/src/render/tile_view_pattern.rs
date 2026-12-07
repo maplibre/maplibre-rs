@@ -11,9 +11,11 @@ use std::{mem::size_of, ops::Range};
 pub(crate) use availability::SourceTiles;
 pub use availability::{HasTile, KindSources, QueryHasTile, ViewTileSources};
 use cgmath::Matrix4;
+pub(crate) use pattern::compute_memo_key;
 pub use pattern::{
     covering_shapes_for, RasterCoverings, TileMetadataOverflow, TileViewPattern,
-    COMPLETE_CHILDREN_SEARCH_DEPTH, DEFAULT_TILE_VIEW_PATTERN_SIZE,
+    TileViewPatternMemo, CHILDREN_SEARCH_DEPTH, COMPLETE_CHILDREN_SEARCH_DEPTH,
+    DEFAULT_TILE_VIEW_PATTERN_SIZE,
 };
 
 use crate::{
@@ -207,6 +209,17 @@ impl TileShape {
         shape
     }
 
+    /// Updates zoom scaling and tile transform in place while keeping coordinates and wrap.
+    pub(crate) fn set_zoom(&mut self, zoom: Zoom) {
+        self.zoom_factor = zoom.scale_to_tile(&self.coords);
+        let tiles = 1_i64 << u32::from(u8::from(self.coords.z));
+        let placed = WorldTileCoords {
+            x: (i64::from(self.coords.x) + i64::from(self.wrap) * tiles) as i32,
+            ..self.coords
+        };
+        self.transform = placed.transform_for_zoom(zoom);
+    }
+
     /// The shape drawn `wrap` worlds over, where the view sees a copy of the world.
     fn wrapped(&mut self, wrap: i32, zoom: Zoom) {
         let tiles = 1_i64 << u32::from(u8::from(self.coords.z));
@@ -285,6 +298,25 @@ pub struct ShapeDrawData {
 }
 
 impl ShapeDrawData {
+    /// Builds draw metadata directly from a tile coordinate and pre-uploaded buffer range
+    /// without constructing a temporary `TileShape` or `Matrix4<f64>`.
+    #[inline]
+    pub(crate) fn from_buffer_range(
+        coords: WorldTileCoords,
+        buffer_range: Range<wgpu::BufferAddress>,
+    ) -> Self {
+        Self {
+            buffer_start: buffer_range.start,
+            coords,
+            wrap: 0,
+            buffer_len: u32::try_from(buffer_range.end.saturating_sub(buffer_range.start))
+                .unwrap_or(u32::MAX),
+            stencil_reference: coords.stencil_reference_value_3d(),
+            within_another: false,
+            has_buffer_range: true,
+        }
+    }
+
     /// Tile coordinate represented by this entry.
     #[inline]
     pub fn coords(&self) -> WorldTileCoords {

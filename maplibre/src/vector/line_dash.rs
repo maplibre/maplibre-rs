@@ -1,38 +1,57 @@
 //! A small repeating distance texture for each evaluated line dash pattern.
+use std::time::Duration;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::style::{
-    layer::LayerPaint,
-    property::{NumberList, StyleProperty},
-    Style, StyleLayerId,
+use crate::{
+    render::upload_queue::UploadQueue,
+    style::{
+        layer::{LayerPaint, LinePaint, StyleLayer},
+        Style, StyleLayerId,
+    },
 };
 
+mod crossfade;
+mod entry;
 mod image;
-use image::{image_uniform, line_image, pattern_image, ramp_texture, LineImage};
+mod pixels;
+use crossfade::{
+    eval_floor_width, evaluate_dash_patterns, CrossfadeParameters, ZoomHistory,
+    DEFAULT_FADE_DURATION,
+};
+use entry::{create_entry, DashEntry, DashSpec};
+use image::{line_image, pattern_image, LineImage};
+use pixels::dash_scale;
+#[cfg(test)]
+use pixels::{build_dash_texture_pixels, WIDTH};
 
-const WIDTH: u32 = 256;
+const SETTLED_CROSSFADE: CrossfadeParameters = CrossfadeParameters {
+    from_scale: 1.0,
+    to_scale: 1.0,
+    mix: 1.0,
+    fade_t: 1.0,
+};
 
-struct DashEntry {
-    pattern: Vec<f64>,
-    /// Whether the dashes end in round caps, which the texture then encodes across the line.
-    round: bool,
-    image: LineImage,
-    binding: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
-    dash_texture: wgpu::Texture,
-    ramp_texture: wgpu::Texture,
-    period: f32,
-    /// The fractional-zoom scale of the dashes the uniform holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DashUpdateKey {
+    style_rev: u64,
+    images_len: usize,
+    floor_z_bits: u32,
+    scale_bits: u32,
+    from_scale_bits: u32,
+    to_scale_bits: u32,
+    mix_bits: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DashFrameParams {
+    zoom: f64,
+    floor_z: f64,
+    zooming_in: bool,
     scale: f32,
+    crossfade: CrossfadeParameters,
 }
 
-impl Drop for DashEntry {
-    fn drop(&mut self) {
-        self.uniform.destroy();
-        self.dash_texture.destroy();
-        self.ramp_texture.destroy();
-    }
-}
 pub(crate) struct LineDashResources {
     pub(crate) layout: wgpu::BindGroupLayout,
     entries: FxHashMap<StyleLayerId, DashEntry>,
@@ -40,13 +59,14 @@ pub(crate) struct LineDashResources {
     /// Layers whose pattern varies by feature, and the entry of each style image by its key.
     per_feature: FxHashSet<StyleLayerId>,
     images: FxHashMap<u32, DashEntry>,
+    zoom_history: ZoomHistory,
+    last_update: Option<DashUpdateKey>,
+    last_pattern_epoch: Option<(u64, usize, u32, bool)>,
+    has_line_pattern_layer: bool,
 }
 
 impl LineDashResources {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &crate::render::upload_queue::UploadQueue,
-    ) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, queue: &UploadQueue) -> Self {
         let layout = crate::render::resource::create_bind_group_layout_cached(
             device,
             Some("line dash layout"),
@@ -69,7 +89,7 @@ impl LineDashResources {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -99,8 +119,13 @@ impl LineDashResources {
             device,
             queue,
             &layout,
-            (&[], false),
-            (&LineImage::None, 1.0),
+            DashSpec {
+                from_pattern: &[],
+                to_pattern: &[],
+                round: false,
+                floor_width: 1.0,
+            },
+            (&LineImage::None, 1.0, SETTLED_CROSSFADE),
         );
         Self {
             layout,
@@ -108,15 +133,87 @@ impl LineDashResources {
             solid,
             per_feature: FxHashSet::default(),
             images: FxHashMap::default(),
+            zoom_history: ZoomHistory::default(),
+            last_update: None,
+            last_pattern_epoch: None,
+            has_line_pattern_layer: false,
         }
     }
 
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
-        queue: &crate::render::upload_queue::UploadQueue,
+        queue: &UploadQueue,
         style: &Style,
         zoom: f64,
+        now: Option<Duration>,
+    ) -> bool {
+        self.zoom_history.update(zoom, now);
+        let crossfade = self
+            .zoom_history
+            .crossfade(zoom, now, DEFAULT_FADE_DURATION);
+        let scale = dash_scale(zoom);
+        let floor_z = zoom.floor();
+        let floor_z_bits = (floor_z as f32).to_bits();
+        let key = DashUpdateKey {
+            style_rev: style.revision(),
+            images_len: style.images.len(),
+            floor_z_bits,
+            scale_bits: scale.to_bits(),
+            from_scale_bits: crossfade.from_scale.to_bits(),
+            to_scale_bits: crossfade.to_scale.to_bits(),
+            mix_bits: crossfade.mix.to_bits(),
+        };
+        if self.last_update == Some(key) {
+            return crossfade.fade_t < 1.0 && self.has_active_dash();
+        }
+        let zooming_in = self.zoom_history.zooming_in(zoom);
+        let pattern_epoch = (
+            style.revision(),
+            style.images.len(),
+            floor_z_bits,
+            zooming_in,
+        );
+        if self.last_pattern_epoch == Some(pattern_epoch) && !self.has_line_pattern_layer {
+            self.update_entries_uniforms_only(queue, scale, crossfade);
+            self.last_update = Some(key);
+            return crossfade.fade_t < 1.0 && self.has_active_dash();
+        }
+        let params = DashFrameParams {
+            zoom,
+            floor_z,
+            zooming_in,
+            scale,
+            crossfade,
+        };
+        self.sync_entries_epoch(device, queue, style, params);
+        self.last_pattern_epoch = Some(pattern_epoch);
+        self.last_update = Some(key);
+        crossfade.fade_t < 1.0 && self.has_active_dash()
+    }
+
+    fn update_entries_uniforms_only(
+        &mut self,
+        queue: &UploadQueue,
+        scale: f32,
+        crossfade: CrossfadeParameters,
+    ) {
+        for entry in self.entries.values_mut() {
+            let floor_width = entry.floor_width;
+            entry.refresh_uniform(queue, scale, crossfade, floor_width);
+        }
+        for entry in self.images.values_mut() {
+            let floor_width = entry.floor_width;
+            entry.refresh_uniform(queue, scale, crossfade, floor_width);
+        }
+    }
+
+    fn sync_entries_epoch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &UploadQueue,
+        style: &Style,
+        params: DashFrameParams,
     ) {
         self.entries.retain(|id, entry| {
             let keep = style.layers.iter().any(|layer| layer.layer_id() == *id);
@@ -125,7 +222,77 @@ impl LineDashResources {
             }
             keep
         });
-        let scale = dash_scale(zoom);
+        self.sync_per_feature_layers(style);
+        self.has_line_pattern_layer = style.layers.iter().any(|layer| {
+            matches!(
+                &layer.paint,
+                Some(LayerPaint::Line(paint)) if paint.line_pattern.is_some()
+            )
+        });
+        self.update_images(device, queue, style, params.scale, params.crossfade);
+        for layer in &style.layers {
+            let Some(LayerPaint::Line(paint)) = &layer.paint else {
+                continue;
+            };
+            self.sync_layer_entry(device, queue, style, (layer, paint), params);
+        }
+    }
+
+    fn sync_layer_entry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &UploadQueue,
+        style: &Style,
+        (layer, paint): (&StyleLayer, &LinePaint),
+        params: DashFrameParams,
+    ) {
+        let layer_id = layer.layer_id();
+        let (from_pattern, to_pattern) =
+            evaluate_dash_patterns(paint, params.floor_z, params.zooming_in);
+        let image = line_image(paint, style, params.zoom);
+        let floor_width = eval_floor_width(paint, params.zoom);
+        let round = (!from_pattern.is_empty() || !to_pattern.is_empty())
+            && crate::style::line_stroke::LineStroke::of_layer(layer).cap
+                == crate::style::line_stroke::LineCap::Round;
+        if from_pattern.is_empty() && to_pattern.is_empty() && image == LineImage::None {
+            if let Some(old) = self.entries.remove(&layer_id) {
+                queue.cancel_staged_buffer(&old.uniform);
+            }
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&layer_id).filter(|entry| {
+            entry.from_pattern == from_pattern
+                && entry.to_pattern == to_pattern
+                && entry.round == round
+                && entry.image == image
+        }) {
+            entry.refresh_uniform(queue, params.scale, params.crossfade, floor_width);
+            return;
+        }
+        let created = create_entry(
+            device,
+            queue,
+            &self.layout,
+            DashSpec {
+                from_pattern: &from_pattern,
+                to_pattern: &to_pattern,
+                round,
+                floor_width,
+            },
+            (&image, params.scale, params.crossfade),
+        );
+        if let Some(old) = self.entries.insert(layer_id, created) {
+            queue.cancel_staged_buffer(&old.uniform);
+        }
+    }
+
+    fn has_active_dash(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.to_period > 0.0 || entry.from_period > 0.0)
+    }
+
+    fn sync_per_feature_layers(&mut self, style: &Style) {
         self.per_feature.clear();
         self.per_feature.extend(
             style
@@ -140,61 +307,16 @@ impl LineDashResources {
                 .filter(|layer| matches!(layer.paint, Some(LayerPaint::Line(_))))
                 .map(|layer| layer.layer_id()),
         );
-        self.update_images(device, queue, style, scale);
-        for layer in &style.layers {
-            let Some(LayerPaint::Line(paint)) = &layer.paint else {
-                continue;
-            };
-            let layer_id = layer.layer_id();
-            let pattern = paint
-                .line_dasharray
-                .as_ref()
-                .and_then(|value| {
-                    StyleProperty::<NumberList>::parse(value).evaluate_at_zoom(zoom.floor())
-                })
-                .map_or_else(Vec::new, |values| normalize_pattern(values.0));
-            let image = line_image(paint, style, zoom);
-            let round = !pattern.is_empty()
-                && crate::style::line_stroke::LineStroke::of_layer(layer).cap
-                    == crate::style::line_stroke::LineCap::Round;
-            if pattern.is_empty() && image == LineImage::None {
-                if let Some(old) = self.entries.remove(&layer_id) {
-                    queue.cancel_staged_buffer(&old.uniform);
-                }
-                continue;
-            }
-            if let Some(entry) = self.entries.get_mut(&layer_id).filter(|entry| {
-                entry.pattern == pattern && entry.round == round && entry.image == image
-            }) {
-                if entry.scale != scale {
-                    entry.scale = scale;
-                    let uniform = image_uniform(entry.period, &entry.image, entry.round, scale);
-                    queue.write_buffer(&entry.uniform, 0, bytemuck::cast_slice(&uniform));
-                }
-                continue;
-            }
-            if let Some(old) = self.entries.insert(
-                layer_id,
-                create_entry(
-                    device,
-                    queue,
-                    &self.layout,
-                    (&pattern, round),
-                    (&image, scale),
-                ),
-            ) {
-                queue.cancel_staged_buffer(&old.uniform);
-            }
-        }
     }
 
     /// Keeps an entry for every image of the style while a line layer picks its image per feature.
     fn update_images(
         &mut self,
         device: &wgpu::Device,
-        queue: &crate::render::upload_queue::UploadQueue,
+        queue: &UploadQueue,
         style: &Style,
         scale: f32,
+        crossfade: CrossfadeParameters,
     ) {
         if self.per_feature.is_empty() {
             for (_, old) in self.images.drain() {
@@ -217,19 +339,20 @@ impl LineDashResources {
                 .get_mut(&key)
                 .filter(|entry| entry.image == line_image)
             {
-                if entry.scale != scale {
-                    entry.scale = scale;
-                    let uniform = image_uniform(entry.period, &entry.image, false, scale);
-                    queue.write_buffer(&entry.uniform, 0, bytemuck::cast_slice(&uniform));
-                }
+                entry.refresh_uniform(queue, scale, crossfade, -1.0);
                 continue;
             }
             let entry = create_entry(
                 device,
                 queue,
                 &self.layout,
-                (&[], false),
-                (&line_image, scale),
+                DashSpec {
+                    from_pattern: &[],
+                    to_pattern: &[],
+                    round: false,
+                    floor_width: -1.0,
+                },
+                (&line_image, scale, crossfade),
             );
             if let Some(old) = self.images.insert(key, entry) {
                 queue.cancel_staged_buffer(&old.uniform);
@@ -253,211 +376,10 @@ impl LineDashResources {
     pub(crate) fn binding(&self, layer: StyleLayerId) -> &wgpu::BindGroup {
         &self.entries.get(&layer).unwrap_or(&self.solid).binding
     }
-}
 
-/// The pattern as GL JS's line atlas reads it: an odd-length array joins its last dash to its
-/// first, and a gap of zero length joins the dashes either side of it, so a pattern with no
-/// real gap is a solid line.
-fn normalize_pattern(pattern: Vec<f64>) -> Vec<f64> {
-    if pattern.iter().any(|v| !v.is_finite() || *v < 0.0) || pattern.len() < 2 {
-        return Vec::new();
-    }
-    let mut parts = pattern;
-    if parts.len() % 2 == 1 {
-        let last = parts.pop().unwrap_or(0.0);
-        parts[0] += last;
-    }
-    let mut merged = vec![parts[0]];
-    for pair in parts[1..].chunks(2) {
-        match pair {
-            [gap, dash] if *gap == 0.0 => {
-                if let Some(last) = merged.last_mut() {
-                    *last += dash;
-                }
-            }
-            [gap, dash] => merged.extend([*gap, *dash]),
-            [gap] if *gap > 0.0 => merged.push(*gap),
-            _ => {}
-        }
-    }
-    if merged.len() % 2 == 1 {
-        if merged.len() == 1 {
-            return Vec::new();
-        }
-        // The pattern ended on a dash that the first one continues.
-        let last = merged.pop().unwrap_or(0.0);
-        merged[0] += last;
-    }
-    if merged.iter().sum::<f64>() <= 0.0 {
-        merged.clear();
-    }
-    merged
-}
-
-fn dash_pixels(pattern: &[f64]) -> (Vec<u8>, f32) {
-    let period = pattern.iter().sum::<f64>();
-    if period <= 0.0 {
-        return (vec![255; WIDTH as usize * 4], 0.0);
-    }
-    let mut pixels = Vec::with_capacity(WIDTH as usize * 4);
-    for x in 0..WIDTH {
-        let position = (f64::from(x) + 0.5) / f64::from(WIDTH) * period;
-        let mut edge = 0.0;
-        let mut distance = period;
-        let mut visible = true;
-        for (index, length) in pattern.iter().enumerate() {
-            if position >= edge && position < edge + length {
-                visible = index % 2 == 0;
-            }
-            let delta = (position - edge).abs();
-            distance = distance.min(delta.min(period - delta));
-            edge += length;
-        }
-        let value = (128.0 + distance / period * 254.0 * if visible { 1.0 } else { -1.0 })
-            .clamp(0.0, 255.0) as u8;
-        pixels.extend([value, value, value, 255]);
-    }
-    (pixels, period as f32)
-}
-
-/// Rows either side of the centre of a round dash's texture.
-const ROUND_HALF_ROWS: i32 = 7;
-
-/// The dash texture with round caps: one row per step across the line, each holding the signed
-/// distance to the dash shape at that height, so a dash and a gap end in half circles.
-fn round_dash_pixels(pattern: &[f64]) -> (Vec<u8>, f32, u32) {
-    let period = pattern.iter().sum::<f64>();
-    let rows = (2 * ROUND_HALF_ROWS + 1) as u32;
-    if period <= 0.0 {
-        return (vec![255; WIDTH as usize * rows as usize * 4], 0.0, rows);
-    }
-    let stretch = f64::from(WIDTH) / period;
-    let half = stretch / 2.0;
-    let mut bounds = Vec::with_capacity(pattern.len());
-    let mut edge = 0.0;
-    for length in pattern {
-        bounds.push((edge * stretch, (edge + length) * stretch));
-        edge += length;
-    }
-    let mut pixels = Vec::with_capacity(WIDTH as usize * rows as usize * 4);
-    for row in -ROUND_HALF_ROWS..=ROUND_HALF_ROWS {
-        let middle = f64::from(row) / f64::from(ROUND_HALF_ROWS) * (half + 1.0);
-        for x in 0..WIDTH {
-            let x = f64::from(x);
-            let (index, (left, right)) = bounds
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, (_, right))| x <= *right)
-                .unwrap_or((bounds.len() - 1, bounds[bounds.len() - 1]));
-            let nearest = (x - left).abs().min((x - right).abs());
-            let signed = if index % 2 == 0 {
-                (nearest * nearest + (half - middle.abs()).powi(2)).sqrt()
-            } else {
-                half - (nearest * nearest + middle * middle).sqrt()
-            };
-            let value = (128.0 + signed / f64::from(WIDTH) * 254.0).clamp(0.0, 255.0) as u8;
-            pixels.extend([value, value, value, 255]);
-        }
-    }
-    (pixels, period as f32, rows)
-}
-
-/// Dashes are laid out in tile units of the whole zoom below the view's, as GL JS does, so
-/// between whole zooms they grow with the map instead of holding their size on screen.
-fn dash_scale(zoom: f64) -> f32 {
-    2.0_f64.powf(zoom - zoom.floor()) as f32
-}
-
-fn create_entry(
-    device: &wgpu::Device,
-    queue: &crate::render::upload_queue::UploadQueue,
-    layout: &wgpu::BindGroupLayout,
-    (pattern, round): (&[f64], bool),
-    (image, scale): (&LineImage, f32),
-) -> DashEntry {
-    let (pixels, period, rows) = if round {
-        round_dash_pixels(pattern)
-    } else {
-        let (pixels, period) = dash_pixels(pattern);
-        (pixels, period, 1)
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("line dash distance"),
-        size: wgpu::Extent3d {
-            width: WIDTH,
-            height: rows,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        texture.as_image_copy(),
-        &pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(WIDTH * 4),
-            rows_per_image: Some(rows),
-        },
-        texture.size(),
-    );
-    let view = texture.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        address_mode_u: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-    let uniform = queue.create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("line dash period"),
-            contents: bytemuck::cast_slice(&image_uniform(period, image, round, scale)),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    );
-    let (ramp_texture, ramp_view, ramp_sampler) = ramp_texture(device, queue, image);
-    let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("line dash"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&ramp_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::Sampler(&ramp_sampler),
-            },
-        ],
-    });
-    DashEntry {
-        pattern: pattern.to_vec(),
-        round,
-        image: image.clone(),
-        binding,
-        uniform,
-        dash_texture: texture,
-        ramp_texture,
-        period,
-        scale,
+    #[inline]
+    pub(crate) fn is_plain_solid(&self, layer: StyleLayerId) -> bool {
+        !self.entries.contains_key(&layer) && !self.per_feature.contains(&layer)
     }
 }
 

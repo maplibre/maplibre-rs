@@ -24,27 +24,19 @@ pub mod draw_graph {
 /// GPU pipelines writing tile identities into stencil for flat/drape vs globe clipped draws.
 pub struct MaskPipeline {
     /// Early-stencil Mercator/drape pipeline with no fragment `discard`.
-    pub flat: wgpu::RenderPipeline,
+    pub flat: Option<wgpu::RenderPipeline>,
     /// Globe pipeline discarding back-hemisphere fragments (`horizon_distance < 0.0`).
-    pub globe: wgpu::RenderPipeline,
+    pub globe: Option<wgpu::RenderPipeline>,
 }
 
 impl MaskPipeline {
     /// Selects the globe horizon-clipping variant when `globe` is active, or the early-stencil flat variant.
-    pub fn for_globe(&self, globe: bool) -> &wgpu::RenderPipeline {
+    pub fn for_globe(&self, globe: bool) -> Option<&wgpu::RenderPipeline> {
         if globe {
-            &self.globe
+            self.globe.as_ref()
         } else {
-            &self.flat
+            self.flat.as_ref()
         }
-    }
-}
-
-impl Deref for MaskPipeline {
-    type Target = wgpu::RenderPipeline;
-
-    fn deref(&self) -> &Self::Target {
-        &self.flat
     }
 }
 
@@ -57,7 +49,7 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
     fn build(
         &self,
         schedule: &mut Schedule,
-        _kernel: Rc<Kernel<E>>,
+        kernel: Rc<Kernel<E>>,
         world: &mut World,
         renderer: &mut crate::render::Renderer,
     ) -> Result<(), crate::plugin::PluginError> {
@@ -118,19 +110,45 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
         )?;
         schedule.add_stage(
             RenderStageLabel::Render,
-            SystemStage::default()
-                .with_system(super::gpu_timer::gpu_timer_system)
-                .with_system(SystemContainer::new(GraphRunnerSystem)),
+            SystemStage::default().with_system(SystemContainer::new(GraphRunnerSystem)),
         )?;
         schedule.add_stage(
             RenderStageLabel::Cleanup,
             SystemStage::default()
                 .with_system(cleanup_system)
-                .with_system(retention_system),
+                .with_system(retention_system)
+                .with_system(SystemContainer::new(StopCancelledSystem::new(&kernel))),
         )?;
         // A frame that fails part-way still clears its render phases, or the next frame
         // draws its items twice.
         schedule.run_after_failure(RenderStageLabel::Cleanup)?;
+        Ok(())
+    }
+}
+
+struct StopCancelledSystem<E: Environment> {
+    kernel: Rc<Kernel<E>>,
+}
+
+impl<E: Environment> StopCancelledSystem<E> {
+    fn new(kernel: &Rc<Kernel<E>>) -> Self {
+        Self {
+            kernel: kernel.clone(),
+        }
+    }
+}
+
+impl<E: Environment> crate::tcs::system::System for StopCancelledSystem<E> {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "stop_cancelled".into()
+    }
+
+    fn run(
+        &mut self,
+        crate::context::MapContext { world, .. }: &mut crate::context::MapContext,
+    ) -> crate::tcs::system::SystemResult {
+        crate::io::tile_retry::stop_cancelled(world, self.kernel.apc());
+        crate::io::apc::AsyncProcedureCall::flush_calls(self.kernel.apc());
         Ok(())
     }
 }

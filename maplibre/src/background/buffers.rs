@@ -1,9 +1,18 @@
 //! Persistent GPU buffers and metadata construction for background, sky, and atmosphere rendering.
 
-use cgmath::{Matrix3, Matrix4, SquareMatrix, Vector3};
+mod globe_uniform;
+mod scratch;
+mod sky;
+
+#[cfg(test)]
+pub(crate) use globe_uniform::globe_layer_bind_group_layout;
+use globe_uniform::GlobeLayerUniformPool;
+pub use scratch::world_rows;
+pub(crate) use scratch::{fill_globe_tiles, world_rows_with_vp, BackgroundScratch};
+pub use sky::{sky_metadata, sky_metadata_with_camera};
 
 use crate::{
-    coords::{WorldTileCoords, TILE_SIZE},
+    coords::WorldTileCoords,
     render::{
         shaders::{
             AtmosphereLayerMetadata, BackgroundLayerMetadata, ShaderTileMetadata, SkyLayerMetadata,
@@ -19,6 +28,10 @@ use crate::{
 pub struct BackgroundBuffers {
     /// Background layer paint metadata.
     pub metadata_buffer: wgpu::Buffer,
+    /// Dynamic uniform bind group supplying [`GlobeBackgroundUniform`] at `@group(1)`.
+    pub globe_layer_bind_group: wgpu::BindGroup,
+    /// Byte stride between entries in [`Self::globe_layer_bind_group`].
+    pub globe_layer_stride: u32,
     /// Instance of each background style layer in `metadata_buffer`.
     pub instances: rustc_hash::FxHashMap<crate::style::StyleLayerId, u32>,
     /// The tile transform of each of `globe_tiles`, in order, used by globe meshes.
@@ -29,6 +42,12 @@ pub struct BackgroundBuffers {
     pub atmosphere_metadata_buffer: wgpu::Buffer,
     /// Sky colours and horizon, when the style has a sky the frame draws.
     pub sky_metadata_buffer: Option<wgpu::Buffer>,
+    /// Whether an unclipped flat background fills the entire viewport cleanly.
+    pub flat_covers_viewport: bool,
+    /// Solid-color background layers whose evaluated alpha is `1.0` (`blend: None` eligible).
+    pub opaque_layers: rustc_hash::FxHashSet<crate::style::StyleLayerId>,
+    /// Generation matching [`BackgroundGpuBuffers`] buffer allocations; skips handle clones when unchanged.
+    pub(crate) buffer_generation: u64,
 }
 
 /// Persistent GPU buffers updated in place via `UploadQueue::write_buffer`.
@@ -38,16 +57,23 @@ pub struct BackgroundBuffers {
 /// per-frame GPU buffer creation.
 #[derive(Default)]
 pub struct BackgroundGpuBuffers {
-    inner: Option<AllocatedBuffers>,
+    pub(super) inner: Option<AllocatedBuffers>,
+    pub(crate) scratch: BackgroundScratch,
 }
 
-struct AllocatedBuffers {
-    metadata_buffer: wgpu::Buffer,
-    metadata_capacity: usize,
-    tile_metadata_buffer: wgpu::Buffer,
-    tile_metadata_capacity: usize,
+pub(super) struct AllocatedBuffers {
+    pub(super) metadata_buffer: wgpu::Buffer,
+    pub(super) metadata_capacity: usize,
+    pub(super) last_metadata_bytes: Vec<u8>,
+    pub(super) globe_uniform: GlobeLayerUniformPool,
+    pub(super) tile_metadata_buffer: wgpu::Buffer,
+    pub(super) tile_metadata_capacity: usize,
+    pub(super) last_tile_metadata_bytes: Vec<u8>,
     atmosphere_metadata_buffer: wgpu::Buffer,
+    last_atmosphere_bytes: Option<[u8; std::mem::size_of::<AtmosphereLayerMetadata>()]>,
     sky_metadata_buffer: wgpu::Buffer,
+    last_sky_bytes: Option<[u8; std::mem::size_of::<SkyLayerMetadata>()]>,
+    pub(super) buffer_generation: u64,
 }
 
 impl Drop for AllocatedBuffers {
@@ -60,8 +86,9 @@ impl Drop for AllocatedBuffers {
 }
 
 impl AllocatedBuffers {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let metadata_capacity = BackgroundGpuBuffers::INITIAL_METADATA_CAPACITY;
+        let globe_uniform = GlobeLayerUniformPool::new(device, metadata_capacity);
         let metadata_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Background Metadata Buffer"),
             size: (metadata_capacity * std::mem::size_of::<BackgroundLayerMetadata>())
@@ -98,12 +125,79 @@ impl AllocatedBuffers {
         Self {
             metadata_buffer,
             metadata_capacity,
+            last_metadata_bytes: Vec::new(),
+            globe_uniform,
             tile_metadata_buffer,
             tile_metadata_capacity,
+            last_tile_metadata_bytes: Vec::new(),
             atmosphere_metadata_buffer,
+            last_atmosphere_bytes: None,
             sky_metadata_buffer,
+            last_sky_bytes: None,
+            buffer_generation: 1,
         }
     }
+}
+
+impl AllocatedBuffers {
+    pub(super) fn bump_generation(&mut self) {
+        self.buffer_generation = self.buffer_generation.wrapping_add(1).max(1);
+    }
+}
+
+fn write_slice_if_changed(
+    queue: &UploadQueue,
+    buffer: &wgpu::Buffer,
+    bytes: &[u8],
+    cached: &mut Vec<u8>,
+) {
+    if cached.as_slice() != bytes {
+        queue.write_buffer(buffer, 0, bytes);
+        cached.clear();
+        cached.extend_from_slice(bytes);
+    }
+}
+
+fn write_pod_if_changed<const N: usize>(
+    queue: &UploadQueue,
+    buffer: &wgpu::Buffer,
+    bytes: &[u8],
+    cached: &mut Option<[u8; N]>,
+) {
+    if cached.as_ref().is_none_or(|prev| prev.as_slice() != bytes) {
+        queue.write_buffer(buffer, 0, bytes);
+        *cached = bytes.try_into().ok();
+    }
+}
+
+pub(super) fn write_buffer_slice<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    queue: &UploadQueue,
+    buffer: &mut wgpu::Buffer,
+    capacity: &mut usize,
+    last_bytes: &mut Vec<u8>,
+    label: &str,
+    items: &[T],
+) -> bool {
+    let needed_capacity = items.len().max(1);
+    let reallocated = needed_capacity > *capacity;
+    if reallocated {
+        let new_capacity = (*capacity * 2).max(needed_capacity);
+        queue.cancel_staged_buffer(buffer);
+        buffer.destroy();
+        *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (new_capacity * std::mem::size_of::<T>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        *capacity = new_capacity;
+        last_bytes.clear();
+    }
+    if !items.is_empty() {
+        write_slice_if_changed(queue, buffer, bytemuck::cast_slice(items), last_bytes);
+    }
+    reallocated
 }
 
 impl BackgroundGpuBuffers {
@@ -132,22 +226,18 @@ impl BackgroundGpuBuffers {
         metadatas: &[BackgroundLayerMetadata],
     ) -> &wgpu::Buffer {
         let inner = self.ensure_allocated(device);
-        let needed_capacity = metadatas.len().max(1);
-        if needed_capacity > inner.metadata_capacity {
-            let new_capacity = (inner.metadata_capacity * 2).max(needed_capacity);
-            queue.cancel_staged_buffer(&inner.metadata_buffer);
-            inner.metadata_buffer.destroy();
-            inner.metadata_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Background Metadata Buffer"),
-                size: (new_capacity * std::mem::size_of::<BackgroundLayerMetadata>())
-                    as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            inner.metadata_capacity = new_capacity;
-        }
-        if !metadatas.is_empty() {
-            queue.write_buffer(&inner.metadata_buffer, 0, bytemuck::cast_slice(metadatas));
+        let slice_realloc = write_buffer_slice(
+            device,
+            queue,
+            &mut inner.metadata_buffer,
+            &mut inner.metadata_capacity,
+            &mut inner.last_metadata_bytes,
+            "Background Metadata Buffer",
+            metadatas,
+        );
+        let uniform_realloc = inner.globe_uniform.write_layers(device, queue, metadatas);
+        if slice_realloc || uniform_realloc {
+            inner.bump_generation();
         }
         &inner.metadata_buffer
     }
@@ -160,26 +250,16 @@ impl BackgroundGpuBuffers {
         tile_metadata: &[ShaderTileMetadata],
     ) -> &wgpu::Buffer {
         let inner = self.ensure_allocated(device);
-        let needed_capacity = tile_metadata.len().max(1);
-        if needed_capacity > inner.tile_metadata_capacity {
-            let new_capacity = (inner.tile_metadata_capacity * 2).max(needed_capacity);
-            queue.cancel_staged_buffer(&inner.tile_metadata_buffer);
-            inner.tile_metadata_buffer.destroy();
-            inner.tile_metadata_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Globe Background Tile Metadata Buffer"),
-                size: (new_capacity * std::mem::size_of::<ShaderTileMetadata>())
-                    as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            inner.tile_metadata_capacity = new_capacity;
-        }
-        if !tile_metadata.is_empty() {
-            queue.write_buffer(
-                &inner.tile_metadata_buffer,
-                0,
-                bytemuck::cast_slice(tile_metadata),
-            );
+        if write_buffer_slice(
+            device,
+            queue,
+            &mut inner.tile_metadata_buffer,
+            &mut inner.tile_metadata_capacity,
+            &mut inner.last_tile_metadata_bytes,
+            "Globe Background Tile Metadata Buffer",
+            tile_metadata,
+        ) {
+            inner.bump_generation();
         }
         &inner.tile_metadata_buffer
     }
@@ -192,10 +272,11 @@ impl BackgroundGpuBuffers {
         metadata: &AtmosphereLayerMetadata,
     ) -> &wgpu::Buffer {
         let inner = self.ensure_allocated(device);
-        queue.write_buffer(
+        write_pod_if_changed(
+            queue,
             &inner.atmosphere_metadata_buffer,
-            0,
             bytemuck::bytes_of(metadata),
+            &mut inner.last_atmosphere_bytes,
         );
         &inner.atmosphere_metadata_buffer
     }
@@ -208,7 +289,12 @@ impl BackgroundGpuBuffers {
         sky: &SkyLayerMetadata,
     ) -> &wgpu::Buffer {
         let inner = self.ensure_allocated(device);
-        queue.write_buffer(&inner.sky_metadata_buffer, 0, bytemuck::bytes_of(sky));
+        write_pod_if_changed(
+            queue,
+            &inner.sky_metadata_buffer,
+            bytemuck::bytes_of(sky),
+            &mut inner.last_sky_bytes,
+        );
         &inner.sky_metadata_buffer
     }
 
@@ -253,25 +339,49 @@ impl BackgroundGpuBuffers {
 /// near an eye standing on the globe follows the sphere as closely as the tiles drawn there;
 /// the world tile while no covering is selected.
 pub fn globe_tiles(world: &crate::tcs::world::World) -> Vec<WorldTileCoords> {
-    let covering: Vec<_> = crate::render::eye_covering::drawn_tiles(world)
-        .unwrap_or_default()
-        .iter()
-        .copied()
-        .filter(|coords| coords.wrapped().is_some())
-        .collect();
-    if covering.is_empty() {
-        vec![WorldTileCoords::default()]
-    } else {
-        covering
-    }
+    let mut tiles = Vec::new();
+    fill_globe_tiles(world, &mut tiles);
+    tiles
 }
 
 /// Calculates tile metadata for globe background tiles.
 pub fn globe_tile_metadata(view_state: &ViewState, coords: WorldTileCoords) -> ShaderTileMetadata {
+    globe_tile_metadata_with_vp(view_state, &view_state.gpu_view_projection(), coords)
+}
+
+/// Calculates tile metadata for globe background tiles in pure-globe mode (`transition >= 1.0`),
+/// where shaders ignore per-tile `transform` matrices.
+pub(crate) fn globe_tile_metadata_pure_globe(
+    view_state: &ViewState,
+    coords: WorldTileCoords,
+) -> ShaderTileMetadata {
     let scale = view_state.zoom().scale_to_tile(&coords) as f32;
     ShaderTileMetadata {
-        transform: view_state
-            .gpu_view_projection()
+        transform: cgmath::Matrix4::<f32>::from_scale(1.0).into(),
+        zoom_factor: scale,
+        viewport_width: view_state.width() as f32,
+        viewport_height: view_state.height() as f32,
+        tile_mercator_coords: crate::projection::renderer_data::tile_mercator_coordinates(
+            coords.into_tile(crate::style::source::TileAddressingScheme::XYZ),
+        )
+        .into(),
+        clip_antimeridian: u32::from(u8::from(coords.z) == 0),
+        line_width_scale: 1.0,
+        line_units_per_pixel: 8.0 * scale,
+        clip_region: WHOLE_TILE,
+        _pad: [0; 2],
+    }
+}
+
+/// Calculates tile metadata for globe background tiles using a precomputed `gpu_vp`.
+pub fn globe_tile_metadata_with_vp(
+    view_state: &ViewState,
+    gpu_vp: &crate::render::camera::ViewProjection,
+    coords: WorldTileCoords,
+) -> ShaderTileMetadata {
+    let scale = view_state.zoom().scale_to_tile(&coords) as f32;
+    ShaderTileMetadata {
+        transform: gpu_vp
             .to_model_view_projection(coords.transform_for_zoom(view_state.zoom()))
             .downcast()
             .into(),
@@ -311,188 +421,5 @@ pub fn background_color(layer: &crate::style::layer::StyleLayer, zoom: f64) -> [
     color
 }
 
-/// The sky draw's values for the frame: colours at the zoom and the horizon line on screen,
-/// scaled to the physical frame height that `@builtin(position)` uses in the fragment shader.
-pub fn sky_metadata(
-    sky: &crate::style::sky::SkySpecification,
-    view_state: &ViewState,
-    projection_transition: f32,
-    frame_height: f32,
-) -> SkyLayerMetadata {
-    let zoom = view_state.zoom().value();
-    let colors = sky.colors_at(zoom);
-    let logical_height = view_state.height();
-    let scale = if logical_height > 0.0 && frame_height > 0.0 {
-        f64::from(frame_height) / logical_height
-    } else {
-        1.0
-    };
-    let height = logical_height * scale;
-    let mut horizon = view_state.horizon_line();
-    horizon.point.x *= scale;
-    horizon.point.y *= scale;
-    let sky_blend = if view_state.opaque_environment() {
-        0.0
-    } else {
-        projection_transition
-    };
-    let (inverse_projection, up_and_horizon) = if sky_blend > 0.0 {
-        crate::render::projection::globe_camera_for_view(view_state)
-            .ok()
-            .and_then(|camera| {
-                let mut inv: [[f32; 4]; 4] = camera.inverse_projection().cast::<f32>()?.into();
-                let globe_pos = camera.globe_center_in_view().cast::<f32>()?;
-                inv[2] = [
-                    camera.camera_to_center_distance() as f32,
-                    scale as f32,
-                    camera.globe_radius_pixels() as f32,
-                    sky.atmosphere_blend_at_zoom(zoom),
-                ];
-                Some((inv, [globe_pos.x, globe_pos.y, globe_pos.z, 0.0]))
-            })
-            .unwrap_or_else(|| {
-                (
-                    cgmath::Matrix4::from_scale(1.0).into(),
-                    [0.0, 0.0, 1.0, 0.0],
-                )
-            })
-    } else {
-        (
-            cgmath::Matrix4::from_scale(1.0).into(),
-            [0.0, 0.0, 1.0, 0.0],
-        )
-    };
-    SkyLayerMetadata {
-        sky_color: colors.sky,
-        horizon_color: colors.horizon,
-        horizon: horizon.to_shader(),
-        blend: [
-            (f64::from(colors.sky_horizon_blend) * height / 2.0) as f32,
-            sky_blend,
-            height as f32,
-            if view_state.has_external_view() {
-                1.0e-8
-            } else {
-                0.0
-            },
-        ],
-        inverse_projection,
-        up_and_horizon,
-    }
-}
-
-/// The rows that tell a pixel's map row for the northern and southern edges of the flat map,
-/// or ones that cut nothing where the map has no such edges.
-pub fn world_rows(view_state: &ViewState, edges: bool) -> [[f32; 4]; 2] {
-    const OPEN: [[f32; 4]; 2] = [[0.0, 0.0, 0.0, -1e30], [0.0, 0.0, 0.0, 1e30]];
-    if !edges {
-        return OPEN;
-    }
-    let center = view_state.camera().position();
-    let relative = view_state.view_projection().0
-        * Matrix4::from_translation(Vector3::new(center.x, center.y, 0.0));
-    let plane = Matrix3::new(
-        relative.x.x,
-        relative.x.y,
-        relative.x.w,
-        relative.y.x,
-        relative.y.y,
-        relative.y.w,
-        relative.w.x,
-        relative.w.y,
-        relative.w.w,
-    );
-    let Some(inverse) = plane.invert() else {
-        return OPEN;
-    };
-    let world = TILE_SIZE * 2_f64.powf(view_state.zoom().value());
-    [
-        [
-            inverse.x.y as f32,
-            inverse.y.y as f32,
-            inverse.z.y as f32,
-            (-center.y) as f32,
-        ],
-        [
-            inverse.x.z as f32,
-            inverse.y.z as f32,
-            inverse.z.z as f32,
-            (world - center.y) as f32,
-        ],
-    ]
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn persistent_buffers_initialize_and_upload() {
-        futures::executor::block_on(async {
-            let instance = wgpu::Instance::default();
-            let Ok(adapter) = instance
-                .request_adapter(&wgpu::RequestAdapterOptions::default())
-                .await
-            else {
-                return;
-            };
-            let (device, queue) = adapter
-                .request_device(&wgpu::DeviceDescriptor::default())
-                .await
-                .expect("device");
-            let queue = UploadQueue::new(queue);
-
-            let mut gpu_buffers = BackgroundGpuBuffers::new(&device);
-            assert_eq!(
-                gpu_buffers.metadata_capacity(),
-                BackgroundGpuBuffers::INITIAL_METADATA_CAPACITY
-            );
-            assert_eq!(
-                gpu_buffers.tile_metadata_capacity(),
-                BackgroundGpuBuffers::INITIAL_TILE_METADATA_CAPACITY
-            );
-
-            let meta = BackgroundLayerMetadata {
-                color: [1.0, 0.0, 0.0, 1.0],
-                z_index: 0.0,
-                padding: [0.0; 3],
-                horizon: [0.0; 4],
-                viewport: [600.0, 0.0, 800.0, 600.0],
-                world_rows: [[0.0; 4]; 2],
-            };
-            gpu_buffers.write_metadata(&device, &queue, &[meta]);
-            assert!(queue.take_written_bytes() > 0);
-
-            let items: Vec<BackgroundLayerMetadata> = vec![meta; 32];
-            gpu_buffers.write_metadata(&device, &queue, &items);
-            assert_eq!(gpu_buffers.metadata_capacity(), 32);
-
-            let items_64: Vec<BackgroundLayerMetadata> = vec![meta; 33];
-            gpu_buffers.write_metadata(&device, &queue, &items_64);
-            assert_eq!(gpu_buffers.metadata_capacity(), 64);
-        })
-    }
-
-    #[test]
-    fn opacity_scales_alpha() {
-        let layer = serde_json::json!({"id": "b", "type": "background", "paint": {"background-color": "blue", "background-opacity": 0.5}});
-        let layer: crate::style::layer::StyleLayer =
-            serde_json::from_value(layer).expect("valid background layer");
-        let color = background_color(&layer, 0.0);
-        assert_eq!(color, [0.0, 0.0, 1.0, 0.5]);
-    }
-
-    #[test]
-    fn colour_follows_zoom() {
-        let paint = serde_json::json!({"background-color": {
-            "stops": [[0, "red"], [10, "blue"]], "base": 1.0
-        }});
-        let layer = serde_json::json!({"id": "b", "type": "background", "paint": paint});
-        let layer: crate::style::layer::StyleLayer =
-            serde_json::from_value(layer).expect("valid background layer");
-        let start = background_color(&layer, 0.0);
-        let end = background_color(&layer, 10.0);
-        assert_eq!(start[..3], [1.0, 0.0, 0.0]);
-        assert_eq!(end[..3], [0.0, 0.0, 1.0]);
-    }
-}
+mod tests;

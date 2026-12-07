@@ -17,7 +17,7 @@ pub struct IndexEntry {
     /// Interned style layer identifier for `O(1)` equality checks during `Queue` and `Render`.
     pub style_layer_id: crate::style::StyleLayerId,
     /// Style layer definition at upload time.
-    pub style_layer: StyleLayer,
+    pub style_layer: std::sync::Arc<StyleLayer>,
     // Range of bytes within `vertex_slabs[vertex_page]` for vertices
     pub(super) buffer_vertices: Range<wgpu::BufferAddress>,
     // Range of bytes within `index_{u16,native}_slabs[index_page]` for indices
@@ -40,9 +40,29 @@ pub struct IndexEntry {
     pub(super) dynamic_circle_metadata: bool,
     // Shared source-layer vertex slab key when sibling layers share `buffer_vertices`.
     pub(super) shared_geometry_key: Option<u64>,
+    // View zoom at which `feature_metadata` was last evaluated.
+    pub(super) evaluated_zoom: Option<f32>,
+    // Sub-ranges `(vertex_offset, local_index_range)` when > 65,536 vertices pack into `u16` indices.
+    pub(super) u16_chunks: Option<super::u16_chunks::U16Chunks>,
+    // True when `buffer_vertices` stores 8-byte compact extrusion records instead of 16-byte vertices.
+    pub(super) compact_extrusion: bool,
+    // True when all vertices of a solid-color fill draw with alpha == 1.0 (`blend: None` eligible).
+    pub(super) opaque_color: bool,
 }
 
 impl IndexEntry {
+    /// Whether this entry draws with fully opaque alpha (`1.0`) and can skip alpha blending.
+    #[inline]
+    pub fn is_opaque_color(&self) -> bool {
+        self.opaque_color
+    }
+
+    /// Whether this entry stores 8-byte compact extrusion vertices (slot 0 stride `8`, no slot 3).
+    #[inline]
+    pub fn is_compact_extrusion(&self) -> bool {
+        self.compact_extrusion
+    }
+
     /// Whether this entry stores one `VertexStepMode::Instance` feature metadata record (or zero
     /// bytes when carried in `ShaderLayerMetadata`) instead of one record per vertex.
     #[inline]
@@ -77,6 +97,36 @@ impl IndexEntry {
     #[inline]
     pub fn shared_geometry_key(&self) -> Option<u64> {
         self.shared_geometry_key
+    }
+
+    /// View zoom at which this entry's per-feature paint metadata was last evaluated.
+    #[inline]
+    pub fn evaluated_zoom(&self) -> Option<f32> {
+        self.evaluated_zoom
+    }
+
+    /// Sub-ranges `(vertex_offset, local_index_range)` when `> 65,536` vertices pack into `u16`.
+    #[inline]
+    pub fn u16_chunks(&self) -> Option<&[(u32, Range<u32>)]> {
+        self.u16_chunks.as_deref()
+    }
+
+    /// Resident GPU vertex, index, and feature-metadata bytes occupied by this allocation.
+    #[inline]
+    pub fn gpu_bytes(&self) -> usize {
+        let v = self
+            .buffer_vertices
+            .end
+            .saturating_sub(self.buffer_vertices.start);
+        let i = self
+            .buffer_indices
+            .end
+            .saturating_sub(self.buffer_indices.start);
+        let fm = self
+            .buffer_feature_metadata
+            .end
+            .saturating_sub(self.buffer_feature_metadata.start);
+        usize::try_from(v.saturating_add(i).saturating_add(fm)).unwrap_or(usize::MAX)
     }
 
     /// Identifies this upload, even when an evicted layer reuses the same buffer range.
@@ -168,6 +218,12 @@ impl RingIndex {
         self.order.clear();
     }
 
+    /// Returns `true` when zero geometry allocations reside in the pool.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
     /// Oldest resident allocation in FIFO upload order.
     pub fn front(&self) -> Option<&IndexEntry> {
         let (&alloc_id, &coords) = self.order.first_key_value()?;
@@ -221,6 +277,13 @@ impl RingIndex {
     #[inline]
     pub fn max_zoom(&self) -> Option<u8> {
         self.pyramid.max_zoom()
+    }
+
+    /// Total resident GPU bytes (vertices, indices, feature metadata) across all layers at `coords`.
+    #[inline]
+    pub fn tile_gpu_bytes(&self, coords: WorldTileCoords) -> usize {
+        self.get_layers(coords)
+            .map_or(0, |layers| layers.iter().map(IndexEntry::gpu_bytes).sum())
     }
 
     /// Iterates per-tile layer queues across the index in coarse-to-fine Morton order.
@@ -293,8 +356,10 @@ impl RingIndex {
         let mut removed = Vec::new();
         let mut i = 0;
         while i < entry.layers.len() {
-            let should_remove =
-                entry.layers[i].style_layer_id == id && keep != Some(entry.layers[i].allocation_id);
+            let should_remove = entry
+                .layers
+                .get(i)
+                .is_some_and(|l| l.style_layer_id == id && keep != Some(l.allocation_id));
             if should_remove {
                 if let Some(layer) = entry.layers.remove(i) {
                     self.order.remove(&layer.allocation_id);

@@ -45,7 +45,7 @@ pub(crate) fn tile_bytes(tiles: &Tiles, coords: WorldTileCoords) -> usize {
                 .iter()
                 .map(|layer| match layer {
                     RasterLayerData::Available(layer) => capacity(layer.image.as_raw()),
-                    RasterLayerData::Missing(_) => 0,
+                    RasterLayerData::Missing(_) | RasterLayerData::Empty(_) => 0,
                 })
                 .sum::<usize>()
         });
@@ -190,6 +190,7 @@ fn value_bytes(value: &crate::style::expression::Value) -> usize {
 fn vector_bytes(layer: &AvailableVectorLayerBucket) -> usize {
     capacity(&layer.buffer.buffer.vertices)
         + capacity(&layer.buffer.buffer.indices)
+        + layer.buffer.prepacked_bytes()
         + capacity(&layer.feature_indices)
         + capacity(&layer.feature_colors)
         + capacity(&layer.feature_sort_keys)

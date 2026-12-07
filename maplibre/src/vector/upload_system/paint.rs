@@ -1,174 +1,177 @@
 //! Paint shared by every feature must use the view zoom, including overzoomed source tiles.
+mod refresh;
+mod slots;
+mod uniform;
+pub(super) use refresh::{refresh_layer_paint, PaintRefreshContext};
 use rustc_hash::{FxHashMap, FxHashSet};
+pub(super) use slots::SlotMetaCache;
+pub(crate) use uniform::uniform_color;
 
 use super::{
     metadata::{
-        metadata_for_layer, paint_depends_on_bearing, paint_metadata_depends_on_zoom,
-        same_quantized_rgba, uniform_color_depends_on_zoom, uses_layer_metadata_uniform_color,
+        feature_metadata_into, metadata_for_layer, paint_depends_on_bearing,
+        paint_metadata_depends_on_zoom, pattern_runs, same_quantized_rgba,
+        uniform_color_depends_on_zoom, uses_layer_metadata_uniform_color,
     },
     VectorPaintFrame,
 };
 use crate::{
+    coords::WorldTileCoords,
     render::shaders::{FillShaderFeatureMetadata, ShaderLayerMetadata},
-    style::layer::{LayerPaint, StyleLayer, StyleProperty},
-    vector::VectorBufferPool,
+    style::layer::{LayerPaint, StyleLayer},
+    tcs::tiles::Tiles,
+    vector::{
+        feature_paint::{evaluate_bucket_colors, TileFeaturePaintComponent},
+        resource::PatternRuns,
+        VectorBufferPool, VectorLayerBucket, VectorLayerBucketComponent,
+    },
 };
 
-pub(super) fn refresh_layer_paint(
-    buffer_pool: &VectorBufferPool,
-    queue: &crate::render::upload_queue::UploadQueue,
-    source_tiles: &[crate::coords::WorldTileCoords],
-    frame: VectorPaintFrame,
-    previous: Option<VectorPaintFrame>,
-) {
-    let VectorPaintFrame { zoom, .. } = frame;
-    let zoom_changed = previous.is_none_or(|prev| prev.zoom != zoom);
-    let bearing_changed = previous.is_none_or(|prev| prev.bearing != frame.bearing);
-    let light_changed = previous.is_none_or(|prev| prev.light != frame.light);
-    let mut meta_memo: FxHashMap<(u32, u8), (ShaderLayerMetadata, bool)> = FxHashMap::default();
-    let mut updated_layer_slots: FxHashSet<(u16, u64)> = FxHashSet::default();
-    let mut color_memo: FxHashMap<u32, Option<[f32; 4]>> = FxHashMap::default();
-
-    for coords in source_tiles {
-        let tile_z = u8::from(coords.z);
-        for entry in buffer_pool
-            .index()
-            .get_layers(*coords)
-            .into_iter()
-            .flatten()
-        {
-            let paint = entry.style_layer.paint.as_ref();
-            let meta_dirty = (zoom_changed && paint_metadata_depends_on_zoom(paint))
-                || (bearing_changed && paint_depends_on_bearing(paint))
-                || (light_changed && matches!(paint, Some(LayerPaint::FillExtrusion(_))));
-            if meta_dirty {
-                let (metadata, changed) = *meta_memo
-                    .entry((entry.style_layer.index, tile_z))
-                    .or_insert_with(|| {
-                        let metadata = metadata_for_layer(&entry.style_layer, *coords, frame);
-                        let changed = previous.is_none_or(|prev| {
-                            bytemuck::bytes_of(&metadata_for_layer(
-                                &entry.style_layer,
-                                *coords,
-                                prev,
-                            )) != bytemuck::bytes_of(&metadata)
-                        });
-                        (metadata, changed)
-                    });
-                if changed
-                    && updated_layer_slots
-                        .insert((entry.page(), entry.layer_metadata_buffer_range().start))
-                {
-                    buffer_pool.update_layer_metadata(queue, entry, metadata);
-                }
-            }
-            // Uniform fill and line colours already ride in `ShaderLayerMetadata::stroke_color`.
-            if !zoom_changed
-                || uses_layer_metadata_uniform_color(&entry.style_layer)
-                || !uniform_color_depends_on_zoom(&entry.style_layer)
-            {
-                continue;
-            }
-            let changed_color = *color_memo
-                .entry(entry.style_layer.index)
-                .or_insert_with(|| {
-                    let color = uniform_color(&entry.style_layer, f64::from(zoom))?;
-                    let unchanged = previous
-                        .and_then(|prev| uniform_color(&entry.style_layer, f64::from(prev.zoom)))
-                        .is_some_and(|prev_color| same_quantized_rgba(prev_color, color));
-                    (!unchanged).then_some(color)
-                });
-            if let Some(color) = changed_color {
-                buffer_pool.fill_feature_metadata(
-                    queue,
-                    entry,
-                    FillShaderFeatureMetadata::from_rgba(color),
-                );
-            }
+/// Whether `layer`'s feature colors/patterns/outlines (excluding uniform layer opacity) depend
+/// on view zoom.
+#[inline]
+fn feature_colors_depend_on_zoom(layer: &StyleLayer) -> bool {
+    let Some(paint) = layer.paint.as_ref() else {
+        return false;
+    };
+    if crate::vector::pattern::per_feature_pattern(paint).is_some_and(|p| !p.is_zoom_constant()) {
+        return true;
+    }
+    match paint {
+        LayerPaint::Fill(fill) => {
+            fill.fill_color
+                .as_ref()
+                .is_some_and(|p| !p.is_zoom_constant())
+                || fill
+                    .outline_color()
+                    .as_ref()
+                    .is_some_and(|p| !p.is_zoom_constant())
         }
+        LayerPaint::FillExtrusion(ext) => ext
+            .fill_extrusion_color
+            .as_ref()
+            .is_some_and(|p| !p.is_zoom_constant()),
+        LayerPaint::Circle(circle) => {
+            circle
+                .circle_color
+                .as_ref()
+                .is_some_and(|p| !p.is_zoom_constant())
+                || circle
+                    .stroke_color_per_feature()
+                    .is_some_and(|p| !p.is_zoom_constant())
+        }
+        LayerPaint::Line(line) => line
+            .line_color
+            .as_ref()
+            .is_some_and(|p| !p.is_zoom_constant()),
+        LayerPaint::Background(bg) => bg
+            .background_color
+            .as_ref()
+            .is_some_and(|p| !p.is_zoom_constant()),
+        _ => false,
     }
 }
 
-/// White with the opacity of a fill that repeats an image, unless the opacity varies by feature.
-fn pattern_color(opacity: Option<&StyleProperty<f32>>, zoom: f64) -> Option<[f32; 4]> {
-    if opacity.is_some_and(|opacity| !opacity.is_feature_constant()) {
-        return None;
-    }
-    let opacity = opacity
-        .and_then(|opacity| opacity.evaluate_at_zoom(zoom))
-        .unwrap_or(1.0)
+#[inline]
+fn quantized_layer_opacity(layer: &StyleLayer, zoom: f32) -> Option<u8> {
+    let opacity = layer
+        .paint
+        .as_ref()?
+        .opacity()?
+        .evaluate_at_zoom(f64::from(zoom))?
         .clamp(0.0, 1.0);
-    Some([1.0, 1.0, 1.0, opacity])
+    Some((opacity * 255.0).round() as u8)
 }
 
-pub(crate) fn uniform_color(layer: &StyleLayer, zoom: f64) -> Option<[f32; 4]> {
-    let Some(layer_paint) = layer.paint.as_ref() else {
-        return uses_layer_metadata_uniform_color(layer).then_some([0.0, 0.0, 0.0, 1.0]);
+/// Whether `layer`'s per-feature GPU metadata depends on zoom (meaning zooming changes
+/// already-uploaded vertex colors or per-feature patterns/outlines).
+#[inline]
+pub(super) fn feature_paint_depends_on_zoom(layer: &StyleLayer) -> bool {
+    let Some(paint) = layer.paint.as_ref() else {
+        return false;
     };
-    let (color, opacity) = match layer_paint {
-        // A pattern takes only the opacity of the fill.
-        LayerPaint::Fill(paint) if paint.fill_pattern.is_some() => {
-            // A pattern that varies by feature rides in the feature colours.
-            if super::super::pattern::per_feature_pattern(layer_paint).is_some() {
-                return None;
-            }
-            return pattern_color(paint.fill_opacity.as_ref(), zoom);
-        }
-        // The outline is a feature of its own, with its own colour.
-        LayerPaint::Fill(paint) if paint.fill_outline_color.is_some() => return None,
-        LayerPaint::Fill(paint) => (&paint.fill_color, &paint.fill_opacity),
-        // A gradient's colour comes from its ramp, so the feature colours carry the length.
-        LayerPaint::Line(paint) if paint.line_gradient.is_some() => return None,
-        // A pattern that varies by feature rides in the feature colours.
-        LayerPaint::Line(paint) if paint.line_pattern.is_some() => {
-            if super::super::pattern::per_feature_pattern(layer_paint).is_some() {
-                return None;
-            }
-            (&paint.line_color, &paint.line_opacity)
-        }
-        LayerPaint::Line(paint) => (&paint.line_color, &paint.line_opacity),
-        LayerPaint::FillExtrusion(paint) if paint.fill_extrusion_pattern.is_some() => {
-            if super::super::pattern::per_feature_pattern(layer_paint).is_some() {
-                return None;
-            }
-            return if paint.fill_extrusion_translucent == Some(true) {
-                pattern_color(paint.fill_extrusion_opacity.as_ref(), zoom)
-            } else {
-                Some([1.0, 1.0, 1.0, 1.0])
-            };
-        }
-        LayerPaint::FillExtrusion(paint) => {
-            let opacity = if paint.fill_extrusion_translucent == Some(true) {
-                &paint.fill_extrusion_opacity
-            } else {
-                &None
-            };
-            (&paint.fill_extrusion_color, opacity)
-        }
-        LayerPaint::Circle(paint) => {
-            if paint.stroke_color_per_feature().is_some() {
-                return None;
-            }
-            (&paint.circle_color, &paint.circle_opacity)
-        }
-        LayerPaint::Heatmap(_) => return Some([0.0, 0.0, 0.0, 1.0]),
-        _ => return None,
-    };
-    if color.as_ref().is_some_and(|v| !v.is_feature_constant())
-        || opacity.as_ref().is_some_and(|v| !v.is_feature_constant())
-    {
-        return None;
+    paint
+        .opacity()
+        .as_ref()
+        .is_some_and(|p| !p.is_zoom_constant())
+        || feature_colors_depend_on_zoom(layer)
+}
+
+#[derive(Default)]
+pub(super) struct PaintRefreshScratch {
+    style_rev: Option<u64>,
+    style_flags_union: u8,
+    needs_feature_zoom_settle: bool,
+    layer_flags: FxHashMap<u32, u8>,
+    prev_meta: FxHashMap<(u32, u8), (VectorPaintFrame, ShaderLayerMetadata)>,
+    meta_memo: FxHashMap<(u32, u8), (ShaderLayerMetadata, bool)>,
+    updated_layer_slots: FxHashSet<(u16, u64)>,
+    color_memo: FxHashMap<u32, Option<[f32; 4]>>,
+    feature_meta_scratch: Vec<FillShaderFeatureMetadata>,
+    feature_zoom_updates: Vec<(WorldTileCoords, String, Option<PatternRuns>)>,
+    feature_zoom_only_updates: Vec<(WorldTileCoords, String)>,
+    opaque_updates: Vec<(WorldTileCoords, crate::style::StyleLayerId, bool)>,
+    tile_paint_stamps: FxHashMap<WorldTileCoords, (VectorPaintFrame, u64)>,
+    pub(super) slots: SlotMetaCache,
+}
+
+impl PaintRefreshScratch {
+    pub(super) fn needs_settle(&self) -> bool {
+        self.needs_feature_zoom_settle
     }
-    let color = color
-        .as_ref()
-        .and_then(|v| v.evaluate_at_zoom(zoom))
-        .unwrap_or_default();
-    let opacity = opacity
-        .as_ref()
-        .and_then(|v| v.evaluate_at_zoom(zoom))
-        .unwrap_or(1.0)
-        .clamp(0.0, 1.0);
-    Some([color.r, color.g, color.b, color.a * opacity])
+
+    pub(super) fn invalidate_tiles(&mut self) {
+        self.tile_paint_stamps.clear();
+    }
+
+    pub(super) fn sync_style(&mut self, style: &crate::style::Style) {
+        let style_rev = style.revision();
+        if self.style_rev != Some(style_rev) {
+            self.style_rev = Some(style_rev);
+            self.layer_flags.clear();
+            self.prev_meta.clear();
+            self.tile_paint_stamps.clear();
+            let mut union = 0_u8;
+            for layer in &style.layers {
+                let flags = layer_paint_flags(layer);
+                self.layer_flags.insert(layer.index, flags);
+                union |= flags;
+            }
+            self.style_flags_union = union;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.meta_memo.clear();
+        self.updated_layer_slots.clear();
+        self.color_memo.clear();
+        self.feature_meta_scratch.clear();
+        self.feature_zoom_updates.clear();
+        self.feature_zoom_only_updates.clear();
+        self.opaque_updates.clear();
+    }
+}
+
+#[inline]
+fn layer_paint_flags(layer: &StyleLayer) -> u8 {
+    let paint = layer.paint.as_ref();
+    u8::from(paint_metadata_depends_on_zoom(paint))
+        | (u8::from(paint_depends_on_bearing(paint)) << 1)
+        | (u8::from(matches!(paint, Some(LayerPaint::FillExtrusion(_)))) << 2)
+        | (u8::from(feature_paint_depends_on_zoom(layer)) << 3)
+        | (u8::from(feature_colors_depend_on_zoom(layer)) << 4)
+        | (u8::from(uses_layer_metadata_uniform_color(layer)) << 5)
+        | (u8::from(uniform_color_depends_on_zoom(layer)) << 6)
+}
+
+pub(super) fn feature_zoom_threshold(moving: bool, zoom_delta: f32) -> f32 {
+    if !moving {
+        1.0 / 32.0
+    } else if zoom_delta >= 0.05 {
+        0.25
+    } else {
+        0.125
+    }
 }
 
 #[cfg(test)]

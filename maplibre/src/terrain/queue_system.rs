@@ -1,15 +1,13 @@
 //! Builds the drape targets and terrain draws for the current frame.
 
-#[cfg(feature = "raster")]
-use crate::raster::resource::RasterResources;
 use crate::{
     context::MapContext,
     coords::WorldTileCoords,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        eye_covering::{drawn_covering, EyeInFrame},
-        memory_budget::MemoryBudget,
-        tile_view_pattern::{WgpuTileViewPattern, DEFAULT_TILE_SIZE},
+        eye_covering::EyeInFrame,
+        resolved_view::ResolvedFrameView,
+        tile_view_pattern::DEFAULT_TILE_SIZE,
         view_state::ViewState,
         Renderer,
     },
@@ -19,35 +17,35 @@ use crate::{
         world::World,
     },
     terrain::{
-        drape_cache::{fingerprint, SourceContent},
-        drape_targets::{
-            collect_layer_specs, select_targets, select_targets_as, Arrivals, TargetSpec,
-        },
-        resources::{TerrainDraw, TerrainResources, UNIFORM_STRIDE},
+        resources::TerrainResources,
         source::{dem_source, DemSource},
         DrapePhase, TerrainFrame,
     },
-    vector::VectorBufferPool,
 };
 mod acquire;
 mod activity;
-#[cfg(feature = "headless")]
 pub(crate) use activity::PendingDrapes;
 mod cohort;
 mod covering;
+mod drape_prepare;
 pub(crate) mod edges;
 mod prefetch;
 mod readiness;
+pub(in crate::terrain) mod spec_cache;
+mod steady_cache;
 mod targets;
-pub(crate) use targets::{draw_order_key, procedural_specs, target_specs};
+#[cfg(any(test, feature = "headless"))]
+pub(crate) use targets::target_specs;
+pub(crate) use targets::{draw_order_key_with_resolved, procedural_tiles, target_specs_arc};
 mod drape_phase;
 mod frame;
 pub(crate) mod surface_covering;
 pub(crate) mod uniforms;
-use acquire::acquire_drapes;
-use drape_phase::{background_clear_color, encode_drapes};
+use drape_phase::encode_drapes;
+#[cfg(all(test, feature = "headless"))]
+use drape_prepare::loaded_content;
+use drape_prepare::{prepare_drapes, PreparedDrapes};
 use frame::{hide_draped_layers, set_frame};
-use uniforms::present_ancestors;
 pub(crate) use uniforms::TerrainEyeFrame;
 
 /// Divisor of the tile circumference giving the skirt drop, as in GL JS `getSkirtLength`.
@@ -126,11 +124,60 @@ pub fn queue_system(
         ..
     }: &mut MapContext,
 ) -> SystemResult {
-    world
+    if world
         .resources
-        .insert(crate::render::settings::TightTileRequests(
-            settings.tight_tile_requests,
-        ));
+        .get::<crate::render::settings::TightTileRequests>()
+        .is_none_or(|tight| tight.0 != settings.tight_tile_requests)
+    {
+        world
+            .resources
+            .insert(crate::render::settings::TightTileRequests(
+                settings.tight_tile_requests,
+            ));
+    }
+    let Some(dem) = dem_source(style) else {
+        if let Some(terrain) = world.resources.get_mut::<Eventually<TerrainResources>>() {
+            if matches!(terrain, Initialized(_)) {
+                *terrain = Eventually::Uninitialized;
+            }
+        }
+        if let Some(dem_pool) = world.resources.get_mut::<super::gpu_dem_pool::GpuDemPool>()
+            && dem_pool.texture_count() > 0
+        {
+            dem_pool.retain_sources(|id| {
+                id.name().is_some_and(|name| {
+                    matches!(
+                        style.sources.get(name),
+                        Some(crate::style::source::Source::RasterDem(_))
+                    )
+                })
+            });
+        }
+        let was_active = world
+            .resources
+            .get::<TerrainFrame>()
+            .is_some_and(|frame| frame.active);
+        if was_active
+            || world
+                .resources
+                .get::<DrapePhase>()
+                .is_some_and(|phase| !phase.targets.is_empty())
+        {
+            world.resources.insert(TerrainEyeFrame::default());
+            world
+                .resources
+                .insert(surface_covering::SurfaceTiles::default());
+            world.resources.insert(DrapePhase::default());
+            set_frame(world, TerrainFrame::default());
+        } else if world
+            .resources
+            .get::<crate::render::ground::FrameGround>()
+            .is_none_or(|g| g.0.is_some())
+        {
+            set_frame(world, TerrainFrame::default());
+        }
+        return Ok(());
+    };
     let drape_mode = world
         .resources
         .get::<crate::render::settings::TerrainDrapeMode>()
@@ -149,28 +196,40 @@ pub fn queue_system(
     if EyeInFrame::reuses_content(world) {
         return uniforms::replay(world, style, view_state, queue);
     }
-    world.resources.insert(TerrainEyeFrame::default());
+    if !steady_cache::needs_eye_frame(world) {
+        if let Some(frame) = world.resources.get_mut::<TerrainEyeFrame>()
+            && (!frame.0.is_empty() || !frame.1.is_empty())
+        {
+            frame.0.clear();
+            frame.1.clear();
+        }
+    }
     world
         .resources
         .insert(surface_covering::SurfaceTiles::default());
-    let Some(dem) = dem_source(style) else {
-        world.resources.insert(DrapePhase::default());
-        set_frame(world, TerrainFrame::default());
-        return Ok(());
-    };
-    let (phase, surface_specs, surface_sources) = if drape_mode.is_procedural_relief() {
-        let specs = procedural_specs(style, view_state, world)?;
-        let sources = vec![None; specs.len()];
-        (DrapePhase::default(), specs, sources)
+    let (phase, surface_coords, surface_sources, clear_color) = if drape_mode.is_procedural_relief()
+    {
+        let coords = procedural_tiles(style, view_state, world)?;
+        let sources = vec![None; coords.len()];
+        (
+            DrapePhase::default(),
+            coords,
+            sources,
+            drape_phase::background_clear_color(style),
+        )
     } else {
-        let specs = target_specs(style, view_state, world)?;
+        let specs = target_specs_arc(style, view_state, world)?;
         let drape_zoom = stabilize_drape_fingerprint_zoom(world, view_state.style_zoom().value());
         let PreparedDrapes {
             redraw,
             sources,
             clear_color,
         } = prepare_drapes(&specs, style, view_state, world, device, drape_zoom)?;
-        let encode_started = instant::Instant::now();
+        let has_timer = world
+            .resources
+            .get::<crate::terrain::drape_timing::DrapeTimerSlot>()
+            .is_some();
+        let encode_started = (has_timer && redraw.iter().any(|&r| r)).then(instant::Instant::now);
         let phase = encode_drapes(
             &specs,
             &redraw,
@@ -179,16 +238,17 @@ pub fn queue_system(
             crate::coords::Zoom::new(drape_zoom),
             queue,
         )?;
-        if !phase.targets.is_empty() {
-            if let Some(slot) = world
+        if let Some(started) = encode_started
+            && !phase.targets.is_empty()
+            && let Some(slot) = world
                 .resources
                 .get::<crate::terrain::drape_timing::DrapeTimerSlot>()
-            {
-                slot.record_encode_cpu(encode_started.elapsed());
-            }
+        {
+            slot.record_encode_cpu(started.elapsed());
         }
-        let (surface_specs, surface_sources) = surface_covering::for_frame(world, &specs, &sources);
-        (phase, surface_specs, surface_sources)
+        let (surface_coords, surface_sources) =
+            surface_covering::coords_for_frame(world, &specs, &sources);
+        (phase, surface_coords, surface_sources, clear_color)
     };
     queue_tiles(
         world,
@@ -196,17 +256,14 @@ pub fn queue_system(
         view_state,
         device,
         queue,
-        &dem,
-        (&surface_specs, &surface_sources),
+        (&dem, clear_color),
+        (&surface_coords, &surface_sources),
     )?;
     hide_draped_layers(world, style);
-    let draw_after_layer_index = style
-        .layers
-        .iter()
-        .filter(|layer| layer.type_ == "background")
-        .map(|layer| layer.index)
-        .max()
-        .unwrap_or(0);
+    let draw_after_layer_index = world
+        .resources
+        .get_or_init_mut::<spec_cache::DrapePrepareCache>()
+        .cached_draw_after_layer_index(style);
     world.resources.insert(phase);
     set_frame(
         world,
@@ -218,63 +275,6 @@ pub fn queue_system(
     Ok(())
 }
 
-/// The GPU content of source tiles, read from the vector pool and the raster textures.
-struct LoadedContent<'a> {
-    pool: Option<&'a VectorBufferPool>,
-    #[cfg(feature = "raster")]
-    raster: Option<&'a RasterResources>,
-    dem: Option<&'a crate::hillshade::HillshadeResources>,
-}
-
-impl SourceContent for LoadedContent<'_> {
-    fn vector_layer_revision(&self, coords: WorldTileCoords, layer_id: &str) -> Option<u64> {
-        self.pool?
-            .index()
-            .get_layers(coords)?
-            .iter()
-            .find(|entry| entry.style_layer.id == layer_id)
-            .map(|entry| entry.content_revision())
-    }
-
-    fn raster_revision(&self, coords: WorldTileCoords, layer: &str) -> Option<u64> {
-        #[cfg(feature = "raster")]
-        {
-            self.raster
-                .and_then(|raster| raster.texture_revision(layer, coords))
-        }
-        #[cfg(not(feature = "raster"))]
-        {
-            let _ = (coords, layer);
-            None
-        }
-    }
-
-    fn dem_layer_fingerprint(&self, layer: &str) -> Option<u64> {
-        self.dem.and_then(|dem| dem.layer_fingerprint(layer))
-    }
-}
-
-fn loaded_content(world: &World) -> LoadedContent<'_> {
-    LoadedContent {
-        pool: match world.resources.get::<Eventually<VectorBufferPool>>() {
-            Some(Initialized(pool)) => Some(pool),
-            _ => None,
-        },
-        #[cfg(feature = "raster")]
-        raster: match world.resources.get::<Eventually<RasterResources>>() {
-            Some(Initialized(raster)) => Some(raster),
-            _ => None,
-        },
-        dem: match world
-            .resources
-            .get::<Eventually<crate::hillshade::HillshadeResources>>()
-        {
-            Some(Initialized(dem)) => Some(dem),
-            _ => None,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -284,186 +284,136 @@ fn queue_tiles(
     view_state: &ViewState,
     device: &wgpu::Device,
     queue: &crate::render::upload_queue::UploadQueue,
-    dem: &DemSource,
-    targets: (&[TargetSpec], &[Option<WorldTileCoords>]),
+    (dem, clear_color): (&DemSource, wgpu::Color),
+    targets: (&[WorldTileCoords], &[Option<WorldTileCoords>]),
 ) -> SystemResult {
     let mut edge_cache = std::mem::take(world.resources.get_or_init_mut::<edges::EdgeCache>());
-    let copies = world
-        .resources
-        .get::<surface_covering::SurfaceCopies>()
-        .map(|copies| copies.0.clone());
-    let ctx = uniforms::surface_context(world, style, view_state, dem);
-    {
-        let Some(Initialized(terrain)) = world.resources.get_mut::<Eventually<TerrainResources>>()
-        else {
-            return Err(SystemError::Dependencies);
-        };
-        let uniforms::PreparedTerrain {
-            mut uniforms,
-            sources,
-        } = uniforms::prepare_tiles(targets, terrain, &world.tiles, ctx);
-        let edges = edge_cache.apply(&sources, &mut uniforms, &world.tiles);
-        let (sources, placed) =
-            uniforms::with_world_copies(&mut uniforms, sources, copies.as_ref(), view_state);
-        terrain.write_edges(queue, &edges);
-        let written = terrain.write_uniforms(queue, &uniforms);
-        tracing::debug!(
-            targets = targets.0.len(),
-            dem_hits = sources.iter().filter(|(dem, _, _)| dem.is_some()).count(),
-            written,
-            "terrain frame queued"
-        );
-        let draws = sources
-            .iter()
-            .take(written)
-            .enumerate()
-            .filter_map(|(index, (dem_coords, coords, drape_source))| {
-                Some(TerrainDraw {
-                    coords: *coords,
-                    bind_group: terrain.tile_bind_group(device, *dem_coords, *drape_source)?,
-                    uniform_offset: (index as u64 * UNIFORM_STRIDE) as u32,
-                })
-            })
-            .collect::<Vec<_>>();
-        let key = targets::draw_order_key(style, view_state, f64::from(dem.tile_size));
-        let mut draws = draws;
-        draws.sort_by(|left, right| key(&left.coords).total_cmp(&key(&right.coords)));
-        terrain.set_draws(draws);
-        if let Some(index) = world
-            .resources
-            .get_mut::<crate::terrain::TerrainCoverageIndex>()
-        {
-            index.set_surface_edges(&sources, std::sync::Arc::clone(&edge_cache.samples));
-        }
-        let kept = placed.into_iter().zip(uniforms).take(written).collect();
-        world.resources.insert(TerrainEyeFrame(kept));
-    }
-    world.resources.insert(edge_cache);
-
-    Ok(())
-}
-
-struct PreparedDrapes {
-    redraw: Vec<bool>,
-    sources: Vec<Option<WorldTileCoords>>,
-    clear_color: wgpu::Color,
-}
-
-fn prepare_drapes(
-    specs: &[TargetSpec],
-    style: &Style,
-    view_state: &ViewState,
-    world: &mut World,
-    device: &wgpu::Device,
-    drape_zoom: f64,
-) -> Result<PreparedDrapes, SystemError> {
-    let memory = world
-        .resources
-        .get::<MemoryBudget>()
-        .copied()
-        .unwrap_or_default();
-    let clear_color = background_clear_color(style);
-    let prints: Vec<u64> = {
-        let content = loaded_content(world);
-        specs
-            .iter()
-            .map(|spec| fingerprint(spec, &content, clear_color, drape_zoom))
-            .collect()
-    };
-    // A tile whose vector sources are finished but not yet in the buffer pool would drape
-    // blank; it shows an ancestor's drape until they are.
-    let strict = world
-        .resources
-        .get::<cohort::TextureCohort>()
-        .is_some_and(|state| state.enabled);
-    let mut ready: Vec<bool> = specs
-        .iter()
-        .map(|spec| readiness::ready(spec, style, view_state.style_zoom().value(), world, strict))
-        .collect();
-    let capacity = match world.resources.get::<Eventually<WgpuTileViewPattern>>() {
-        Some(Initialized(pattern)) => pattern.remaining_metadata_capacity(),
-        _ => 0,
-    };
-    surface_covering::fit_metadata(specs, &mut ready, capacity);
-    let prefetch: Vec<bool> = {
-        let ahead = world.resources.get::<targets::PrefetchDrapes>();
-        specs
-            .iter()
-            .map(|spec| ahead.is_some_and(|ahead| ahead.0.contains(&spec.coords)))
-            .collect()
-    };
-    let budget = world
-        .resources
-        .get::<DrapeBudget>()
-        .copied()
-        .unwrap_or_default();
-    let limit = if view_state.has_external_view() {
-        budget.per_eye_frame
-    } else {
-        budget.per_frame
-    };
-    // A moving view draws what fits its time; the view at rest draws the rest at full pace.
-    let budget = if crate::render::frame_signals::camera_moved(world, view_state) {
+    let mut queue_scratch = std::mem::take(
         world
             .resources
-            .get::<crate::terrain::drape_timing::DrapeCost>()
-            .copied()
-            .unwrap_or_default()
-            .drapes_within(budget.moving_time, limit)
-    } else {
-        limit
-    };
-    let view_textures = crate::terrain::drape_share::textures(world, memory);
-    let (redraw, drape_sources, deferred, states) = {
+            .get_or_init_mut::<steady_cache::TerrainQueueScratch>(),
+    );
+    let copies_non_empty =
+        queue_scratch.populate_copies(world.resources.get::<surface_covering::SurfaceCopies>());
+    let dem_arrival_epoch = crate::terrain::dem_arrival_epoch(world);
+    let ctx = uniforms::surface_context(world, style, view_state, dem, clear_color);
+    let key_fn = draw_order_key_with_resolved(
+        world
+            .resources
+            .get::<ResolvedFrameView>()
+            .filter(|resolved| resolved.matches(style, view_state)),
+        style,
+        view_state,
+        f64::from(dem.tile_size),
+    );
+    let result = (|| -> SystemResult {
         let Some(Initialized(terrain)) = world.resources.get_mut::<Eventually<TerrainResources>>()
         else {
             return Err(SystemError::Dependencies);
         };
-        let (redraw, drape_sources, deferred, states) = acquire_drapes(
-            specs,
-            (&prints, &ready, &prefetch),
-            (memory, view_textures),
-            (budget, limit),
+        terrain.begin_dem_frame();
+        uniforms::prepare_tiles_into(
+            &mut queue_scratch.prepared,
+            &mut queue_scratch.static_cache,
+            targets,
             terrain,
-            device,
+            &world.tiles,
+            ctx,
         );
-        for (spec, drawn) in specs.iter().zip(&redraw) {
-            if *drawn {
-                if let Some(edge_px) = terrain.drape_edge_px(spec.coords) {
-                    terrain.ensure_scratch_for_size(device, edge_px);
-                }
-            }
-        }
-        (redraw, drape_sources, deferred, states)
-    };
-    let drawn = |ahead: bool| {
-        redraw
-            .iter()
-            .zip(&prefetch)
-            .filter(|(drawn, prefetched)| **drawn && **prefetched == ahead)
-            .count()
-    };
-    crate::render::frame_signals::count_drape_redraws(world, drawn(false), drawn(true));
-    activity::record(
-        world,
-        &activity::FrameDrapes {
-            specs,
-            states: &states,
-            ready: &ready,
-            prefetch: &prefetch,
-            redraw: &redraw,
-            sources: &drape_sources,
-            budget: (budget, limit),
-            paint_zoom: drape_zoom,
-        },
+        uniforms::with_world_copies(
+            &mut queue_scratch.prepared,
+            copies_non_empty.then_some(&queue_scratch.copies_scratch),
+            view_state,
+        );
+        let (edge_gen, written) = prepare_and_upload_tile_gpu(
+            terrain,
+            &mut edge_cache,
+            &mut queue_scratch.prepared,
+            &world.tiles,
+            queue,
+            dem_arrival_epoch,
+            targets.0.len(),
+        );
+        queue_scratch.sync_draws(device, terrain, written, &key_fn);
+        finish_surface_and_eye_frame(
+            world,
+            &mut queue_scratch.prepared,
+            &edge_cache,
+            edge_gen,
+            written,
+        );
+        Ok(())
+    })();
+    world.resources.insert(edge_cache);
+    world.resources.insert(queue_scratch);
+    result
+}
+
+fn prepare_and_upload_tile_gpu(
+    terrain: &mut TerrainResources,
+    edge_cache: &mut edges::EdgeCache,
+    prepared: &mut uniforms::PreparedTerrain,
+    tiles: &crate::tcs::tiles::Tiles,
+    queue: &crate::render::upload_queue::UploadQueue,
+    dem_arrival_epoch: u64,
+    target_count: usize,
+) -> (u64, usize) {
+    let (edge_gen, fallback_edges) = edge_cache.assign_indices_with_epoch(
+        &prepared.sources,
+        &mut prepared.uniforms,
+        tiles,
+        terrain.edge_capacity(),
+        Some(dem_arrival_epoch),
     );
-    // A drape left for a later frame's budget needs that frame.
-    if deferred {
-        crate::render::frame_signals::keep_animating(world);
+    let dirty_rows = edge_cache.take_dirty_rows();
+    if let Some(edges) = &fallback_edges {
+        terrain.write_edges_if_stale(queue, 0, edges, &[]);
+    } else {
+        terrain.write_edges_if_stale(queue, edge_gen, edge_cache.packed_edges(), &dirty_rows);
     }
-    Ok(PreparedDrapes {
-        redraw,
-        sources: drape_sources,
-        clear_color,
-    })
+    let written = terrain.write_uniforms(queue, &prepared.uniforms);
+    tracing::debug!(
+        targets = target_count,
+        dem_hits = prepared
+            .sources
+            .iter()
+            .filter(|(dem, _, _)| dem.is_some())
+            .count(),
+        written,
+        "terrain frame queued"
+    );
+    (edge_gen, written)
+}
+
+fn finish_surface_and_eye_frame(
+    world: &mut World,
+    prepared: &mut uniforms::PreparedTerrain,
+    edge_cache: &edges::EdgeCache,
+    edge_gen: u64,
+    written: usize,
+) {
+    if let (Some(index), Some(written_sources)) = (
+        world
+            .resources
+            .get_mut::<crate::terrain::TerrainCoverageIndex>(),
+        prepared.sources.get(..written),
+    ) {
+        index.set_surface_edges_if_stale(written_sources, &edge_cache.samples, edge_gen);
+    }
+    if steady_cache::needs_eye_frame(world) {
+        let frame = world.resources.get_or_init_mut::<TerrainEyeFrame>();
+        frame.0.clear();
+        frame.0.extend(
+            prepared
+                .sources
+                .iter()
+                .zip(prepared.uniforms.iter())
+                .take(written)
+                .map(|((_, coords, _), uniform)| (*coords, *uniform)),
+        );
+        frame.1.clear();
+        frame
+            .1
+            .extend(prepared.globe_bases.iter().take(written).copied());
+    }
 }

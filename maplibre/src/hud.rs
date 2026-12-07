@@ -197,6 +197,7 @@ pub struct NavigationHudPipeline(pub wgpu::RenderPipeline);
 #[derive(Default)]
 pub struct NavigationHudGpu {
     frame: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    last_frame: Option<[u8; std::mem::size_of::<HudFrame>()]>,
     drawn: bool,
     vertex_count: u32,
 }
@@ -216,7 +217,7 @@ struct HudShader {
 impl Shader for HudShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
-            source: include_str!("hud/hud.vertex.wgsl"),
+            source: include_str!(concat!(env!("OUT_DIR"), "/wgsl/hud/hud.vertex.wgsl")),
             entry_point: "main",
             buffers: Vec::new(),
         }
@@ -224,7 +225,7 @@ impl Shader for HudShader {
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("hud/hud.fragment.wgsl"),
+            source: include_str!(concat!(env!("OUT_DIR"), "/wgsl/hud/hud.fragment.wgsl")),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,
@@ -276,7 +277,6 @@ fn resource_system(
         world, renderer, ..
     }: &mut MapContext,
 ) -> SystemResult {
-    #[cfg(target_arch = "wasm32")]
     let hud_inactive = world
         .resources
         .get::<NavigationHudState>()
@@ -287,7 +287,6 @@ fn resource_system(
     else {
         return Err(SystemError::Dependencies);
     };
-    #[cfg(target_arch = "wasm32")]
     if matches!(pipeline, Eventually::Uninitialized) && hud_inactive {
         return Ok(());
     }
@@ -333,32 +332,10 @@ fn resource_system(
     Ok(())
 }
 
-fn queue_system(
-    MapContext {
-        world,
-        view_state,
-        renderer,
-        ..
-    }: &mut MapContext,
-) -> SystemResult {
-    let Some(Initialized(NavigationHudPipeline(pipeline))) =
-        world.resources.get::<Eventually<NavigationHudPipeline>>()
-    else {
-        return Ok(());
-    };
-    let hud_state = world
-        .resources
-        .get::<NavigationHudState>()
-        .copied()
-        .unwrap_or_default();
-    let frame_layout = pipeline.get_bind_group_layout(0);
-    let drawn = hud_state.visible && shown_in_current_view(world);
-    let gpu = world.resources.get_or_init_mut::<NavigationHudGpu>();
-    gpu.drawn = drawn;
-    if !drawn {
-        return Ok(());
-    }
-
+fn build_hud_frame(
+    view_state: &crate::render::view_state::ViewState,
+    hud_state: NavigationHudState,
+) -> (HudFrame, u32) {
     let width = view_state.width();
     let height = view_state.height();
     let origin = NavigationHudState::panel_origin(width, height, view_state.edge_insets());
@@ -376,8 +353,7 @@ fn queue_system(
         flags |= 8;
     }
     let selection_active = u32::from(hud_state.selection_box.is_some());
-    gpu.vertex_count = if selection_active != 0 { 12 } else { 6 };
-
+    let vertex_count = if selection_active != 0 { 12 } else { 6 };
     let frame = HudFrame {
         viewport_and_panel: [
             width as f32,
@@ -394,8 +370,46 @@ fn queue_system(
         state_flags: [flags, selection_active, 0, 0],
         selection_rect: hud_state.selection_box.unwrap_or([0.0; 4]),
     };
+    (frame, vertex_count)
+}
 
-    let (buffer, _) = gpu.frame.get_or_insert_with(|| {
+fn queue_system(
+    MapContext {
+        world,
+        view_state,
+        renderer,
+        ..
+    }: &mut MapContext,
+) -> SystemResult {
+    let hud_state = world
+        .resources
+        .get::<NavigationHudState>()
+        .copied()
+        .unwrap_or_default();
+    let drawn = hud_state.visible && shown_in_current_view(world);
+    let gpu = world.resources.get_or_init_mut::<NavigationHudGpu>();
+    gpu.drawn = drawn;
+    if !drawn {
+        return Ok(());
+    }
+    let (frame, vertex_count) = build_hud_frame(view_state, hud_state);
+    gpu.vertex_count = vertex_count;
+    let frame_bytes: [u8; std::mem::size_of::<HudFrame>()] = bytemuck::cast(frame);
+    if gpu.frame.is_some() && gpu.last_frame == Some(frame_bytes) {
+        return Ok(());
+    }
+    let frame_layout = if gpu.frame.is_none() {
+        match world.resources.get::<Eventually<NavigationHudPipeline>>() {
+            Some(Initialized(NavigationHudPipeline(pipeline))) => {
+                Some(pipeline.get_bind_group_layout(0))
+            }
+            _ => return Ok(()),
+        }
+    } else {
+        None
+    };
+    let gpu = world.resources.get_or_init_mut::<NavigationHudGpu>();
+    if let Some(layout) = frame_layout.as_ref() {
         let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("navigation hud frame"),
             size: std::mem::size_of::<HudFrame>() as u64,
@@ -406,17 +420,18 @@ fn queue_system(
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("navigation hud bind group"),
-                layout: &frame_layout,
+                layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: buffer.as_entire_binding(),
                 }],
             });
-        (buffer, bind_group)
-    });
-    renderer
-        .queue
-        .write_buffer(buffer, 0, bytemuck::bytes_of(&frame));
+        gpu.frame = Some((buffer, bind_group));
+    }
+    if let Some((buffer, _)) = &gpu.frame {
+        renderer.queue.write_buffer(buffer, 0, &frame_bytes);
+        gpu.last_frame = Some(frame_bytes);
+    }
     Ok(())
 }
 

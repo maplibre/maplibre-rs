@@ -13,7 +13,7 @@ where
         let coordinate = [(x * scale) as f32, (y * scale) as f32];
         if self.circle.is_some() {
             self.emit_circle(coordinate[0], coordinate[1]);
-        } else if !self.is_point {
+        } else if !self.is_point && (self.extrusion.is_none() || self.in_polygon) {
             self.append_coordinate(coordinate)?;
         }
         Ok(())
@@ -42,7 +42,7 @@ where
     }
 
     fn linestring_end(&mut self, tagged: bool, _idx: usize) -> GeoResult<()> {
-        if self.circle.is_some() {
+        if self.circle.is_some() || (self.extrusion.is_some() && !self.in_polygon) {
             return Ok(());
         }
         self.end(false)?;
@@ -58,7 +58,7 @@ where
     }
 
     fn multilinestring_end(&mut self, _idx: usize) -> GeoResult<()> {
-        if self.circle.is_some() {
+        if self.circle.is_some() || self.extrusion.is_some() {
             return Ok(());
         }
         self.tessellate_strokes()?;
@@ -66,16 +66,21 @@ where
     }
 
     fn polygon_begin(&mut self, _tagged: bool, _size: usize, _idx: usize) -> GeoResult<()> {
+        self.in_polygon = true;
         Ok(())
     }
 
     fn polygon_end(&mut self, tagged: bool, _idx: usize) -> GeoResult<()> {
         if self.circle.is_some() {
+            self.in_polygon = false;
             return Ok(());
         }
         self.end(true)?;
-        // The polygons of a multipolygon are buildings of their own.
-        if tagged || (self.extrusion.is_some() && !self.is_line_layer) {
+        self.in_polygon = false;
+        // Triangulate each polygon of a multipolygon independently so `earcut`, globe
+        // subdivision, and streaming prepack run per polygon instead of buffering thousands
+        // of merged rings inside one `lyon` sweep-line.
+        if tagged || !self.is_line_layer {
             if self.is_line_layer {
                 self.tessellate_strokes()?;
             } else {
@@ -95,8 +100,6 @@ where
         }
         if self.is_line_layer {
             self.tessellate_strokes()?;
-        } else if self.extrusion.is_none() {
-            self.tessellate_fill()?;
         }
         Ok(())
     }

@@ -1,6 +1,10 @@
 //! Requests the DEM tiles covering the tiles in view.
 
-use std::{borrow::Cow, collections::HashSet, marker::PhantomData, rc::Rc};
+mod memo;
+
+use std::{borrow::Cow, marker::PhantomData, rc::Rc};
+
+use rustc_hash::FxHashSet;
 
 use crate::{
     context::MapContext,
@@ -8,7 +12,7 @@ use crate::{
     environment::{Environment, OffscreenKernel},
     io::{
         apc::{
-            AsyncProcedureCall, AsyncProcedureFuture, AttemptContext, Context, Input,
+            AsyncProcedureCall, AsyncProcedureFuture, AttemptContext, Context, Input, IntoMessage,
             ProcedureError, ProcedureTag,
         },
         frame_style::FrameStyle,
@@ -27,6 +31,7 @@ use crate::{
         transferables::{DemTransferables, LayerDem, LayerDemMissing},
         DemTileComponent,
     },
+    vector::request_system::{SharedTileClaim, SharedTileSlot},
 };
 
 /// The terrain coverage queued for drawing; requests must include these coarsened tiles.
@@ -40,7 +45,18 @@ pub(crate) struct DrapePrefetchRequests(pub(crate) Vec<WorldTileCoords>);
 /// Exact DEM tile coordinates requested by 3D terrain (`dem_tile_coords` + coarse ancestors),
 /// excluding higher-zoom hillshade/color-relief tiles that share `GpuDemPool`.
 #[derive(Default)]
-pub(crate) struct TerrainWantedDems(pub(crate) HashSet<WorldTileCoords>);
+pub(crate) struct TerrainWantedDems(pub(crate) FxHashSet<WorldTileCoords>);
+
+/// Monotonic epoch bumped whenever [`TerrainWantedDems`] membership changes.
+#[derive(Default)]
+pub(crate) struct TerrainWantedDemsEpoch(pub u64);
+
+pub(crate) fn wanted_dems_epoch(world: &crate::tcs::world::World) -> u64 {
+    world
+        .resources
+        .get::<TerrainWantedDemsEpoch>()
+        .map_or(0, |epoch| epoch.0)
+}
 
 /// Zoom levels between a draped tile and the DEM tile it samples, as in GL JS `deltaZoom`.
 const DELTA_ZOOM: u8 = 1;
@@ -94,6 +110,7 @@ pub fn missing_dem_fallback(
 
 pub struct RequestSystem<E: Environment, T: DemTransferables> {
     kernel: Rc<Kernel<E>>,
+    memo: memo::DemRequestMemo,
     phantom_t: PhantomData<T>,
 }
 
@@ -101,6 +118,7 @@ impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
     pub fn new(kernel: &Rc<Kernel<E>>) -> Self {
         Self {
             kernel: kernel.clone(),
+            memo: memo::DemRequestMemo::default(),
             phantom_t: PhantomData,
         }
     }
@@ -121,8 +139,9 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
         }: &mut MapContext,
     ) -> SystemResult {
         tile_retry::stop_cancelled(world, self.kernel.apc());
-        crate::io::tile_backpressure::set_dem_deferred(world, false);
         let Some(dem) = dem_source(style) else {
+            crate::io::tile_backpressure::set_dem_deferred(world, false);
+            self.memo.invalidate();
             return Ok(());
         };
         let multi = world
@@ -130,60 +149,133 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             .get::<crate::render::eye_covering::MultiViewExtractCovering>()
             .filter(|m| m.active)
             .cloned();
-        let terrain_tiles = if let Some(multi) = &multi {
-            multi.terrain_tiles.clone()
-        } else {
-            let Some(view_region) = crate::render::projection::terrain_region(
-                style,
-                view_state,
-                world,
-                dem.tile_size,
-                ViewStatePadding::Tight,
-            )?
-            else {
-                return Ok(());
-            };
-            let order_key = crate::terrain::queue_system::draw_order_key(
-                style,
-                view_state,
-                f64::from(dem.tile_size),
-            );
-            let mut ordered: Vec<WorldTileCoords> = view_region.iter().collect();
-            ordered.sort_by(|left, right| order_key(left).total_cmp(&order_key(right)));
-            ordered
-        };
-
-        let mut requested = HashSet::new();
-        let has_raster = style
-            .layers
-            .iter()
-            .any(|layer| RASTER_LAYER_TYPES.contains(&layer.type_.as_str()) && !layer.is_hidden());
-        let mut budget = dem_request_budget(world, has_raster);
-        let drapes = world
-            .resources
-            .get::<DrapeRequests>()
-            .map(|requests| requests.0.clone())
-            .unwrap_or_default();
-        let prefetch = world
-            .resources
-            .get::<DrapePrefetchRequests>()
-            .map(|requests| requests.0.clone())
-            .unwrap_or_default();
-        let mut wanted = request_order(
-            terrain_tiles.into_iter().chain(drapes),
-            &world.tiles,
-            dem.minzoom,
-            dem.maxzoom,
+        let memo_key = memo::DemRequestMemo::build_key(
+            world,
+            style,
+            view_state,
+            dem.tile_size,
+            multi.as_ref(),
         );
-        wanted.extend(request_order(
-            prefetch.into_iter(),
-            &world.tiles,
-            dem.minzoom,
-            dem.maxzoom,
-        ));
+        if memo_key
+            .as_ref()
+            .is_some_and(|key| self.memo.try_reuse(world, key))
+        {
+            return Ok(());
+        }
+        crate::io::tile_backpressure::set_dem_deferred(world, false);
+        let (terrain_tiles, fresh_region) = match &multi {
+            Some(m) => (m.terrain_tiles.clone(), None),
+            None => {
+                let Some(tiles_and_region) =
+                    resolve_single_view_tiles(style, view_state, world, &dem)?
+                else {
+                    return Ok(());
+                };
+                (tiles_and_region.0, Some(tiles_and_region.1))
+            }
+        };
+        self.dispatch_wanted(style, world, &dem, &terrain_tiles, multi.as_ref());
+        if let Some(memo_key) = memo_key {
+            self.memo
+                .record(memo_key, world.tiles.tiles.len(), fresh_region);
+        }
+        Ok(())
+    }
+}
+
+type SingleViewTiles = (
+    Vec<WorldTileCoords>,
+    (
+        crate::terrain::coverage::PreparedTerrainKey,
+        crate::coords::ViewRegion,
+    ),
+);
+
+fn resolve_single_view_tiles(
+    style: &crate::style::Style,
+    view_state: &crate::render::view_state::ViewState,
+    world: &mut crate::tcs::world::World,
+    dem: &crate::terrain::source::DemSource,
+) -> Result<Option<SingleViewTiles>, SystemError> {
+    let view_region = crate::render::projection::terrain_region(
+        style,
+        view_state,
+        world,
+        dem.tile_size,
+        ViewStatePadding::Tight,
+    )?;
+    let key = crate::terrain::coverage::PreparedTerrainKey::capture_for_style(
+        style,
+        view_state,
+        world,
+        dem.tile_size,
+    );
+    world
+        .resources
+        .insert(crate::terrain::coverage::PreparedTerrainRegion {
+            key,
+            region: view_region.clone(),
+        });
+    let Some(view_region) = view_region else {
+        return Ok(None);
+    };
+    let resolved = world
+        .resources
+        .get::<crate::render::resolved_view::ResolvedFrameView>()
+        .filter(|resolved| resolved.matches(style, view_state));
+    let order_key = crate::terrain::queue_system::draw_order_key_with_resolved(
+        resolved,
+        style,
+        view_state,
+        f64::from(dem.tile_size),
+    );
+    let mut keyed: Vec<(f64, WorldTileCoords)> =
+        view_region.iter().map(|c| (order_key(&c), c)).collect();
+    keyed.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+    let ordered = keyed.into_iter().map(|(_, c)| c).collect();
+    Ok(Some((ordered, (key, view_region))))
+}
+
+impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
+    fn dispatch_wanted(
+        &self,
+        style: &crate::style::Style,
+        world: &mut crate::tcs::world::World,
+        dem: &crate::terrain::source::DemSource,
+        terrain_tiles: &[WorldTileCoords],
+        multi: Option<&crate::render::eye_covering::MultiViewExtractCovering>,
+    ) {
+        let mut requested = FxHashSet::default();
+        let has_raster = style.cached_has_visible_raster_type(&RASTER_LAYER_TYPES);
+        let mut budget = dem_request_budget(world, has_raster);
+        let mut wanted = {
+            let drapes = world
+                .resources
+                .get::<DrapeRequests>()
+                .map(|r| r.0.as_slice())
+                .unwrap_or(&[]);
+            let prefetch = world
+                .resources
+                .get::<DrapePrefetchRequests>()
+                .map(|r| r.0.as_slice())
+                .unwrap_or(&[]);
+            let mut list = request_order(
+                terrain_tiles.iter().copied().chain(drapes.iter().copied()),
+                &world.tiles,
+                dem.minzoom,
+                dem.maxzoom,
+            );
+            list.extend(request_order(
+                prefetch.iter().copied(),
+                &world.tiles,
+                dem.minzoom,
+                dem.maxzoom,
+            ));
+            list
+        };
         let mut deferred = false;
         let mut frame_style = FrameStyle::new(style);
-        for coords in wanted {
+        for coords in wanted.drain(..) {
             if coords.build_quad_key().is_none() || !requested.insert(coords) {
                 continue;
             }
@@ -206,17 +298,12 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             }
         }
         crate::io::tile_backpressure::set_dem_deferred(world, deferred);
-        if let Some(multi) = &multi {
+        if let Some(multi) = multi {
             requested.extend(multi.skipped_wanted_dem.iter().copied());
         }
         tile_retry::want(world, RequestKind::Dem, &requested);
-        world.resources.insert(TerrainWantedDems(requested));
-
-        Ok(())
+        memo::store_wanted_dems(world, requested);
     }
-}
-
-impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
     fn request(
         &self,
         coords: WorldTileCoords,
@@ -266,70 +353,80 @@ pub fn fetch_dem_apc<K: OffscreenKernel, T: DemTransferables, C: Context + Clone
         let Some(dem) = dem_source(&style) else {
             return Ok(());
         };
-        let client = kernel.source_client();
-        let mut retry = false;
-        use crate::{projection::body::Body, sdf::assets::tiles::CachedTileFailure};
-        let circumference = Body::EARTH.circumference_meters();
-        let loaded = match client
-            .assets()
-            .load_dem_tile(&client, &dem.source, &coords, dem.unpack, circumference)
-            .await
-        {
-            Ok(entry) => Some(entry),
-            Err(CachedTileFailure::NotFound) => {
-                tracing::debug!(%coords, source = %dem.name, "no DEM tile at the source; flat");
-                None
-            }
-            Err(CachedTileFailure::Decode(error)) => {
-                tracing::warn!(%coords, source = %dem.name, %error, "DEM tile is not an image");
-                None
-            }
-            Err(CachedTileFailure::Transport { retryable, message }) => {
-                retry = retryable;
-                if retryable {
-                    tracing::warn!(
-                        %coords,
-                        source = %dem.name,
-                        error = %message,
-                        "DEM tile fetch failed"
-                    );
-                } else {
-                    tracing::error!(
-                        %coords,
-                        source = %dem.name,
-                        error = %message,
-                        "DEM tile fetch failed"
-                    );
-                }
-                None
-            }
-        };
-        match loaded {
-            Some(entry) => context
-                .send_back(T::LayerDem::build_from_cached_dem(
-                    coords,
-                    std::sync::Arc::clone(&entry.tile),
-                    entry.circumference_meters,
-                    std::sync::Arc::clone(&entry.image),
-                ))
-                .map_err(ProcedureError::Send),
-            None => context
-                .send_back(T::LayerDemMissing::build_from(coords))
-                .map_err(ProcedureError::Send),
-        }?;
+        let (context, shared_slot, retry) =
+            load_and_send_dem::<K, T, C>(kernel, context, dem, coords).await?;
+        let outcome = IntoMessage::into(TileRequestOutcome {
+            coords,
+            kind: RequestKind::Dem,
+            attempt: Some(attempt),
+            disposition: if retry {
+                RequestDisposition::Retry
+            } else {
+                RequestDisposition::Complete
+            },
+        });
         context
-            .send_back(TileRequestOutcome {
-                coords,
-                kind: RequestKind::Dem,
-                attempt: Some(attempt),
-                disposition: if retry {
-                    RequestDisposition::Retry
-                } else {
-                    RequestDisposition::Complete
-                },
-            })
+            .send_back(shared_slot.attach(outcome))
             .map_err(ProcedureError::Send)
     })
+}
+
+async fn load_and_send_dem<K: OffscreenKernel, T: DemTransferables, C: Context>(
+    kernel: K,
+    context: AttemptContext<C>,
+    dem: crate::terrain::source::DemSource,
+    coords: WorldTileCoords,
+) -> Result<(AttemptContext<C>, SharedTileSlot, bool), ProcedureError> {
+    use crate::{projection::body::Body, sdf::assets::tiles::CachedTileFailure};
+    let client = kernel.source_client();
+    let circumference = Body::EARTH.circumference_meters();
+    let claim = SharedTileClaim::default();
+    let mut retry = false;
+    let (loaded, shared_slot) = match client
+        .assets()
+        .load_dem_tile(
+            &client,
+            &dem.source,
+            &coords,
+            dem.unpack,
+            circumference,
+            &claim,
+        )
+        .await
+    {
+        Ok((entry, slot)) => (Some(entry), slot),
+        Err(CachedTileFailure::NotFound) => {
+            tracing::debug!(%coords, source = %dem.name, "no DEM tile at the source; flat");
+            (None, SharedTileSlot::default())
+        }
+        Err(CachedTileFailure::Decode(error)) => {
+            tracing::warn!(%coords, source = %dem.name, %error, "DEM tile is not an image");
+            (None, SharedTileSlot::default())
+        }
+        Err(CachedTileFailure::Transport { retryable, message }) => {
+            retry = retryable;
+            if retryable {
+                tracing::warn!(%coords, source = %dem.name, error = %message, "DEM tile fetch failed");
+            } else {
+                tracing::error!(%coords, source = %dem.name, error = %message, "DEM tile fetch failed");
+            }
+            (None, SharedTileSlot::default())
+        }
+    };
+    match loaded {
+        Some(entry) => context
+            .send_back(T::LayerDem::build_from_cached_dem(
+                coords,
+                std::sync::Arc::clone(&entry.tile),
+                entry.circumference_meters,
+                std::sync::Arc::clone(&entry.image),
+            ))
+            .map_err(ProcedureError::Send),
+        None => context
+            .send_back(T::LayerDemMissing::build_from(coords))
+            .map_err(ProcedureError::Send),
+    }?;
+    Ok((context, shared_slot, retry))
 }
 
 #[cfg(test)]
@@ -342,7 +439,7 @@ fn request_order(
     minzoom: u8,
     maxzoom: u8,
 ) -> Vec<WorldTileCoords> {
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let fine: Vec<_> = tiles
         .filter_map(|coords| dem_tile_coords(coords, minzoom, maxzoom))
         .filter(|coords| seen.insert(*coords))

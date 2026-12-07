@@ -113,12 +113,18 @@ pub enum GpuTileMeshError {
     },
 }
 
+struct CachedMesh {
+    mesh: GpuTileMesh,
+    last_used: u64,
+}
+
 /// Lazily populated GPU cache keyed by subdivision, borders, and pole extensions.
 #[derive(Default)]
 pub struct GlobeTileMeshCache {
-    meshes: HashMap<TileMeshKey, GpuTileMesh>,
+    meshes: HashMap<TileMeshKey, CachedMesh>,
     scratch: TileMeshScratch,
     globe_active: bool,
+    epoch: u64,
 }
 
 impl GlobeTileMeshCache {
@@ -127,11 +133,33 @@ impl GlobeTileMeshCache {
         Self::default()
     }
 
+    /// Returns `true` when no GPU tile meshes have been prepared yet.
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty()
+    }
+
+    pub(crate) fn advance_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn evict_stale(&mut self, max_age: u64) {
+        if self.meshes.len() > 16 {
+            let epoch = self.epoch;
+            self.meshes.retain(|key, entry| {
+                key.granularity == 1 || epoch.saturating_sub(entry.last_used) <= max_age
+            });
+        }
+    }
+
     /// Updates whether spherical globe projection (`transition > 0.0`) is active this frame.
     ///
     /// Flat Mercator frames (`!globe_active`) reuse a minimal `1x1` quad (`granularity = 1`, no
     /// pole caps) instead of uploading dense `128x128` globe grids.
     pub fn set_globe_active(&mut self, globe_active: bool) {
+        if self.globe_active && !globe_active {
+            self.meshes.retain(|key, _| key.granularity == 1);
+            self.scratch = TileMeshScratch::default();
+        }
         self.globe_active = globe_active;
     }
 
@@ -163,7 +191,8 @@ impl GlobeTileMeshCache {
         generate_borders: bool,
     ) -> Result<(), GpuTileMeshError> {
         let key = self.key_for(coords, usage, generate_borders);
-        if self.meshes.contains_key(&key) {
+        if let Some(entry) = self.meshes.get_mut(&key) {
+            entry.last_used = self.epoch;
             return Ok(());
         }
         let views = create_tile_mesh_into(
@@ -193,20 +222,25 @@ impl GlobeTileMeshCache {
             wgpu::BufferUsages::VERTEX,
             bytemuck::cast_slice(&gpu_vertices),
         );
+        drop(gpu_vertices);
         let (index_buffer, index_format) = upload_indices(device, queue, views.indices);
+        self.scratch = TileMeshScratch::default();
         self.meshes.insert(
             key,
-            GpuTileMesh {
-                vertex_buffer,
-                index_buffer,
-                index_format,
-                index_count,
+            CachedMesh {
+                mesh: GpuTileMesh {
+                    vertex_buffer,
+                    index_buffer,
+                    index_format,
+                    index_count,
+                },
+                last_used: self.epoch,
             },
         );
         Ok(())
     }
 
-    /// Returns a previously prepared mesh variant.
+    /// Returns a prepared mesh variant, if cached.
     pub fn get(
         &self,
         coords: WorldTileCoords,
@@ -215,6 +249,7 @@ impl GlobeTileMeshCache {
     ) -> Option<&GpuTileMesh> {
         self.meshes
             .get(&self.key_for(coords, usage, generate_borders))
+            .map(|entry| &entry.mesh)
     }
 }
 
@@ -270,14 +305,33 @@ fn flat_mesh_key(generate_borders: bool) -> TileMeshKey {
     }
 }
 
+pub(crate) fn globe_mesh_group_key(
+    coords: WorldTileCoords,
+    usage: TileMeshUsage,
+) -> (u32, bool, bool) {
+    let key = mesh_key(coords, usage, false);
+    (
+        key.granularity,
+        key.extend_to_north_pole,
+        key.extend_to_south_pole,
+    )
+}
+
 fn mesh_key(coords: WorldTileCoords, usage: TileMeshUsage, generate_borders: bool) -> TileMeshKey {
     let zoom = u32::from(u8::from(coords.z));
     let minimum = match usage {
         TileMeshUsage::Raster => 32,
-        TileMeshUsage::Stencil => 1,
+        // Match vector Fill minimum granularity (2) so globe stencil masks do not
+        // form flat 1x1 chords behind curved 2x2 fill geometry at z=7..11.
+        TileMeshUsage::Stencil => 2,
     };
     let granularity = 128_u32.checked_shr(zoom).unwrap_or(0).max(minimum);
-    let last_row = i64::from(ZOOM_BOUNDS[usize::from(u8::from(coords.z))]) - 1;
+    let z_bound = ZOOM_BOUNDS
+        .get(usize::from(u8::from(coords.z)))
+        .or_else(|| ZOOM_BOUNDS.last())
+        .copied()
+        .unwrap_or(1);
+    let last_row = i64::from(z_bound) - 1;
     TileMeshKey {
         granularity,
         generate_borders,

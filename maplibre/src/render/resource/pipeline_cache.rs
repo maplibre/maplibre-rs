@@ -27,6 +27,7 @@ pub struct SharedPipelines(Arc<Inner>);
 
 struct Inner {
     state: Mutex<State>,
+    evict_shaders_after_frame: bool,
     shader_compiles: AtomicUsize,
     shader_hits: AtomicUsize,
     pipeline_compiles: AtomicUsize,
@@ -37,6 +38,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            evict_shaders_after_frame: false,
             shader_compiles: AtomicUsize::new(0),
             shader_hits: AtomicUsize::new(0),
             pipeline_compiles: AtomicUsize::new(0),
@@ -125,6 +127,44 @@ impl SharedPipelines {
         Self::default()
     }
 
+    /// Creates a per-renderer pipeline cache whose compiled [`wgpu::ShaderModule`] entries are
+    /// released at the end of each frame after pipelines are built, freeing Naga/`wgpu_hal` memory.
+    pub(crate) fn new_transient() -> Self {
+        Self(super::shared::share_gpu(Inner {
+            evict_shaders_after_frame: true,
+            ..Default::default()
+        }))
+    }
+
+    /// Clears transient shader modules when [`Self::new_transient`] is active so Naga AST / IR
+    /// allocations are not pinned across the lifetime of a single renderer.
+    pub(crate) fn clear_transient_shaders(&self) {
+        if !self.0.evict_shaders_after_frame {
+            return;
+        }
+        let mut state = crate::platform::lock_unpoisoned(&self.0.state);
+        if !state.shaders.is_empty() {
+            state.shaders.clear();
+            state.shaders.shrink_to_fit();
+        }
+        if !state.layouts.is_empty() {
+            state.layouts.clear();
+            state.layouts.shrink_to_fit();
+        }
+        if !state.pipelines.is_empty() {
+            state.pipelines.clear();
+            state.pipelines.shrink_to_fit();
+        }
+    }
+
+    /// Evicts all cached shader modules, bind-group layouts, and pipelines belonging to `device`.
+    pub fn evict_device(&self, device: &wgpu::Device) {
+        let mut state = crate::platform::lock_unpoisoned(&self.0.state);
+        state.shaders.retain(|(dev, _), _| dev != device);
+        state.layouts.retain(|(dev, _), _| dev != device);
+        state.pipelines.retain(|key, _| &key.device != device);
+    }
+
     /// Number of WGSL shader modules compiled on the device through this cache.
     pub fn shader_compile_count(&self) -> usize {
         self.0.shader_compiles.load(Ordering::Relaxed)
@@ -186,10 +226,7 @@ impl SharedPipelines {
             self.0.shader_hits.fetch_add(1, Ordering::Relaxed);
             return existing.clone();
         }
-        let created = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label,
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let created = super::shader_module::create_shader_module_uncached(device, label, source);
         self.0.shader_compiles.fetch_add(1, Ordering::Relaxed);
         state.shaders.insert(key, created.clone());
         created
@@ -202,20 +239,7 @@ impl SharedPipelines {
         descriptor: &RenderPipelineDescriptor,
         prefix_layouts: &[&wgpu::BindGroupLayout],
     ) -> wgpu::RenderPipeline {
-        let key = PipelineCacheKey {
-            device: device.clone(),
-            label: descriptor.label.clone(),
-            prefix_layouts: prefix_layouts
-                .iter()
-                .map(|layout| (*layout).clone())
-                .collect(),
-            owned_layouts: descriptor.layout.clone(),
-            vertex: descriptor.vertex.clone(),
-            fragment: descriptor.fragment.clone(),
-            primitive: descriptor.primitive,
-            depth_stencil: descriptor.depth_stencil.as_ref().map(DepthStencilKey::from),
-            multisample: descriptor.multisample,
-        };
+        let key = pipeline_cache_key(device, descriptor, prefix_layouts);
         {
             let state = crate::platform::lock_unpoisoned(&self.0.state);
             if let Some(existing) = state.pipelines.get(&key) {
@@ -223,6 +247,19 @@ impl SharedPipelines {
                 return existing.clone();
             }
         }
+        let pipeline = self.compile_render_pipeline(device, descriptor, prefix_layouts);
+        self.0.pipeline_compiles.fetch_add(1, Ordering::Relaxed);
+        let mut state = crate::platform::lock_unpoisoned(&self.0.state);
+        state.pipelines.insert(key, pipeline.clone());
+        pipeline
+    }
+
+    fn compile_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        descriptor: &RenderPipelineDescriptor,
+        prefix_layouts: &[&wgpu::BindGroupLayout],
+    ) -> wgpu::RenderPipeline {
         let owned_layouts: Vec<wgpu::BindGroupLayout> = descriptor
             .layout
             .as_ref()
@@ -257,7 +294,7 @@ impl SharedPipelines {
                 })
             })
             .collect();
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: descriptor.label.as_deref(),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -277,11 +314,28 @@ impl SharedPipelines {
             multisample: descriptor.multisample,
             multiview_mask: None,
             cache: None,
-        });
-        self.0.pipeline_compiles.fetch_add(1, Ordering::Relaxed);
-        let mut state = crate::platform::lock_unpoisoned(&self.0.state);
-        state.pipelines.insert(key, pipeline.clone());
-        pipeline
+        })
+    }
+}
+
+fn pipeline_cache_key(
+    device: &wgpu::Device,
+    descriptor: &RenderPipelineDescriptor,
+    prefix_layouts: &[&wgpu::BindGroupLayout],
+) -> PipelineCacheKey {
+    PipelineCacheKey {
+        device: device.clone(),
+        label: descriptor.label.clone(),
+        prefix_layouts: prefix_layouts
+            .iter()
+            .map(|layout| (*layout).clone())
+            .collect(),
+        owned_layouts: descriptor.layout.clone(),
+        vertex: descriptor.vertex.clone(),
+        fragment: descriptor.fragment.clone(),
+        primitive: descriptor.primitive,
+        depth_stencil: descriptor.depth_stencil.as_ref().map(DepthStencilKey::from),
+        multisample: descriptor.multisample,
     }
 }
 

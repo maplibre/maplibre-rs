@@ -5,8 +5,11 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     coords::{OverscaledTileId, WorldTileCoords, ZoomLevel},
-    io::tile_sources::{outside_source_bounds, source_max_zoom, source_min_zoom, TileKind},
+    io::tile_sources::{
+        clamp_to_max_zoom, outside_source_bounds, source_max_zoom, source_min_zoom, TileKind,
+    },
     render::{
+        eventually::Eventually,
         memory_budget::MemoryBudget,
         projection::view_region_for_projection,
         tile_view_pattern::DEFAULT_TILE_SIZE,
@@ -14,11 +17,13 @@ use crate::{
     },
     style::Style,
     tcs::world::World,
-    vector::upload_system::sources::VectorFallbackTiles,
+    vector::{
+        upload_system::sources::VectorFallbackTiles, VectorBufferPool, VectorLayerBucketComponent,
+    },
 };
 
 /// Maximum coarse `z - 3` ancestor cover tiles requested alongside the tight viewport during motion.
-const MAX_COARSE_ANCESTORS: usize = 1;
+const MAX_COARSE_ANCESTORS: usize = 2;
 /// Maximum `PrefetchView` pan lookahead tiles requested on `wasm32` during camera motion.
 const MAX_PAN_LOOKAHEAD_TILES: usize = 6;
 
@@ -29,7 +34,7 @@ pub(super) fn plan_non_terrain_fallbacks(
     style: &Style,
     view_state: &ViewState,
     world: &mut World,
-    (tight_requests, is_multiview): (bool, bool),
+    (tight_requests, is_multiview, tight_covering): (bool, bool, bool),
     view_tiles: &[WorldTileCoords],
     (level, magnifies): (u8, bool),
 ) -> Vec<WorldTileCoords> {
@@ -37,18 +42,20 @@ pub(super) fn plan_non_terrain_fallbacks(
         style,
         view_state,
         world,
-        (tight_requests, is_multiview),
+        (tight_requests, is_multiview, tight_covering),
         view_tiles,
         (level, magnifies),
         cfg!(target_arch = "wasm32"),
     )
 }
 
+mod web;
+
 fn plan_non_terrain_fallbacks_for_platform(
     style: &Style,
     view_state: &ViewState,
     world: &mut World,
-    (tight_requests, is_multiview): (bool, bool),
+    (tight_requests, is_multiview, tight_covering): (bool, bool, bool),
     view_tiles: &[WorldTileCoords],
     (level, magnifies): (u8, bool),
     is_web: bool,
@@ -66,103 +73,90 @@ fn plan_non_terrain_fallbacks_for_platform(
         world.resources.insert(VectorFallbackTiles::default());
         return Vec::new();
     }
-
-    let visible_level = ZoomLevel::new(level);
-    let view_set: FxHashSet<WorldTileCoords> = view_tiles.iter().copied().collect();
-    let mut extra_requests = Vec::new();
-    let mut seen_extra = view_set.clone();
-
-    if is_web && !view_state.has_external_view() {
-        let max_zoom = source_max_zoom(style, TileKind::Vector);
-        let source_z = max_zoom.map_or(level, |m| level.min(m));
-        let moving = crate::render::frame_signals::camera_moved(world, view_state);
-        let ahead_view = world
-            .resources
-            .get::<crate::render::xr::PrefetchView>()
-            .and_then(|pv| pv.view_state.clone());
-
-        // 1. Single coarse `z - 3` ancestor cover (covers an 8x8 tile block): never requested on
-        // stationary cold boot (keeping initial boot single-wave with minimal WASM/GPU memory),
-        // requested once motion or lookahead starts, and retained once spawned in `world.tiles`.
-        if source_z >= 3 {
-            let coarse_z = source_z - 3;
-            let allow_new_coarse = moving || ahead_view.is_some();
-            let mut coarse_count = 0;
-            for &coords in view_tiles {
-                let Some((wrapped, _)) = coords.wrapped() else {
-                    continue;
-                };
-                let cur_z = u8::from(wrapped.z);
-                if cur_z <= coarse_z {
-                    continue;
-                }
-                let shift = u32::from(cur_z - coarse_z);
-                let ancestor = WorldTileCoords {
-                    x: wrapped.x >> shift,
-                    y: wrapped.y >> shift,
-                    z: ZoomLevel::new(coarse_z),
-                };
-                if !allow_new_coarse && !tile_spawned(world, ancestor) {
-                    continue;
-                }
-                if seen_extra.insert(ancestor) {
-                    extra_requests.push(ancestor);
-                    coarse_count += 1;
-                    if coarse_count >= MAX_COARSE_ANCESTORS {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Active pan lookahead (`PrefetchView`) while the camera is moving.
-        // Settled 1-ring edge tiles (`MAX_SETTLED_RING_TILES = 0`) are intentionally omitted on web
-        // to eliminate second-wave boot fetches and save +25-80 MiB of off-screen urban tiles.
-        if let Some(ahead) = ahead_view {
-            if let Ok(Some(region)) = view_region_for_projection(
-                style,
-                &ahead,
-                world,
-                visible_level,
-                ViewStatePadding::Tight,
-            ) {
-                let mut lookahead_count = 0;
-                for coords in region.iter() {
-                    if seen_extra.insert(coords) {
-                        extra_requests.push(coords);
-                        lookahead_count += 1;
-                        if lookahead_count >= MAX_PAN_LOOKAHEAD_TILES {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Record canonical source coordinates for all retained non-tight tiles (both native `Loose`
-    // ring tiles already in `view_tiles` and `wasm32` `extra_requests`) so `upload_system`
-    // uploads and retains them in `VectorBufferPool`.
     let max_zoom = source_max_zoom(style, TileKind::Vector);
     let min_zoom = source_min_zoom(style, TileKind::Vector);
-    let tight_set: FxHashSet<WorldTileCoords> = view_region_for_projection(
+    let (extra_requests, handoff_parents) = if is_web && !view_state.has_external_view() {
+        let plan = web::plan_web_fallbacks(
+            style,
+            view_state,
+            world,
+            view_tiles,
+            (level, max_zoom, min_zoom, tight_covering),
+        );
+        if plan.skip_empty {
+            clear_fallback_tiles_if_non_empty(world);
+            return plan.extra_requests;
+        }
+        (plan.extra_requests, plan.handoff_parents)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if tight_covering && extra_requests.is_empty() && handoff_parents.is_empty() {
+        clear_fallback_tiles_if_non_empty(world);
+        return extra_requests;
+    }
+    record_fallback_canonical(
         style,
         view_state,
         world,
-        view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-        ViewStatePadding::Tight,
-    )
-    .ok()
-    .flatten()
-    .map(|r| r.iter().collect())
-    .unwrap_or_default();
+        view_tiles,
+        (&extra_requests, &handoff_parents),
+        (level, magnifies, tight_covering, max_zoom, min_zoom),
+    );
+    extra_requests
+}
+
+fn clear_fallback_tiles_if_non_empty(world: &mut World) {
+    if world
+        .resources
+        .get::<VectorFallbackTiles>()
+        .is_none_or(|f| !f.0.is_empty())
+    {
+        world.resources.insert(VectorFallbackTiles::default());
+    }
+}
+
+fn record_fallback_canonical(
+    style: &Style,
+    view_state: &ViewState,
+    world: &mut World,
+    view_tiles: &[WorldTileCoords],
+    (extra_requests, handoff_parents): (&[WorldTileCoords], &[WorldTileCoords]),
+    (level, magnifies, tight_covering, max_zoom, min_zoom): (
+        u8,
+        bool,
+        bool,
+        Option<u8>,
+        Option<u8>,
+    ),
+) {
+    let non_tight: Vec<WorldTileCoords> = if tight_covering {
+        Vec::new()
+    } else {
+        let tight_set: FxHashSet<WorldTileCoords> = view_region_for_projection(
+            style,
+            view_state,
+            world,
+            view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
+            ViewStatePadding::Tight,
+        )
+        .ok()
+        .flatten()
+        .map(|r| r.iter().collect())
+        .unwrap_or_default();
+        view_tiles
+            .iter()
+            .copied()
+            .filter(|c| !tight_set.contains(c))
+            .collect()
+    };
 
     let mut fallback_canonical = Vec::new();
     let mut seen_canonical = FxHashSet::default();
-    for &coords in view_tiles
+    for &coords in non_tight
         .iter()
-        .filter(|c| !tight_set.contains(c))
         .chain(extra_requests.iter())
+        .chain(handoff_parents.iter())
     {
         if min_zoom.is_some_and(|m| u8::from(coords.z) < m) {
             continue;
@@ -182,8 +176,6 @@ fn plan_non_terrain_fallbacks_for_platform(
     world
         .resources
         .insert(VectorFallbackTiles(fallback_canonical));
-
-    extra_requests
 }
 
 fn tile_spawned(world: &World, coords: WorldTileCoords) -> bool {
@@ -233,7 +225,7 @@ mod tests {
             &style,
             &view_state,
             &mut world,
-            (false, false),
+            (false, false, true),
             &[tile],
             (14, false),
             true,
@@ -255,7 +247,7 @@ mod tests {
             &style,
             &view_state,
             &mut world,
-            (false, false),
+            (false, false, true),
             &[tile],
             (14, false),
             true,
@@ -265,5 +257,75 @@ mod tests {
             y: 5386 >> 3,
             z: ZoomLevel::new(11),
         }));
+    }
+
+    #[test]
+    fn coarse_fallback_covers_two_seam_ancestors_and_retains_parent_during_handoff() {
+        let style: Style = serde_json::from_str(
+            r#"{
+                "version": 8,
+                "sources": { "v": { "type": "vector", "tiles": ["https://example.invalid/{z}/{x}/{y}.pbf"], "maxzoom": 14 } },
+                "layers": []
+            }"#,
+        )
+        .expect("valid style");
+        let mut world = World::default();
+        let size = PhysicalSize::new(800, 600).expect("valid");
+        let zoom = Zoom::new(14.5);
+        let view_state = ViewState::new(
+            size,
+            WorldCoords::from_lat_lon(LatLon::new(35.6812, 139.75), zoom),
+            zoom,
+            cgmath::Deg(0.0),
+            cgmath::Deg(0.0),
+        );
+        // Two z14 tiles crossing a z11 seam: x=14543 (z11 x=1817) and x=14544 (z11 x=1818).
+        let left_z14 = WorldTileCoords {
+            x: 1817 << 3 | 7,
+            y: 6450,
+            z: ZoomLevel::new(14),
+        };
+        let right_z14 = WorldTileCoords {
+            x: 1818 << 3,
+            y: 6450,
+            z: ZoomLevel::new(14),
+        };
+        let parent_z10 = WorldTileCoords {
+            x: 1817 >> 1,
+            y: (6450 >> 3) >> 1,
+            z: ZoomLevel::new(10),
+        };
+        world.tiles.spawn_mut(parent_z10).expect("valid parent");
+        let ahead = ViewState::new(
+            size,
+            WorldCoords::from_lat_lon(LatLon::new(35.6812, 139.74), zoom),
+            zoom,
+            cgmath::Deg(0.0),
+            cgmath::Deg(0.0),
+        );
+        world.resources.insert(crate::render::xr::PrefetchView {
+            view_state: Some(ahead),
+            placement: None,
+        });
+
+        let extra = plan_non_terrain_fallbacks_for_platform(
+            &style,
+            &view_state,
+            &mut world,
+            (false, false, true),
+            &[left_z14, right_z14],
+            (14, false),
+            true,
+        );
+        assert_eq!(extra.len(), 2, "seam requires 2 coarse z11 ancestors");
+        let retained = world
+            .resources
+            .get::<VectorFallbackTiles>()
+            .expect("fallbacks");
+        assert!(
+            retained.0.contains(&parent_z10),
+            "spawned z10 parent stays retained while z11 coarse ancestor has not uploaded"
+        );
+        assert!(!extra.contains(&parent_z10));
     }
 }

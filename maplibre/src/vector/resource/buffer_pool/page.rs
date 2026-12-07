@@ -11,17 +11,17 @@ use crate::render::resource::BackingBufferDescriptor;
 /// Sentinel page index for an unused slab family (e.g. `0`-byte `EmptyLayerMetadata` or `0`-byte uniform FM).
 pub(super) const NO_SLAB: u16 = u16::MAX;
 
-/// Steady-state vertices per on-demand GPU vertex slab (`256 Ki` after the initial `16 Ki..128 Ki` ramp).
-pub(super) const DEFAULT_PAGE_VERTICES: u64 = 256 * 1024;
+/// Steady-state vertices per on-demand GPU vertex slab (`32 Ki`).
+pub(super) const DEFAULT_PAGE_VERTICES: u64 = 32 * 1024;
 
-/// Steady-state indices per on-demand GPU index slab (`1024 Ki` after the initial `64 Ki..512 Ki` ramp).
-pub(super) const DEFAULT_PAGE_INDICES: u64 = 1024 * 1024;
+/// Steady-state indices per on-demand GPU index slab (`96 Ki`).
+pub(super) const DEFAULT_PAGE_INDICES: u64 = 96 * 1024;
 
 /// Steady-state records per on-demand GPU layer-metadata slab (`1,024` records = `64 KiB` at `64 B` stride).
 pub(super) const DEFAULT_PAGE_LAYER_META: u64 = 1024;
 
-/// Steady-state records per standalone feature-metadata slab (`64 Ki` records = `256 KiB` at `4 B` stride).
-pub(super) const DEFAULT_PAGE_FEATURE_META: u64 = 64 * 1024;
+/// Steady-state records per standalone feature-metadata slab (`32 Ki`).
+pub(super) const DEFAULT_PAGE_FEATURE_META: u64 = 32 * 1024;
 
 /// Where an [`IndexEntry`](super::IndexEntry)'s `feature_metadata` bytes reside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +145,7 @@ pub(super) struct BufferSlab<B> {
     pub alloc: RangeAllocator,
     pub element_capacity: u64,
     pub live_entries: u32,
+    pub dedicated_oversize: bool,
 }
 
 impl<B> BufferSlab<B> {
@@ -156,6 +157,7 @@ impl<B> BufferSlab<B> {
             alloc: RangeAllocator::new(usable_bytes),
             element_capacity,
             live_entries: 0,
+            dedicated_oversize: false,
         }
     }
 
@@ -183,6 +185,7 @@ pub(super) struct VertexSlab<B> {
     pub element_capacity: u64,
     pub live_entries: u32,
     pub paired_fm_dirty_end: u64,
+    pub dedicated_oversize: bool,
 }
 
 impl<B> VertexSlab<B> {
@@ -207,6 +210,7 @@ impl<B> VertexSlab<B> {
             element_capacity,
             live_entries: 0,
             paired_fm_dirty_end: 0,
+            dedicated_oversize: false,
         }
     }
 

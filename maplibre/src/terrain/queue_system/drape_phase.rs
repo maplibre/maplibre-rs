@@ -114,118 +114,202 @@ pub(super) fn build_drape_phase(
 ) -> DrapePhase {
     let mut phase = DrapePhase::default();
     for ((spec, redraw), target_slots) in specs.iter().zip(redraw).zip(slots) {
-        if !redraw {
-            continue;
+        if *redraw {
+            phase.targets.push(build_target_drape(
+                spec,
+                target_slots,
+                ranges,
+                zoom,
+                clear_color,
+            ));
         }
-        let mut target = DrapeTarget {
-            coords: spec.coords,
-            clear_color,
-            masks: Vec::new(),
-            layers: Vec::new(),
-        };
-        let mut stencil_ids: std::collections::HashMap<crate::coords::WorldTileCoords, u8> =
-            std::collections::HashMap::with_capacity(spec.shapes.len());
-        let mut next_stencil = 0_u8;
-        for (shape, slot) in spec.shapes.iter().zip(target_slots) {
-            let Some(range) = slot.and_then(|index| ranges.get(index)) else {
-                continue;
-            };
-            let mut source_shape = TileShape::with_buffer_range(shape.source, zoom, range.clone());
-            let stencil_ref = *stencil_ids.entry(shape.source).or_insert_with(|| {
-                if next_stencil < 124 {
-                    let assigned = next_stencil;
-                    next_stencil += 1;
-                    assigned
-                } else {
-                    shape.source.stencil_reference_value_3d()
-                }
-            });
-            source_shape.set_stencil_reference(stencil_ref);
-            let shape_data = source_shape.draw_data();
-            target.masks.push(TileMaskItem {
-                draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
-                source_shape: shape_data,
-                generate_borders: false,
-                projection: ProjectionBinding::Flat,
-                is_vector: shape.is_vector,
-            });
-            for layer in &shape.vector_layers {
-                let draw_function: &'static dyn Draw<LayerItem> = if layer.is_line {
-                    &DrawState::<LayerItem, DrawLineTiles>::INSTANCE
-                } else {
-                    &DrawState::<LayerItem, DrawVectorTiles>::INSTANCE
-                };
-                target.layers.push(LayerItem {
-                    draw_function,
-                    index: layer.index,
-                    generate_borders: false,
-                    style_layer: crate::style::StyleLayerId::intern(&layer.id),
-                    entry_slot: crate::render::render_phase::UNSET_ENTRY_SLOT,
-                    tile: Tile {
-                        coords: layer.coords,
-                    },
-                    source_shape: shape_data,
-                    projection: ProjectionBinding::Flat,
-                    mask_group: MaskGroup::Vector,
-                    run: None,
-                });
-            }
-            #[cfg(feature = "raster")]
-            for (id, index, dem) in &shape.raster_layers {
-                let draw_function: &'static dyn Draw<LayerItem> = if *dem {
-                    &DrawState::<LayerItem, DrawDemTiles>::INSTANCE
-                } else {
-                    &DrawState::<LayerItem, DrawRasterTiles>::INSTANCE
-                };
-                target.layers.push(LayerItem {
-                    draw_function,
-                    index: *index,
-                    generate_borders: false,
-                    style_layer: crate::style::StyleLayerId::intern(id),
-                    entry_slot: crate::render::render_phase::UNSET_ENTRY_SLOT,
-                    tile: Tile {
-                        coords: shape.source,
-                    },
-                    source_shape: shape_data,
-                    projection: ProjectionBinding::Flat,
-                    mask_group: MaskGroup::Mutating,
-                    run: None,
-                });
-            }
-        }
-        target.masks.sort_by_key(PhaseItem::sort_key);
-        target.layers.sort_by_key(|item| item.index);
-        phase.targets.push(target);
     }
     phase
+}
+
+fn build_target_drape(
+    spec: &TargetSpec,
+    target_slots: &TargetSlots,
+    ranges: &[std::ops::Range<wgpu::BufferAddress>],
+    zoom: Zoom,
+    clear_color: wgpu::Color,
+) -> DrapeTarget {
+    let mut target = DrapeTarget {
+        coords: spec.coords,
+        clear_color,
+        masks: Vec::new(),
+        layers: Vec::new(),
+    };
+    let mut stencil_ids: std::collections::HashMap<crate::coords::WorldTileCoords, u8> =
+        std::collections::HashMap::with_capacity(spec.shapes.len());
+    let mut next_stencil = 0_u8;
+    for (shape, slot) in spec.shapes.iter().zip(target_slots) {
+        let Some(range) = slot.and_then(|index| ranges.get(index)) else {
+            continue;
+        };
+        let mut source_shape = TileShape::with_buffer_range(shape.source, zoom, range.clone());
+        let stencil_ref = *stencil_ids.entry(shape.source).or_insert_with(|| {
+            if next_stencil < 124 {
+                let assigned = next_stencil;
+                next_stencil += 1;
+                assigned
+            } else {
+                shape.source.stencil_reference_value_3d()
+            }
+        });
+        source_shape.set_stencil_reference(stencil_ref);
+        push_shape_items(&mut target, shape, source_shape.draw_data());
+    }
+    target.masks.sort_by_key(PhaseItem::sort_key);
+    target.layers.sort_by_key(|item| item.index);
+    target
+}
+
+fn push_shape_items(
+    target: &mut DrapeTarget,
+    shape: &crate::terrain::drape_targets::ShapeSpec,
+    shape_data: crate::render::tile_view_pattern::ShapeDrawData,
+) {
+    target.masks.push(TileMaskItem {
+        draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
+        source_shape: shape_data,
+        generate_borders: false,
+        projection: ProjectionBinding::Flat,
+        is_vector: shape.is_vector,
+    });
+    for layer in &shape.vector_layers {
+        let draw_function: &'static dyn Draw<LayerItem> = if layer.is_line {
+            &DrawState::<LayerItem, DrawLineTiles>::INSTANCE
+        } else {
+            &DrawState::<LayerItem, DrawVectorTiles>::INSTANCE
+        };
+        target.layers.push(LayerItem {
+            draw_function,
+            index: layer.index,
+            generate_borders: false,
+            style_layer: layer.id,
+            entry_slot: crate::render::render_phase::UNSET_ENTRY_SLOT,
+            tile: Tile {
+                coords: layer.coords,
+            },
+            source_shape: shape_data,
+            projection: ProjectionBinding::Flat,
+            mask_group: MaskGroup::Vector,
+            run: None,
+        });
+    }
+    #[cfg(feature = "raster")]
+    for (id, index, dem) in &shape.raster_layers {
+        let draw_function: &'static dyn Draw<LayerItem> = if *dem {
+            &DrawState::<LayerItem, DrawDemTiles>::INSTANCE
+        } else {
+            &DrawState::<LayerItem, DrawRasterTiles>::INSTANCE
+        };
+        target.layers.push(LayerItem {
+            draw_function,
+            index: *index,
+            generate_borders: false,
+            style_layer: crate::style::StyleLayerId::intern(id),
+            entry_slot: crate::render::render_phase::UNSET_ENTRY_SLOT,
+            tile: Tile {
+                coords: shape.source,
+            },
+            source_shape: shape_data,
+            projection: ProjectionBinding::Flat,
+            mask_group: MaskGroup::Mutating,
+            run: None,
+        });
+    }
 }
 
 /// Color the drape textures start from: the constant background paint, a neutral cartographic
 /// terrain tone when terrain is active without a background layer, or transparent.
 pub(super) fn background_clear_color(style: &Style) -> wgpu::Color {
-    style
+    let Some(layer) = style
         .layers
         .iter()
         .find(|layer| layer.type_ == "background" && !layer.is_hidden())
-        .and_then(|layer| layer.paint.as_ref()?.get_color())
+    else {
+        return if style.terrain.is_some() {
+            wgpu::Color {
+                r: 0.91,
+                g: 0.89,
+                b: 0.85,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color::TRANSPARENT
+        };
+    };
+    if crate::vector::pattern::names_missing_image(
+        layer.paint.as_ref(),
+        style,
+        style.zoom.unwrap_or(0.0),
+    ) {
+        return wgpu::Color::TRANSPARENT;
+    }
+    layer
+        .paint
+        .as_ref()
+        .and_then(|paint| paint.get_color())
         .map(|color| wgpu::Color {
             r: f64::from(color.color.r),
             g: f64::from(color.color.g),
             b: f64::from(color.color.b),
             a: f64::from(color.alpha),
         })
-        .unwrap_or_else(|| {
-            if style.terrain.is_some() {
-                wgpu::Color {
-                    r: 0.91,
-                    g: 0.89,
-                    b: 0.85,
-                    a: 1.0,
+        .unwrap_or(wgpu::Color::TRANSPARENT)
+}
+
+#[cfg(test)]
+mod background_pattern_tests {
+    use super::background_clear_color;
+    use crate::style::Style;
+
+    #[test]
+    fn flat_terrain_missing_background_pattern_clears_transparent() {
+        let style: Style = serde_json::from_value(serde_json::json!({
+            "version": 8,
+            "sources": {
+                "dem": { "type": "raster-dem", "tiles": ["https://example.test/{z}/{x}/{y}.png"] }
+            },
+            "terrain": { "source": "dem" },
+            "layers": [{
+                "id": "bg",
+                "type": "background",
+                "paint": {
+                    "background-color": "#ff0000",
+                    "background-pattern": ""
                 }
-            } else {
-                wgpu::Color::TRANSPARENT
-            }
-        })
+            }]
+        }))
+        .unwrap_or_else(|_| Style::empty());
+        assert_eq!(background_clear_color(&style), wgpu::Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn missing_line_pattern_is_detected_by_names_missing_image() {
+        let style: Style = serde_json::from_value(serde_json::json!({
+            "version": 8,
+            "sources": {},
+            "layers": [{
+                "id": "road",
+                "type": "line",
+                "source": "s",
+                "paint": {
+                    "line-color": "#ff0000",
+                    "line-dasharray": [2, 2],
+                    "line-pattern": "nonexistent"
+                }
+            }]
+        }))
+        .unwrap_or_else(|_| Style::empty());
+        assert!(crate::vector::pattern::names_missing_image(
+            style.layers[0].paint.as_ref(),
+            &style,
+            5.0,
+        ));
+    }
 }
 
 pub(super) fn encode_drapes(
@@ -240,6 +324,16 @@ pub(super) fn encode_drapes(
         Some(Initialized(pattern)) => pattern.remaining_metadata_capacity(),
         _ => return Err(SystemError::Dependencies),
     };
+
+    if !redraw.iter().any(|&r| r) {
+        if !matches!(
+            world.resources.get::<Eventually<TerrainResources>>(),
+            Some(Initialized(_))
+        ) {
+            return Err(SystemError::Dependencies);
+        }
+        return Ok(DrapePhase::default());
+    }
 
     let target_sizes: Vec<u32> = match world.resources.get::<Eventually<TerrainResources>>() {
         Some(Initialized(terrain)) => {

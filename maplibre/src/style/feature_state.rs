@@ -3,16 +3,25 @@
 
 mod sync;
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+static FEATURE_STATE_EVER_USED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn ever_mutated() -> bool {
+    FEATURE_STATE_EVER_USED.load(Ordering::Relaxed)
+}
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(feature = "geojson")]
 pub(crate) use sync::resolve_geojson_state_id;
 pub(crate) use sync::{
-    extract_feature_state, extract_source_properties, layer_geometry_reads_feature_state,
-    layer_paint_reads_feature_state, sync_arc_properties_feature_state,
-    sync_properties_feature_state, FeatureStateArcMemo,
+    extract_feature_state, extract_source_properties, json_reads_feature_state,
+    layer_geometry_reads_feature_state, layer_paint_reads_feature_state,
+    sync_arc_properties_feature_state, sync_properties_feature_state, FeatureStateArcMemo,
 };
 
 use crate::style::{
@@ -253,6 +262,52 @@ pub struct FeatureStateStore {
 }
 
 impl FeatureStateStore {
+    /// Parses nested `{ source -> { sourceLayer -> { featureId -> { key -> val } } } }` maps directly.
+    pub(crate) fn from_json_value(value: &Value) -> Result<Self, serde_json::Error> {
+        let Some(root) = value.as_object() else {
+            return Err(serde::de::Error::custom("featureState must be an object"));
+        };
+        let mut sources = BTreeMap::new();
+        for (source, layers_val) in root {
+            let Some(layers_obj) = layers_val.as_object() else {
+                return Err(serde::de::Error::custom(
+                    "featureState source must be an object",
+                ));
+            };
+            let layers_src = layers_obj
+                .get("layers")
+                .and_then(Value::as_object)
+                .unwrap_or(layers_obj);
+            let mut layers = BTreeMap::new();
+            for (layer_name, feats_val) in layers_src {
+                let Some(feats_obj) = feats_val.as_object() else {
+                    return Err(serde::de::Error::custom(
+                        "featureState layer must be an object",
+                    ));
+                };
+                let mut feats = BTreeMap::new();
+                for (feat_id, props_val) in feats_obj {
+                    let Some(props_obj) = props_val.as_object() else {
+                        return Err(serde::de::Error::custom(
+                            "featureState feature must be an object",
+                        ));
+                    };
+                    let props: BTreeMap<String, Value> = props_obj
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    feats.insert(feat_id.clone(), props);
+                }
+                layers.insert(layer_name.clone(), feats);
+            }
+            sources.insert(source.clone(), SourceFeatureState { layers });
+        }
+        if !sources.is_empty() {
+            FEATURE_STATE_EVER_USED.store(true, Ordering::Relaxed);
+        }
+        Ok(Self { sources })
+    }
+
     /// Whether no feature state is stored for any source.
     pub fn is_empty(&self) -> bool {
         self.sources.values().all(SourceFeatureState::is_empty)
@@ -265,6 +320,7 @@ impl FeatureStateStore {
 
     /// Merges `state` into the state of `(target, id)`.
     pub fn set(&mut self, target: FeatureStateTarget, id: FeatureId, state: Map<String, Value>) {
+        FEATURE_STATE_EVER_USED.store(true, Ordering::Relaxed);
         self.sources.entry(target.source).or_default().set(
             target.source_layer.as_deref(),
             id.0,

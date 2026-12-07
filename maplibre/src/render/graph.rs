@@ -22,6 +22,9 @@ pub struct RenderContext<'d> {
     /// Whether `main_pass` should inline `translucent_pass` draws directly into its own render pass
     /// because no intermediate pass or symbol depth copy runs between them this frame.
     pub(crate) inline_translucent_pass: bool,
+    /// Whether any pass scheduled between `main_pass` and `translucent_pass` has active work and
+    /// therefore reads the main pass's multisampled colour or depth/stencil attachments.
+    pub(crate) between_main_and_translucent_has_work: bool,
 }
 
 impl<'d> RenderContext<'d> {
@@ -31,6 +34,7 @@ impl<'d> RenderContext<'d> {
             device,
             command_encoder,
             inline_translucent_pass: false,
+            between_main_and_translucent_has_work: false,
         }
     }
 }
@@ -89,14 +93,23 @@ struct Pass {
     node: Box<dyn Node>,
 }
 
+struct ResolvedOrder {
+    order: Vec<usize>,
+    has_main_before_translucent: bool,
+    trans_pass_index: Option<usize>,
+    between_indices: Vec<usize>,
+}
+
 /// The frame's passes in the order they run.
 #[derive(Default)]
 pub struct RenderGraph {
     passes: Vec<Pass>,
     /// `(before, after)` pass indices.
     constraints: BTreeSet<(usize, usize)>,
-    /// Pass indices in run order, resolved after the last change.
-    order: Option<Vec<usize>>,
+    /// Resolved run order and pass-fusion indices, updated after passes or edges change.
+    order: Option<ResolvedOrder>,
+    has_custom_depth_writers: bool,
+    has_named_depth_readers: bool,
 }
 
 impl RenderGraph {
@@ -111,6 +124,7 @@ impl RenderGraph {
         if self.index(&name).is_some() {
             return Err(RenderGraphError::DuplicateNode(name));
         }
+        self.has_custom_depth_writers |= node.writes_custom_scene_depth();
         self.passes.push(Pass {
             name,
             node: Box::new(node),
@@ -139,15 +153,28 @@ impl RenderGraph {
 
     /// Whether any registered pass may write custom 3D scene depth outside `main_pass`.
     pub(crate) fn has_custom_scene_depth_writers(&self) -> bool {
-        self.passes
-            .iter()
-            .any(|pass| pass.node.writes_custom_scene_depth())
+        self.has_custom_depth_writers
+    }
+
+    /// Whether any named depth-reading pass is present in the graph.
+    pub(crate) fn has_named_depth_reader_passes(&self) -> bool {
+        self.has_named_depth_readers
+    }
+
+    /// Whether `main_pass` runs before `translucent_pass`, required for inline pass fusion.
+    pub(crate) fn has_main_before_translucent(&self) -> bool {
+        match &self.order {
+            Some(order) => order.has_main_before_translucent,
+            None => self
+                .resolve_metadata()
+                .is_ok_and(|resolved| resolved.has_main_before_translucent),
+        }
     }
 
     /// Resolves the run order after passes or constraints changed.
     pub fn prepare(&mut self) -> Result<(), RenderGraphError> {
         if self.order.is_none() {
-            self.order = Some(self.resolve()?);
+            self.order = Some(self.resolve_metadata()?);
         }
         Ok(())
     }
@@ -155,12 +182,12 @@ impl RenderGraph {
     /// The pass names in the order they run.
     pub fn node_order(&self) -> Result<Vec<&str>, RenderGraphError> {
         let order = match &self.order {
-            Some(order) => order.clone(),
-            None => self.resolve()?,
+            Some(resolved) => Cow::Borrowed(&resolved.order),
+            None => Cow::Owned(self.resolve()?),
         };
         Ok(order
-            .into_iter()
-            .map(|index| self.passes[index].name.as_ref())
+            .iter()
+            .filter_map(|&index| self.passes.get(index).map(|pass| pass.name.as_ref()))
             .collect())
     }
 
@@ -171,33 +198,60 @@ impl RenderGraph {
         resources: &RenderResources,
         world: &World,
     ) -> Result<(), RenderGraphError> {
-        let order = match &self.order {
-            Some(order) => Cow::Borrowed(order),
-            None => Cow::Owned(self.resolve()?),
-        };
-        let main_pos = order.iter().position(|&idx| {
-            self.passes[idx].name.as_ref() == crate::render::draw_graph::node::MAIN_PASS
-        });
-        let trans_pos = order.iter().position(|&idx| {
-            self.passes[idx].name.as_ref() == crate::render::draw_graph::node::TRANSLUCENT_PASS
-        });
-        render_context.inline_translucent_pass = match (main_pos, trans_pos) {
-            (Some(m), Some(t))
-                if m < t && !crate::render::translucent_pass::needs_symbol_depth_copy(world) =>
-            {
-                order[m + 1..t]
-                    .iter()
-                    .all(|&idx| !self.passes[idx].node.has_active_work(resources, world))
+        let owned;
+        let resolved = match &self.order {
+            Some(resolved) => resolved,
+            None => {
+                owned = self.resolve_metadata()?;
+                &owned
             }
-            _ => false,
         };
-        for &index in order.iter() {
-            let pass = &self.passes[index];
+        let between_has_work = resolved.between_indices.iter().any(|&idx| {
+            self.passes
+                .get(idx)
+                .is_some_and(|p| p.node.has_active_work(resources, world))
+        });
+        render_context.between_main_and_translucent_has_work = between_has_work;
+        render_context.inline_translucent_pass = resolved.has_main_before_translucent
+            && !between_has_work
+            && !crate::render::translucent_pass::needs_symbol_depth_copy(world);
+        for &index in &resolved.order {
+            if render_context.inline_translucent_pass && resolved.trans_pass_index == Some(index) {
+                continue;
+            }
+            let Some(pass) = self.passes.get(index) else {
+                continue;
+            };
             #[cfg(feature = "trace")]
             let _span = tracing::info_span!("render_pass", name = pass.name.as_ref()).entered();
             pass.node.run(render_context, resources, world);
         }
         Ok(())
+    }
+
+    fn resolve_metadata(&self) -> Result<ResolvedOrder, RenderGraphError> {
+        let order = self.resolve()?;
+        let main_pos = order.iter().position(|&idx| {
+            self.passes
+                .get(idx)
+                .is_some_and(|p| p.name.as_ref() == crate::render::draw_graph::node::MAIN_PASS)
+        });
+        let trans_pos = order.iter().position(|&idx| {
+            self.passes.get(idx).is_some_and(|p| {
+                p.name.as_ref() == crate::render::draw_graph::node::TRANSLUCENT_PASS
+            })
+        });
+        let trans_pass_index = trans_pos.and_then(|pos| order.get(pos).copied());
+        let (has_main_before_translucent, between_indices) = match (main_pos, trans_pos) {
+            (Some(m), Some(t)) if m < t => (true, order.get(m + 1..t).unwrap_or(&[]).to_vec()),
+            _ => (false, Vec::new()),
+        };
+        Ok(ResolvedOrder {
+            order,
+            has_main_before_translucent,
+            trans_pass_index,
+            between_indices,
+        })
     }
 
     fn index(&self, name: &str) -> Option<usize> {
@@ -212,25 +266,36 @@ impl RenderGraph {
     fn resolve(&self) -> Result<Vec<usize>, RenderGraphError> {
         let mut waiting_on = vec![0usize; self.passes.len()];
         for &(_, after) in &self.constraints {
-            waiting_on[after] += 1;
+            if let Some(slot) = waiting_on.get_mut(after) {
+                *slot += 1;
+            }
         }
-        let mut ready: BTreeSet<usize> = (0..self.passes.len())
-            .filter(|&index| waiting_on[index] == 0)
+        let mut ready: BTreeSet<usize> = waiting_on
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &count)| (count == 0).then_some(index))
             .collect();
         let mut order = Vec::with_capacity(self.passes.len());
         while let Some(next) = ready.pop_first() {
             order.push(next);
             for &(_, after) in self.constraints.range((next, 0)..=(next, usize::MAX)) {
-                waiting_on[after] -= 1;
-                if waiting_on[after] == 0 {
-                    ready.insert(after);
+                if let Some(slot) = waiting_on.get_mut(after) {
+                    *slot -= 1;
+                    if *slot == 0 {
+                        ready.insert(after);
+                    }
                 }
             }
         }
         if order.len() < self.passes.len() {
-            let cycle = (0..self.passes.len())
-                .filter(|&index| waiting_on[index] > 0)
-                .map(|index| self.passes[index].name.clone())
+            let cycle = waiting_on
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &count)| {
+                    (count > 0)
+                        .then(|| self.passes.get(index).map(|p| p.name.clone()))
+                        .flatten()
+                })
                 .collect();
             return Err(RenderGraphError::Cycle(cycle));
         }

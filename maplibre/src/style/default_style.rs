@@ -39,6 +39,7 @@ impl Default for Style {
             feature_state: Default::default(),
             state_templates: Default::default(),
             light_template: None,
+            projection_template: None,
             images: Default::default(),
             revision_state: Default::default(),
             zoom: Some(13.0),
@@ -91,6 +92,7 @@ fn layer(id: &str, kind: &str, source_layer: Option<&str>, paint: LayerPaint) ->
         type_: kind.into(),
         source_layer: source_layer.map(str::to_owned),
         paint: Some(paint),
+        input_flags: Some(0),
         ..Default::default()
     }
 }

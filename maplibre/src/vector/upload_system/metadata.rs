@@ -28,7 +28,6 @@ pub(super) fn metadata_for_layer(
         bearing,
         light,
     } = frame;
-    // Extract line-width from style paint (default 1.0px)
     let line_width = match &style_layer.paint {
         Some(LayerPaint::Line(paint)) => paint
             .line_width
@@ -45,39 +44,53 @@ pub(super) fn metadata_for_layer(
             layer_metadata.uniform_color = color;
         }
     }
-    if let Some(LayerPaint::Heatmap(paint)) = &style_layer.paint {
-        let zoom = f64::from(zoom);
-        // Radius and intensity are one value per layer, taken at the view zoom.
-        layer_metadata.line_width = if paint.radius_per_feature() {
-            1.0
-        } else {
-            paint.radius_at(zoom)
-        };
-        layer_metadata.circle_params = [paint.intensity_at(zoom), 1.0, 0.0, 0.0];
-    }
-    if let Some(LayerPaint::Line(paint)) = &style_layer.paint {
-        let value = |property: &Option<crate::style::layer::StyleProperty<f32>>| {
-            property
-                .as_ref()
-                .and_then(|property| property.evaluate_at_zoom(f64::from(zoom)))
-                .unwrap_or(0.0)
-        };
-        let flags = u8::from(paint.line_gradient.is_some())
-            | (u8::from(paint.line_elevation.is_some()) << 1);
-        layer_metadata.circle_params = [
-            value(&paint.line_offset),
-            value(&paint.line_gap_width).max(0.0),
-            value(&paint.line_blur).max(0.0),
-            f32::from(flags),
-        ];
-    }
+    apply_paint_metadata(style_layer, zoom, translate, light, &mut layer_metadata);
+    layer_metadata
+}
+
+fn apply_paint_metadata(
+    style_layer: &StyleLayer,
+    zoom: f32,
+    translate: [f32; 2],
+    light: crate::style::light::ExtrusionLight,
+    layer_metadata: &mut ShaderLayerMetadata,
+) {
+    let zoom_f64 = f64::from(zoom);
     match &style_layer.paint {
+        Some(LayerPaint::Heatmap(paint)) => {
+            // Radius and intensity are one value per layer, taken at the view zoom.
+            layer_metadata.line_width = if paint.radius_per_feature() {
+                1.0
+            } else {
+                paint.radius_at(zoom_f64)
+            };
+            layer_metadata.circle_params = [paint.intensity_at(zoom_f64), 1.0, 0.0, 0.0];
+        }
+        Some(LayerPaint::Line(paint)) => {
+            let value = |property: &Option<crate::style::layer::StyleProperty<f32>>| {
+                property
+                    .as_ref()
+                    .and_then(|property| property.evaluate_at_zoom(zoom_f64))
+                    .unwrap_or(0.0)
+            };
+            let flags = u8::from(paint.line_gradient.is_some())
+                | (u8::from(paint.line_elevation.is_some()) << 1);
+            layer_metadata.circle_params = [
+                value(&paint.line_offset),
+                value(&paint.line_gap_width).max(0.0),
+                value(&paint.line_blur).max(0.0),
+                f32::from(flags),
+            ];
+        }
         Some(LayerPaint::Circle(paint)) => {
-            let zoom = f64::from(zoom);
-            layer_metadata.stroke_color = paint.stroke_color_at(zoom);
+            layer_metadata.stroke_color = paint.stroke_color_at(zoom_f64);
             // Fill opacity is already folded into each feature's colour alpha.
-            layer_metadata.circle_params =
-                [1.0, paint.stroke_opacity_at(zoom), paint.blur_at(zoom), 0.0];
+            layer_metadata.circle_params = [
+                1.0,
+                paint.stroke_opacity_at(zoom_f64),
+                paint.blur_at(zoom_f64),
+                0.0,
+            ];
             layer_metadata.circle_flags = [
                 f32::from(paint.circle_pitch_scale == CirclePitchScale::Map),
                 f32::from(paint.circle_pitch_alignment == CirclePitchAlignment::Map),
@@ -90,45 +103,49 @@ pub(super) fn metadata_for_layer(
             layer_metadata.circle_params = [1.0, 1.0, 0.0, 0.0];
             layer_metadata.circle_flags = [1.0, 0.0, translate[0], translate[1]];
         }
+        Some(LayerPaint::FillExtrusion(paint)) => {
+            apply_extrusion_metadata(paint, zoom_f64, light, layer_metadata);
+        }
         _ => {}
     }
+}
 
-    if let Some(LayerPaint::FillExtrusion(paint)) = &style_layer.paint {
-        let zoom = f64::from(zoom);
-        // Translucent volumes fold `fill-extrusion-opacity` into each feature's colour alpha.
-        let opacity = if paint.fill_extrusion_translucent == Some(true) {
-            1.0
-        } else {
-            paint
-                .fill_extrusion_opacity
-                .as_ref()
-                .and_then(|opacity| opacity.evaluate_at_zoom(zoom))
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0)
-        };
-        let gradient = paint.fill_extrusion_vertical_gradient.unwrap_or(true);
-        let height_blend = paint
-            .fill_extrusion_height
+fn apply_extrusion_metadata(
+    paint: &crate::style::layer::FillExtrusionPaint,
+    zoom: f64,
+    light: crate::style::light::ExtrusionLight,
+    layer_metadata: &mut ShaderLayerMetadata,
+) {
+    // Translucent volumes fold `fill-extrusion-opacity` into each feature's colour alpha.
+    let opacity = if paint.fill_extrusion_translucent == Some(true) {
+        1.0
+    } else {
+        paint
+            .fill_extrusion_opacity
             .as_ref()
-            .and_then(|height| height.zoom_interpolation_factor(zoom))
-            .map_or(0.0, |factor| 1.0 + factor);
-        let base_blend = paint
-            .fill_extrusion_base
-            .as_ref()
-            .and_then(|base| base.zoom_interpolation_factor(zoom))
-            .map_or(0.0, |factor| 1.0 + factor);
-        layer_metadata.stroke_color = [light.color[0], light.color[1], light.color[2], 1.0];
-        layer_metadata.circle_params =
-            [opacity, f32::from(gradient), light.intensity, height_blend];
-        layer_metadata.circle_flags = [
-            light.position[0],
-            light.position[1],
-            light.position[2],
-            base_blend,
-        ];
-    }
-
-    layer_metadata
+            .and_then(|opacity| opacity.evaluate_at_zoom(zoom))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    };
+    let gradient = paint.fill_extrusion_vertical_gradient.unwrap_or(true);
+    let height_blend = paint
+        .fill_extrusion_height
+        .as_ref()
+        .and_then(|height| height.zoom_interpolation_factor(zoom))
+        .map_or(0.0, |factor| 1.0 + factor);
+    let base_blend = paint
+        .fill_extrusion_base
+        .as_ref()
+        .and_then(|base| base.zoom_interpolation_factor(zoom))
+        .map_or(0.0, |factor| 1.0 + factor);
+    layer_metadata.stroke_color = [light.color[0], light.color[1], light.color[2], 1.0];
+    layer_metadata.circle_params = [opacity, f32::from(gradient), light.intensity, height_blend];
+    layer_metadata.circle_flags = [
+        light.position[0],
+        light.position[1],
+        light.position[2],
+        base_blend,
+    ];
 }
 
 pub(super) fn feature_metadata(
@@ -242,7 +259,24 @@ pub(super) fn paint_metadata_depends_on_zoom(paint: Option<&LayerPaint>) -> bool
                 .flatten()
                 .any(|v| !v.is_zoom_constant())
         }
-        Some(LayerPaint::Circle(_) | LayerPaint::Heatmap(_)) => true,
+        Some(LayerPaint::Heatmap(_)) => true,
+        Some(LayerPaint::Circle(p)) => {
+            p.circle_translate.is_some()
+                || p.circle_color
+                    .as_ref()
+                    .is_some_and(|v| !v.is_zoom_constant())
+                || p.circle_stroke_color
+                    .as_ref()
+                    .is_some_and(|v| !v.is_zoom_constant())
+                || [
+                    p.circle_opacity.as_ref(),
+                    p.circle_stroke_opacity.as_ref(),
+                    p.circle_blur.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_zoom_constant())
+        }
         Some(LayerPaint::FillExtrusion(p)) => {
             p.fill_extrusion_translate.is_some()
                 || p.fill_extrusion_color
@@ -300,8 +334,9 @@ pub(super) fn upload_size(
     is_uniform: bool,
     is_dynamic_circle: bool,
 ) -> usize {
+    let vtx_count = bucket.buffer.vertex_count();
     let fm_bytes = if is_dynamic_circle {
-        bucket.buffer.buffer.vertices.len() * 2 * std::mem::size_of::<FillShaderFeatureMetadata>()
+        vtx_count * 2 * std::mem::size_of::<FillShaderFeatureMetadata>()
     } else if is_uniform {
         if uses_layer_metadata_uniform_color(style_layer) {
             0
@@ -316,14 +351,13 @@ pub(super) fn upload_size(
             .sum::<usize>()
             * std::mem::size_of::<FillShaderFeatureMetadata>()
     };
-    let index_stride = if bucket.buffer.buffer.vertices.len() <= 65_536 {
+    let index_stride = if vtx_count <= 65_536 {
         std::mem::size_of::<u16>()
     } else {
         std::mem::size_of::<u32>()
     };
-    bucket.buffer.buffer.vertices.len()
-        * std::mem::size_of::<crate::render::shaders::GpuShaderVertex>()
-        + bucket.buffer.buffer.indices.len() * index_stride
+    vtx_count * std::mem::size_of::<crate::render::shaders::GpuShaderVertex>()
+        + bucket.buffer.cpu_index_len() * index_stride
         + fm_bytes
 }
 
@@ -404,89 +438,4 @@ pub(super) fn pattern_runs(
         }
     }
     runs
-}
-
-pub(super) fn can_release_cpu_geometry(
-    style_layer: &crate::style::layer::StyleLayer,
-    bucket: &crate::vector::AvailableVectorLayerBucket,
-    has_dem_source: bool,
-) -> bool {
-    let edge_y = (1_i32 << u8::from(bucket.coords.z).min(30)) - 1;
-    let is_polar_row = bucket.coords.y <= 0 || bucket.coords.y >= edge_y;
-    !is_polar_row
-        && (!has_dem_source || crate::vector::structures::kind(style_layer).is_none())
-        && style_layer
-            .paint
-            .as_ref()
-            .and_then(crate::vector::pattern::per_feature_pattern)
-            .is_none()
-        && !(style_layer.type_ == "circle" && !bucket.feature_sort_keys.is_empty())
-}
-
-pub(super) fn find_shared_fallback_vertices<'a>(
-    bucket: &crate::vector::AvailableVectorLayerBucket,
-    layers: &'a crate::vector::VectorLayerBucketComponent,
-    pending: &'a crate::vector::content::LayerReplacements,
-) -> Option<&'a [crate::render::ShaderVertex]> {
-    let shared_key = bucket
-        .buffer
-        .shared_geometry_key()
-        .filter(|_| bucket.buffer.buffer.vertices.is_empty())?;
-    pending
-        .vector
-        .iter()
-        .find(|sib| {
-            sib.buffer.shared_geometry_key() == Some(shared_key)
-                && !sib.buffer.buffer.vertices.is_empty()
-        })
-        .or_else(|| {
-            layers.layers.iter().find_map(|sib| match sib {
-                crate::vector::VectorLayerBucket::AvailableLayer(sib)
-                    if sib.buffer.shared_geometry_key() == Some(shared_key)
-                        && !sib.buffer.buffer.vertices.is_empty() =>
-                {
-                    Some(sib)
-                }
-                _ => None,
-            })
-        })
-        .map(|sib| sib.buffer.buffer.vertices.as_slice())
-}
-
-pub(super) fn flush_safe_cpu_releases(
-    tiles: &mut crate::tcs::tiles::Tiles,
-    buffer_pool: &crate::vector::VectorBufferPool,
-    coords: WorldTileCoords,
-    releases: &[(String, Option<u64>, bool)],
-) {
-    for (layer_id, shared_key, release_colors) in releases {
-        let sibling_pending = shared_key.is_some_and(|key| {
-            tiles
-                .query::<(
-                    &crate::vector::VectorLayerBucketComponent,
-                    &crate::vector::content::LayerReplacements,
-                )>(coords)
-                .is_some_and(|(layers, pending)| {
-                    pending.vector.iter().any(|sib| {
-                        sib.buffer.shared_geometry_key() == Some(key)
-                            && !sib.buffer.buffer.indices.is_empty()
-                    }) || layers.layers.iter().any(|sib| match sib {
-                        crate::vector::VectorLayerBucket::AvailableLayer(sib) => {
-                            sib.buffer.shared_geometry_key() == Some(key)
-                                && !sib.buffer.buffer.indices.is_empty()
-                                && !buffer_pool.has_layer(coords, &sib.style_layer_id)
-                        }
-                        _ => false,
-                    })
-                })
-        });
-        if !sibling_pending {
-            crate::vector::content::release_committed_cpu_geometry(
-                tiles,
-                coords,
-                layer_id,
-                *release_colors,
-            );
-        }
-    }
 }

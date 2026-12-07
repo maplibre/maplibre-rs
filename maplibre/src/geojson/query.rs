@@ -10,14 +10,10 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
-use super::{
-    index::numeric_feature_id,
-    update::{feature_list, promoted_property},
-};
+use super::update::{feature_list, promoted_property};
 use crate::{
     context::MapContext,
     style::{
-        expression::Value as StyleValue,
         filter::{properties_from_json, FeatureContext, Filter, FilterError, GeometryType},
         source::{GeoJsonData, Source, GEOJSON_LAYER},
         Style,
@@ -40,9 +36,8 @@ pub struct SourceFeature {
     pub source: String,
     /// The `_geojson` layer name.
     pub source_layer: String,
-    /// The feature id as tiles carry it: a whole number from the promoted property or `id`, or
-    /// the position in the document with `generateId`.
-    pub id: Option<u64>,
+    /// The feature id (numeric or string, respecting `promoteId` and `generateId`).
+    pub id: Option<crate::query::QueriedFeatureId>,
     /// The feature's own properties.
     pub properties: BTreeMap<String, Value>,
     /// The geometry type name, such as `Point` or `MultiPolygon`.
@@ -94,28 +89,8 @@ impl Style {
         inline_override: Option<&Value>,
         options: &SourceQueryOptions,
     ) -> Result<Vec<SourceFeature>, SourceQueryError> {
-        let source = match self.sources.get(source_name) {
-            Some(Source::GeoJson(source)) => source,
-            Some(_) => {
-                return Err(SourceQueryError::NotGeoJson {
-                    source_name: source_name.to_owned(),
-                })
-            }
-            None => {
-                return Err(SourceQueryError::UnknownSource {
-                    source_name: source_name.to_owned(),
-                })
-            }
-        };
-        let document: &Value = match (inline_override, &source.data) {
-            (Some(doc), _) => doc,
-            (None, GeoJsonData::Inline(document)) => document,
-            (None, GeoJsonData::Url(_)) => {
-                return Err(SourceQueryError::NotLoaded {
-                    source_name: source_name.to_owned(),
-                });
-            }
-        };
+        let source = resolve_geojson_source(&self.sources, source_name)?;
+        let document = resolve_source_document(source_name, source, inline_override)?;
         let filter = options
             .filter
             .as_ref()
@@ -129,49 +104,133 @@ impl Style {
         {
             return Ok(Vec::new());
         }
+        let source_filter = match parse_source_filter(source_name, source) {
+            Some(parsed) => parsed,
+            None => return Ok(Vec::new()),
+        };
         let promoted = promoted_property(source);
-        let features = feature_list(document);
-        let mut found = Vec::new();
-        for (position, feature) in features.iter().enumerate() {
-            let Some(geometry) = feature.get("geometry").filter(|value| !value.is_null()) else {
-                continue;
-            };
-            let geometry_type = geometry
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let id = numeric_feature_id(
-                feature,
-                promoted.as_deref(),
-                source.generate_id.then_some(position),
-            );
-            if let Some(filter) = &filter {
-                let properties = properties_from_json(feature.get("properties"));
-                let passes = filter.evaluate(&FeatureContext {
-                    properties: &properties,
-                    geometry_type: GeometryType::from_geojson(geometry_type),
-                    id: id.map(|id| StyleValue::from_json(&Value::from(id))),
-                    zoom: 0.0,
-                });
-                if !passes {
-                    continue;
-                }
-            }
-            found.push(SourceFeature {
-                source: source_name.to_owned(),
-                source_layer: GEOJSON_LAYER.to_owned(),
-                id,
-                properties: feature
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                    .unwrap_or_default(),
-                geometry_type: geometry_type.to_owned(),
-                geometry: geometry.clone(),
-            });
-        }
-        Ok(found)
+        Ok(feature_list(document)
+            .iter()
+            .enumerate()
+            .filter_map(|(position, feature)| {
+                match_source_feature(
+                    source_name,
+                    feature,
+                    position,
+                    promoted.as_deref(),
+                    source.generate_id,
+                    source_filter.as_ref(),
+                    filter.as_ref(),
+                )
+            })
+            .collect())
     }
+}
+
+fn resolve_geojson_source<'a>(
+    sources: &'a rustc_hash::FxHashMap<String, Source>,
+    source_name: &str,
+) -> Result<&'a crate::style::source::GeoJsonSource, SourceQueryError> {
+    match sources.get(source_name) {
+        Some(Source::GeoJson(source)) => Ok(source),
+        Some(_) => Err(SourceQueryError::NotGeoJson {
+            source_name: source_name.to_owned(),
+        }),
+        None => Err(SourceQueryError::UnknownSource {
+            source_name: source_name.to_owned(),
+        }),
+    }
+}
+
+fn resolve_source_document<'a>(
+    source_name: &str,
+    source: &'a crate::style::source::GeoJsonSource,
+    inline_override: Option<&'a Value>,
+) -> Result<&'a Value, SourceQueryError> {
+    match (inline_override, &source.data) {
+        (Some(doc), _) => Ok(doc),
+        (None, GeoJsonData::Inline(document)) => Ok(document),
+        (None, GeoJsonData::Url(_)) => Err(SourceQueryError::NotLoaded {
+            source_name: source_name.to_owned(),
+        }),
+    }
+}
+
+fn parse_source_filter(
+    source_name: &str,
+    source: &crate::style::source::GeoJsonSource,
+) -> Option<Option<Filter>> {
+    match source.filter.as_ref() {
+        Some(raw) => match Filter::parse(raw) {
+            Ok(parsed) => Some(Some(parsed)),
+            Err(error) => {
+                tracing::warn!(
+                    source = source_name,
+                    %error,
+                    "invalid GeoJSON source filter; query returns no features"
+                );
+                None
+            }
+        },
+        None => Some(None),
+    }
+}
+
+fn match_source_feature(
+    source_name: &str,
+    feature: &Value,
+    position: usize,
+    promoted: Option<&str>,
+    generate_id: bool,
+    source_filter: Option<&Filter>,
+    query_filter: Option<&Filter>,
+) -> Option<SourceFeature> {
+    let geometry = feature.get("geometry").filter(|value| !value.is_null())?;
+    let geometry_type = geometry
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = if let Some(prop) = promoted {
+        feature
+            .get("properties")
+            .and_then(|props| props.get(prop))
+            .and_then(crate::query::QueriedFeatureId::from_json)
+    } else if generate_id {
+        Some(crate::query::QueriedFeatureId::Number(position as u64))
+    } else {
+        feature
+            .get("id")
+            .and_then(crate::query::QueriedFeatureId::from_json)
+    };
+    if source_filter.is_some() || query_filter.is_some() {
+        let properties = properties_from_json(feature.get("properties"));
+        let ctx = FeatureContext {
+            properties: &properties,
+            geometry_type: GeometryType::from_geojson(geometry_type),
+            id: id
+                .as_ref()
+                .map(crate::query::QueriedFeatureId::to_expr_value),
+            zoom: 0.0,
+        };
+        if source_filter.is_some_and(|sf| !sf.evaluate(&ctx)) {
+            return None;
+        }
+        if query_filter.is_some_and(|qf| !qf.evaluate(&ctx)) {
+            return None;
+        }
+    }
+    Some(SourceFeature {
+        source: source_name.to_owned(),
+        source_layer: GEOJSON_LAYER.to_owned(),
+        id,
+        properties: feature
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
+        geometry_type: geometry_type.to_owned(),
+        geometry: geometry.clone(),
+    })
 }
 
 impl MapContext {

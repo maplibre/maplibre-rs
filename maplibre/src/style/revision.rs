@@ -10,6 +10,8 @@ use std::sync::{
     Arc, Mutex,
 };
 
+use rustc_hash::FxHashMap;
+
 use super::Style;
 use crate::platform::lock_unpoisoned;
 
@@ -25,7 +27,37 @@ struct WorkerSnapshots {
     full: Option<Arc<Style>>,
     filtered: Option<((bool, bool), Arc<Style>)>,
     vector_layer_ids: Option<Arc<[String]>>,
+    layer_index_by_id: Option<Arc<FxHashMap<String, usize>>>,
+    symbol_leaders: Option<Arc<FxHashMap<String, String>>>,
     derived: Option<DerivedStyleFacts>,
+    covering_bounds: Option<(u8, f64)>,
+    has_symbol_layers: Option<bool>,
+    has_raster_layer: Option<bool>,
+    has_any_raster_type: Option<bool>,
+    has_visible_raster_type: Option<bool>,
+    has_raster_or_media_sources: Option<bool>,
+    has_heatmap_layer: Option<bool>,
+    has_dem_layer: Option<bool>,
+    has_media_source: Option<bool>,
+    has_vector_source_layers: Option<bool>,
+    symbol_layer_indices: Option<Arc<[usize]>>,
+    vector_tile_summary: Option<TileKindSummary>,
+    raster_tile_summary: Option<TileKindSummary>,
+    raster_source_layers: Option<RasterSourceLayerIndex>,
+}
+
+/// Cached `(source_name, layer_indices)` pairs grouping non-hidden raster-like layers per style revision.
+pub(crate) type RasterSourceLayerIndex = Arc<[(Option<String>, Arc<[usize]>)]>;
+
+/// Cached geographic bounding box `(west, south, east, north)` for source bounds checks.
+pub(crate) type SourceBounds = (f64, f64, f64, f64);
+
+/// Cached per-[`TileKind`](crate::io::tile_sources::TileKind) zoom bounds and combined geographic bounds.
+#[derive(Clone, Debug)]
+pub(crate) struct TileKindSummary {
+    pub min_zoom: Option<u8>,
+    pub max_zoom: Option<u8>,
+    pub bounds: Option<Arc<[SourceBounds]>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,5 +193,242 @@ impl Style {
         let facts = compute(self);
         guard.derived = Some(facts);
         facts
+    }
+
+    /// Cached `id -> layer_index` map for [`Self::layers`], rebuilt only when [`Self::revision`]
+    /// changes.
+    pub(crate) fn cached_layer_index_by_id(&self) -> Arc<FxHashMap<String, usize>> {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(map) = &guard.layer_index_by_id {
+            return map.clone();
+        }
+        let map: FxHashMap<String, usize> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| (layer.id.clone(), index))
+            .collect();
+        let cached = Arc::new(map);
+        guard.layer_index_by_id = Some(cached.clone());
+        cached
+    }
+
+    /// Cached symbol placement-group `member -> leader` map for the current style revision.
+    pub(crate) fn cached_symbol_leaders(
+        &self,
+        compute: impl FnOnce(&Style) -> FxHashMap<String, String>,
+    ) -> Arc<FxHashMap<String, String>> {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(leaders) = &guard.symbol_leaders {
+            return leaders.clone();
+        }
+        let cached = Arc::new(compute(self));
+        guard.symbol_leaders = Some(cached.clone());
+        cached
+    }
+
+    /// Cached `(view_max_zoom, elevated_headroom_meters)` bounds recomputed at most once per revision.
+    pub(crate) fn cached_covering_bounds(
+        &self,
+        compute: impl FnOnce(&Style) -> (u8, f64),
+    ) -> (u8, f64) {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(bounds) = guard.covering_bounds {
+            return bounds;
+        }
+        let bounds = compute(self);
+        guard.covering_bounds = Some(bounds);
+        bounds
+    }
+
+    /// Cached check for whether the style declares any `"symbol"` layer.
+    pub(crate) fn cached_has_symbol_layers(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_symbol_layers {
+            return has;
+        }
+        let has = self.layers.iter().any(|layer| layer.type_ == "symbol");
+        guard.has_symbol_layers = Some(has);
+        has
+    }
+
+    /// Cached check for whether the style declares any `"raster"` layer.
+    pub(crate) fn cached_has_raster_layer(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_raster_layer {
+            return has;
+        }
+        let has = self.layers.iter().any(|layer| layer.type_ == "raster");
+        guard.has_raster_layer = Some(has);
+        has
+    }
+
+    /// Cached check for whether the style declares any layer whose type is in `types`.
+    pub(crate) fn cached_has_any_raster_type(&self, types: &[&str]) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_any_raster_type {
+            return has;
+        }
+        let has = self
+            .layers
+            .iter()
+            .any(|layer| types.contains(&layer.type_.as_str()));
+        guard.has_any_raster_type = Some(has);
+        has
+    }
+
+    /// Cached check for whether the style declares any `"heatmap"` layer.
+    pub(crate) fn cached_has_heatmap_layers(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_heatmap_layer {
+            return has;
+        }
+        let has = self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.paint, Some(super::layer::LayerPaint::Heatmap(_))));
+        guard.has_heatmap_layer = Some(has);
+        has
+    }
+
+    /// Cached check for whether the style declares any `"hillshade"` or `"color-relief"` layer.
+    pub(crate) fn cached_has_dem_layers(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_dem_layer {
+            return has;
+        }
+        let has = self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.type_.as_str(), "hillshade" | "color-relief"));
+        guard.has_dem_layer = Some(has);
+        has
+    }
+
+    /// Cached check for whether the style declares any `image`, `video`, or `canvas` source.
+    pub(crate) fn cached_has_media_sources(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_media_source {
+            return has;
+        }
+        let has = self.sources.values().any(|s| {
+            matches!(
+                s,
+                super::source::Source::Image(_)
+                    | super::source::Source::Video(_)
+                    | super::source::Source::Canvas(_)
+            )
+        });
+        guard.has_media_source = Some(has);
+        has
+    }
+
+    /// Cached check for whether any layer in the style reads vector tile geometry.
+    pub(crate) fn cached_has_vector_source_layers(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_vector_source_layers {
+            return has;
+        }
+        let has = self.layers.iter().any(|layer| {
+            !matches!(
+                layer.type_.as_str(),
+                "raster" | "hillshade" | "color-relief" | "background"
+            )
+        });
+        guard.has_vector_source_layers = Some(has);
+        has
+    }
+
+    /// Cached layer indices of all `"symbol"` layers in this style revision.
+    pub(crate) fn cached_symbol_layer_indices(&self) -> Arc<[usize]> {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(indices) = &guard.symbol_layer_indices {
+            return indices.clone();
+        }
+        let indices: Arc<[usize]> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer)| (layer.type_ == "symbol").then_some(idx))
+            .collect::<Vec<_>>()
+            .into();
+        guard.symbol_layer_indices = Some(indices.clone());
+        indices
+    }
+
+    /// Cached check for whether any non-hidden layer has a type in `types`.
+    pub(crate) fn cached_has_visible_raster_type(&self, types: &[&str]) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_visible_raster_type {
+            return has;
+        }
+        let has = self
+            .layers
+            .iter()
+            .any(|layer| types.contains(&layer.type_.as_str()) && !layer.is_hidden());
+        guard.has_visible_raster_type = Some(has);
+        has
+    }
+
+    /// Cached check for whether the style declares any raster, DEM, image, video, or canvas source.
+    pub(crate) fn cached_has_raster_or_media_sources(&self) -> bool {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(has) = guard.has_raster_or_media_sources {
+            return has;
+        }
+        let has = self.sources.values().any(|s| {
+            matches!(
+                s,
+                super::source::Source::Raster(_)
+                    | super::source::Source::RasterDem(_)
+                    | super::source::Source::Image(_)
+                    | super::source::Source::Video(_)
+                    | super::source::Source::Canvas(_)
+            )
+        });
+        guard.has_raster_or_media_sources = Some(has);
+        has
+    }
+
+    /// Cached zoom range and source bounds summary for vector or raster-like layers.
+    pub(crate) fn cached_tile_kind_summary(
+        &self,
+        is_raster: bool,
+        compute: impl FnOnce(&Self) -> TileKindSummary,
+    ) -> TileKindSummary {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        let slot = if is_raster {
+            &guard.raster_tile_summary
+        } else {
+            &guard.vector_tile_summary
+        };
+        if let Some(summary) = slot {
+            return summary.clone();
+        }
+        let summary = compute(self);
+        if is_raster {
+            guard.raster_tile_summary = Some(summary.clone());
+        } else {
+            guard.vector_tile_summary = Some(summary.clone());
+        }
+        summary
+    }
+
+    /// Cached non-hidden raster-like layer indices grouped by resolved source name.
+    pub(crate) fn cached_raster_source_layers(
+        &self,
+        compute: impl FnOnce(&Self) -> Vec<(Option<String>, Vec<usize>)>,
+    ) -> RasterSourceLayerIndex {
+        let mut guard = lock_unpoisoned(&self.revision_state.snapshots);
+        if let Some(groups) = &guard.raster_source_layers {
+            return groups.clone();
+        }
+        let groups: RasterSourceLayerIndex = compute(self)
+            .into_iter()
+            .map(|(name, indices)| (name, Arc::from(indices)))
+            .collect::<Vec<_>>()
+            .into();
+        guard.raster_source_layers = Some(groups.clone());
+        groups
     }
 }

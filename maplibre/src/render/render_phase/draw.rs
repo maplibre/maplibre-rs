@@ -31,6 +31,12 @@ pub trait PhaseItem {
     fn projection_binding(&self) -> super::ProjectionBinding {
         super::ProjectionBinding::View
     }
+
+    /// Bitmask contribution tracked by [`RenderPhase`](super::RenderPhase) for `O(1)`
+    /// mask-group queries.
+    fn mask_group_bit(&self) -> u8 {
+        0
+    }
 }
 
 /// [`RenderCommand`] is a trait that runs a world query and produces one or more
@@ -61,7 +67,6 @@ pub enum RenderCommandResult {
 macro_rules! render_command_tuple_impl {
     ($($name: ident),*) => {
         impl<P, $($name: RenderCommand<P>),*> RenderCommand<P> for ($($name,)*) {
-            #[allow(non_snake_case)]
             fn render<'w>(
                 world: &'w World,
                 item: &P,
@@ -169,7 +174,7 @@ impl<P> DrawFunctions<P> {
         self.draw_functions.is_empty()
     }
 
-    /// Looks up the [`DrawFunctionId`] previously registered under key type `T`.
+    /// Looks up the [`DrawFunctionId`] registered under key type `T`.
     #[inline]
     pub fn id<T: 'static>(&self) -> Option<DrawFunctionId> {
         self.indices.get(&TypeId::of::<T>()).copied()

@@ -30,7 +30,7 @@ fn raster_granularity_matches_gl_js_policy() {
 }
 
 #[test]
-fn stencil_granularity_reaches_one() {
+fn stencil_granularity_matches_fill_minimum() {
     assert_eq!(
         mesh_key(coords(0, 0, 0), TileMeshUsage::Stencil, false).granularity,
         128
@@ -41,11 +41,11 @@ fn stencil_granularity_reaches_one() {
     );
     assert_eq!(
         mesh_key(coords(1, 1, 7), TileMeshUsage::Stencil, false).granularity,
-        1
+        2
     );
     assert_eq!(
         mesh_key(coords(1, 1, 31), TileMeshUsage::Stencil, false).granularity,
-        1
+        2
     );
 }
 
@@ -84,4 +84,8 @@ fn globe_tile_mesh_cache_scratch_is_available() {
     assert_eq!(globe_key.granularity, 128);
     assert!(globe_key.extend_to_north_pole);
     assert!(globe_key.extend_to_south_pole);
+
+    // Extreme zoom >= 32 must clamp cleanly without panicking out of ZOOM_BOUNDS.
+    let extreme = mesh_key(coords(0, 0, 40), TileMeshUsage::Raster, false);
+    assert_eq!(extreme.granularity, 32);
 }

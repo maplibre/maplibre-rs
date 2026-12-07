@@ -1,6 +1,11 @@
 import type {MapController} from "./wasm/maplibre";
 import type {ArenaFrameTelemetry, CameraState} from "./map";
 import {createOffscreenCoalescer} from "./offscreen-coalesce.mjs";
+import {
+    computeMtEagerWorkerCount,
+    computeMtTargetWorkerCount,
+    createDormantPortSlotController,
+} from "./mt-pool-slots.mjs";
 
 type Waiter = { resolve: (v: any) => void, reject: (e: any) => void };
 
@@ -47,19 +52,40 @@ interface OffscreenStartArgs {
     wasmPath: WasmModuleSource
     workerWasmPath?: WasmModuleSource
     workerPath: string | undefined
-    styleJson?: string
+    styleJson?: string | Promise<string | undefined>
+    styleAbort?: AbortController
     imageProviderModules: string[]
     createRenderWorker: () => Worker
     createPoolWorker: () => Worker
+    prewarmedRenderWorker?: Worker
+    prewarmedPoolWorkers?: Worker[]
 }
 
-const ST_TILE_WORKER_COUNT = 4;
+export const ST_TILE_WORKER_COUNT = 4;
 
-export const computeMtTileWorkerCount = (): number => {
-    // Shared-memory WASM workers share one global dlmalloc spinlock with the OffscreenCanvas
-    // render worker; 2 work-stealing workers overlap network HTTP I/O without allocator convoying.
+export const computeStTileWorkerCount = (): number => {
     const cores = Number(globalThis.navigator?.hardwareConcurrency) || 4;
-    return Math.min(2, Math.max(2, Math.floor(cores / 2)));
+    return Math.min(6, Math.max(ST_TILE_WORKER_COUNT, Math.floor(cores / 2)));
+};
+
+export {computeMtEagerWorkerCount, computeMtTargetWorkerCount};
+
+export const computeMtTileWorkerCount = (): number => computeMtTargetWorkerCount();
+
+const createSharedWasmMemory = (): WebAssembly.Memory | undefined => {
+    if (
+        !MULTITHREADED
+        || typeof WebAssembly.Memory !== "function"
+        || typeof (globalThis as {SharedArrayBuffer?: unknown}).SharedArrayBuffer !== "function"
+    ) {
+        return undefined;
+    }
+    try {
+        const initial = Math.min(MT_MAX_MEMORY_PAGES, Math.max(MT_INITIAL_MEMORY_PAGES, 32));
+        return new WebAssembly.Memory({initial, maximum: MT_MAX_MEMORY_PAGES, shared: true});
+    } catch {
+        return undefined;
+    }
 };
 
 export const startOffscreenController = async ({
@@ -68,35 +94,71 @@ export const startOffscreenController = async ({
     workerWasmPath,
     workerPath,
     styleJson,
+    styleAbort,
     imageProviderModules,
     createRenderWorker,
     createPoolWorker,
+    prewarmedRenderWorker,
+    prewarmedPoolWorkers,
 }: OffscreenStartArgs): Promise<MapController> => {
     const offscreen = canvas.transferControlToOffscreen();
 
-    // Spawn render worker + tile workers immediately at t=0 in parallel with WASM compilation.
-    const workerCount = MULTITHREADED ? computeMtTileWorkerCount() : ST_TILE_WORKER_COUNT;
-    const renderWorker = createRenderWorker();
+    // Spawn render worker + eager tile workers at t=0; defer extra MT workers until backlogged.
+    const workerCount = MULTITHREADED ? computeMtTargetWorkerCount() : computeStTileWorkerCount();
+    const eagerWorkerCount = MULTITHREADED
+        ? computeMtEagerWorkerCount(workerCount)
+        : workerCount;
+    const renderWorker = prewarmedRenderWorker ?? createRenderWorker();
     const tileWorkers: Worker[] = [];
     const channels: MessageChannel[] = [];
     const providerUrls = imageProviderModules.map(url => new URL(url, location.href).href);
-
-    for (let i = 0; i < workerCount; i++) {
-        const worker = workerPath ? new Worker(workerPath, {type: "module"}) : createPoolWorker();
-        if (!MULTITHREADED && providerUrls.length > 0) {
-            worker.postMessage({type: "image_provider_modules", urls: providerUrls});
-        }
-        const channel = new MessageChannel();
-        if (MULTITHREADED) {
-            const port2 = channel.port2;
-            worker.postMessage({type: "bind_port", port: port2}, [port2]);
-        }
-        tileWorkers.push(worker);
-        channels.push(channel);
-    }
+    const takeOrSpawnTileWorker = (): Worker =>
+        !workerPath && prewarmedPoolWorkers?.length
+            ? prewarmedPoolWorkers.pop()!
+            : (workerPath ? new Worker(workerPath, {type: "module"}) : createPoolWorker());
 
     let nextRpcId = 1;
     let closed = false;
+    let initPosted = false;
+    let portsTransferred = false;
+    let workerPortsTransferred = false;
+    let compiledMainModule: WebAssembly.Module | null = null;
+    const sharedMemory = createSharedWasmMemory();
+    const dormantSlots = createDormantPortSlotController({
+        totalCount: workerCount,
+        eagerCount: eagerWorkerCount,
+        spawnWorkerForSlot: (_slot: number, port2: MessagePort) => {
+            const worker = takeOrSpawnTileWorker();
+            tileWorkers.push(worker);
+            worker.postMessage({type: "bind_port", port: port2}, [port2]);
+            if (compiledMainModule && sharedMemory) {
+                worker.postMessage({
+                    type: "wasm_init",
+                    module: compiledMainModule,
+                    memory: sharedMemory,
+                });
+            }
+        },
+    });
+
+    for (let i = 0; i < workerCount; i++) {
+        const channel = new MessageChannel();
+        channels.push(channel);
+        if (i < eagerWorkerCount) {
+            const worker = takeOrSpawnTileWorker();
+            if (!MULTITHREADED && providerUrls.length > 0) {
+                worker.postMessage({type: "image_provider_modules", urls: providerUrls});
+            }
+            if (MULTITHREADED) {
+                const port2 = channel.port2;
+                worker.postMessage({type: "bind_port", port: port2}, [port2]);
+            }
+            tileWorkers.push(worker);
+        } else {
+            dormantSlots.setDormant(i, channel.port2);
+        }
+    }
+
     const pending = new Map<number, Waiter>();
     let cameraListener: ((camera: CameraState) => void) | null = null;
     let telemetryListener: ((telemetry: ArenaFrameTelemetry) => void) | null = null;
@@ -128,6 +190,25 @@ export const startOffscreenController = async ({
         coalescer.rejectQueued(reason);
     };
 
+    const terminateAllWorkers = () => {
+        renderWorker.onmessage = null;
+        renderWorker.onerror = null;
+        renderWorker.terminate();
+        for (const w of tileWorkers.splice(0)) {
+            w.terminate();
+        }
+        dormantSlots.closeAll();
+        for (const ch of channels.splice(0)) {
+            if (!portsTransferred) {
+                ch.port1.close();
+            }
+            if (!MULTITHREADED && !workerPortsTransferred) {
+                ch.port2.close();
+            }
+        }
+        compiledMainModule = null;
+    };
+
     renderWorker.onmessage = (event: MessageEvent<any>) => {
         const msg = event.data;
         if (!msg) return;
@@ -147,11 +228,19 @@ export const startOffscreenController = async ({
             cameraListener?.(msg.payload);
         } else if (msg.type === "telemetry") {
             telemetryListener?.(msg.payload);
+        } else if (msg.type === "spawn_mt_worker") {
+            if (closed || !MULTITHREADED) return;
+            dormantSlots.activate(Number(msg.slot));
+        } else if (msg.type === "destroyed") {
+            terminateAllWorkers();
         }
     };
 
     renderWorker.onerror = err => {
         rejectAll(err);
+        if (closed) {
+            terminateAllWorkers();
+        }
     };
 
     const callRpc = (method: string, args: unknown[]): Promise<any> => {
@@ -163,23 +252,25 @@ export const startOffscreenController = async ({
     const teardown = () => {
         if (closed) return;
         closed = true;
+        styleAbort?.abort();
         cameraListener = null;
         telemetryListener = null;
         for (const fn of cleanupFns.splice(0)) {
             fn();
         }
-        try {
-            renderWorker.postMessage({type: "destroy"});
-        } catch {
-            // Ignore if already terminated.
+        let destroyDispatched = false;
+        if (initPosted) {
+            try {
+                renderWorker.postMessage({type: "destroy"});
+                destroyDispatched = true;
+            } catch {
+                // Worker is unreachable or already terminated.
+            }
         }
         rejectAll(new Error("the map's host has stopped"));
-        setTimeout(() => {
-            renderWorker.terminate();
-            for (const w of tileWorkers) {
-                w.terminate();
-            }
-        }, 25);
+        if (!destroyDispatched) {
+            terminateAllWorkers();
+        }
     };
 
     try {
@@ -190,6 +281,7 @@ export const startOffscreenController = async ({
                 workerWasmPath ?? new URL("./wasm/maplibre_tile_worker_bg.wasm", import.meta.url).href;
             workerReadyPromise = compileWasmModule(resolvedWorkerWasm).then(workerModule => {
                 if (closed) return;
+                workerPortsTransferred = true;
                 for (let i = 0; i < workerCount; i++) {
                     const port2 = channels[i].port2;
                     tileWorkers[i].postMessage(
@@ -199,7 +291,6 @@ export const startOffscreenController = async ({
                 }
             });
         }
-        const [module] = await Promise.all([mainModulePromise, workerReadyPromise]);
 
         const measure = () => {
             const dpr = window.devicePixelRatio || 1;
@@ -214,25 +305,116 @@ export const startOffscreenController = async ({
         };
 
         const initial = measure();
-        const initId = nextRpcId++;
-        const ports = channels.map(ch => ch.port1);
-        await new Promise<void>((resolve, reject) => {
-            pending.set(initId, {resolve, reject});
-            renderWorker.postMessage(
-                {
-                    type: "init",
-                    id: initId,
-                    module,
-                    canvas: offscreen,
-                    width: initial.width,
-                    height: initial.height,
-                    scaleFactor: initial.scaleFactor,
-                    ports,
-                    styleJson,
+        const isThenable =
+            styleJson != null && typeof (styleJson as Promise<string | undefined>).then === "function";
+        let styleResolved = !isThenable;
+        let resolvedStyleValue: string | undefined = isThenable ? undefined : (styleJson as string | undefined);
+        let styleErrorValue: unknown = null;
+        let styleRejected = false;
+        const stylePromise = isThenable
+            ? Promise.resolve(styleJson).then(
+                  value => {
+                      resolvedStyleValue = value;
+                      styleResolved = true;
+                      return value;
+                  },
+                  err => {
+                      styleRejected = true;
+                      styleErrorValue = err;
+                      throw err;
+                  },
+              )
+            : Promise.resolve(resolvedStyleValue);
+        stylePromise.catch(() => {});
+
+        const postStaggeredMtWasmInit = (module: WebAssembly.Module, memory: WebAssembly.Memory) => {
+            if (tileWorkers.length === 0) return;
+            tileWorkers[0].postMessage({type: "wasm_init", module, memory});
+            for (let i = 1; i < tileWorkers.length; i++) {
+                const worker = tileWorkers[i];
+                queueMicrotask(() => {
+                    if (!closed) {
+                        worker.postMessage({type: "wasm_init", module, memory});
+                    }
+                });
+            }
+        };
+
+        const renderInitPromise = mainModulePromise.then(module => {
+            if (closed) return;
+            if (styleRejected) {
+                throw styleErrorValue;
+            }
+            compiledMainModule = module;
+            const ports = channels.map(ch => ch.port1);
+            portsTransferred = true;
+            initPosted = true;
+            const initId = nextRpcId++;
+            if (styleResolved) {
+                const initDone = new Promise<void>((resolve, reject) => {
+                    pending.set(initId, {resolve, reject});
+                    renderWorker.postMessage(
+                        {
+                            type: "init",
+                            id: initId,
+                            module,
+                            memory: sharedMemory,
+                            canvas: offscreen,
+                            width: initial.width,
+                            height: initial.height,
+                            scaleFactor: initial.scaleFactor,
+                            ports,
+                            eagerWorkerCount,
+                            styleJson: resolvedStyleValue,
+                        },
+                        [offscreen, ...ports],
+                    );
+                });
+                if (MULTITHREADED && sharedMemory) {
+                    postStaggeredMtWasmInit(module, sharedMemory);
+                }
+                return initDone;
+            }
+            const initDone = new Promise<void>((resolve, reject) => {
+                pending.set(initId, {resolve, reject});
+                renderWorker.postMessage(
+                    {
+                        type: "preinit_deferred",
+                        id: initId,
+                        module,
+                        memory: sharedMemory,
+                        canvas: offscreen,
+                        width: initial.width,
+                        height: initial.height,
+                        scaleFactor: initial.scaleFactor,
+                        ports,
+                        eagerWorkerCount,
+                    },
+                    [offscreen, ...ports],
+                );
+            });
+            if (MULTITHREADED && sharedMemory) {
+                postStaggeredMtWasmInit(module, sharedMemory);
+            }
+            stylePromise.then(
+                resolvedStyleJson => {
+                    if (closed) return;
+                    renderWorker.postMessage({
+                        type: "style_ready",
+                        styleJson: resolvedStyleJson,
+                    });
                 },
-                [offscreen, ...ports],
+                err => {
+                    if (closed) return;
+                    renderWorker.postMessage({
+                        type: "style_error",
+                        error: err instanceof Error ? err.message : String(err),
+                    });
+                },
             );
+            return initDone;
         });
+        await Promise.all([renderInitPromise, workerReadyPromise]);
 
         // Attach DOM resize + DPR + input forwarding listeners.
         if (canvas.tabIndex < 0) {
@@ -421,8 +603,14 @@ export const startOffscreenController = async ({
                 renderWorker.postMessage({type: "listen", kind: "telemetry", enabled: Boolean(cb)});
             }
         };
-        proxy.waitArenaLoaded = () => callRpc("waitArenaLoaded", []);
-        proxy.waitArenaIdle = () => callRpc("waitArenaIdle", []);
+        proxy.waitArenaLoaded = async () => {
+            await coalescer.waitPendingSettled();
+            return callRpc("waitArenaLoaded", []);
+        };
+        proxy.waitArenaIdle = async () => {
+            await coalescer.waitPendingSettled();
+            return callRpc("waitArenaIdle", []);
+        };
     }
 
     return proxy as unknown as MapController;

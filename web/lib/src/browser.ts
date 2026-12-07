@@ -1,18 +1,3 @@
-import {
-    bigInt,
-    bulkMemory,
-    exceptions,
-    multiValue,
-    mutableGlobals,
-    referenceTypes,
-    saturatedFloatToInt,
-    signExtensions,
-    simd,
-    tailCall,
-    threads
-} from "wasm-feature-detect"
-
-
 import {ensureWebGpuCompatibility} from "./webgpu-compat.mjs";
 
 export {ensureWebGpuCompatibility};
@@ -22,6 +7,9 @@ export interface GraphicsBackendInput {
     hasWebGpu: boolean;
     hasWebGl: boolean;
     hasWebglFallbackModule?: boolean;
+    multithreaded?: boolean;
+    crossOriginIsolated?: boolean;
+    isSecureContext?: boolean;
 }
 
 export type GraphicsBackendDecision =
@@ -36,7 +24,22 @@ export const selectGraphicsBackend = ({
     hasWebGpu,
     hasWebGl,
     hasWebglFallbackModule = true,
+    multithreaded = false,
+    crossOriginIsolated = true,
+    isSecureContext = true,
 }: GraphicsBackendInput): GraphicsBackendDecision => {
+    if (multithreaded && (!isSecureContext || !crossOriginIsolated)) {
+        if (!webgl && hasWebGl && hasWebglFallbackModule) {
+            return {backend: "fallback-webgl2"};
+        }
+        return {
+            backend: "error",
+            message: !isSecureContext
+                ? "isSecureContext is false!"
+                : "crossOriginIsolated is false! " +
+                  "The Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy HTTP headers are required.",
+        };
+    }
     if (webgl) {
         return hasWebGl
             ? {backend: "webgl2"}
@@ -123,32 +126,4 @@ export const isWebGLSupported = () => {
     } catch (x) {
         return false
     }
-}
-
-let checkedFeatures: Promise<void> | null = null;
-
-export const checkWasmFeatures = (): Promise<void> => {
-    if (!checkedFeatures) {
-        checkedFeatures = (async () => {
-            const entries: Array<[string, () => Promise<boolean>]> = [
-                ["bulkMemory", bulkMemory],
-                ["exceptions", exceptions],
-                ["multiValue", multiValue],
-                ["mutableGlobals", mutableGlobals],
-                ["referenceTypes", referenceTypes],
-                ["saturatedFloatToInt", saturatedFloatToInt],
-                ["signExtensions", signExtensions],
-                ["simd", simd],
-                ["tailCall", tailCall],
-                ["threads", threads],
-                ["bigInt", bigInt],
-            ];
-            await Promise.all(entries.map(async ([name, detect]) => {
-                if (!(await detect())) {
-                    console.warn(`WASM feature ${name} is unsupported in this browser.`);
-                }
-            }));
-        })();
-    }
-    return checkedFeatures;
 }

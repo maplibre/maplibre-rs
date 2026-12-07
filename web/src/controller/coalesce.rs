@@ -1,10 +1,11 @@
 //! Per-frame command coalescing (`jumpTo`, `setGeoJsonData`) and async `setStyle` resolution.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::cell::RefCell;
 
 use futures::channel::oneshot;
 use maplibre::{
     io::{
+        apc::AsyncProcedureCall,
         source_client::{HttpClient, HttpSourceClient, SourceClient},
         tile_json::resolve_tile_json_sources,
     },
@@ -12,6 +13,7 @@ use maplibre::{
     render::view_state::CameraOptions,
     style::source::GeoJsonData,
 };
+use rustc_hash::FxHashMap;
 use wasm_bindgen::JsValue;
 
 use super::options::merge_camera;
@@ -39,19 +41,19 @@ struct PendingGeoJson {
 #[derive(Default)]
 pub(super) struct CoalescedCommands {
     jump: RefCell<Option<PendingJump>>,
-    geojson: RefCell<HashMap<String, PendingGeoJson>>,
+    geojson: RefCell<FxHashMap<String, PendingGeoJson>>,
 }
 
 impl CoalescedCommands {
     pub(super) fn drain_waiters(&self) {
         if let Some(pending) = self.jump.borrow_mut().take() {
             for waiter in pending.waiters {
-                let _ = waiter.send(Ok(()));
+                drop(waiter.send(Ok(())));
             }
         }
         for (_, pending) in self.geojson.borrow_mut().drain() {
             for waiter in pending.waiters {
-                let _ = waiter.send(Ok(()));
+                drop(waiter.send(Ok(())));
             }
         }
     }
@@ -98,7 +100,7 @@ where
                             msg.clone().into(),
                         ))),
                     };
-                    let _ = waiter.send(res);
+                    drop(waiter.send(res));
                 }
             }
         }));
@@ -148,7 +150,7 @@ where
                         map.set_geojson_data(&source, data).map_err(JSError::from)
                     }
                     PendingGeoJsonPayload::Bytes { bytes, was_string } => map
-                        .set_geojson_bytes(&source, &bytes, was_string)
+                        .set_geojson_bytes_owned(&source, bytes, was_string)
                         .map_err(JSError::from),
                 };
                 let err_msg = outcome.err().map(|e| e.to_string());
@@ -159,7 +161,7 @@ where
                             msg.clone().into(),
                         ))),
                     };
-                    let _ = waiter.send(res);
+                    drop(waiter.send(res));
                 }
             }
         }));
@@ -213,7 +215,11 @@ where
             {
                 map.set_max_pitch_degrees(parsed.pitch.unwrap_or(0.0).max(70.0));
             }
-            let _ = map.set_style(parsed);
+            drop(map.set_style(parsed));
+            map.kernel().apc().set_boot_unthrottled(true);
+            if let Ok(ctx) = map.context() {
+                map.kernel().apc().warm_style(&ctx.style);
+            }
             Ok::<_, JSError>(())
         })
         .await??;

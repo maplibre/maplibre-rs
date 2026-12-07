@@ -1,8 +1,31 @@
 //! Browser map initialization and worker transports.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
 #![deny(unused_imports)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 
 #[cfg(not(any(no_pendantic_os_check, target_arch = "wasm32")))]
 compile_error!("web works only on wasm32.");
+
+#[cfg(all(target_arch = "wasm32", not(test)))]
+#[global_allocator]
+static GLOBAL_ALLOC: platform::alloc::MagazineAllocator = platform::alloc::MagazineAllocator;
 
 #[cfg(feature = "renderer")]
 mod application;
@@ -17,13 +40,13 @@ mod offscreen;
 mod platform;
 mod startup;
 
-#[cfg(feature = "renderer")]
+#[cfg(feature = "winit-window")]
 pub use application::{
     create_kernel, default_plugins, run_map, run_maplibre, MapPlugin, MapType, WebMapHost,
 };
 #[cfg(feature = "renderer")]
 pub use controller::MapController;
-#[cfg(feature = "renderer")]
+#[cfg(feature = "winit-window")]
 pub use environment::CurrentEnvironment;
 pub use environment::WHATWGOffscreenKernelEnvironment;
 #[cfg(feature = "renderer")]

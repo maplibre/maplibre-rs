@@ -7,7 +7,10 @@ use std::sync::{Arc, OnceLock};
 use rustc_hash::FxHashSet;
 
 use super::{properties_bytes, IndexedGeometry};
-use crate::style::{feature_state::SourceFeatureState, source::PromoteId};
+use crate::{
+    coords::WorldTileCoords,
+    style::{feature_state::SourceFeatureState, source::PromoteId},
+};
 
 /// Compact raw-MVT tile query index that defers decoding `IndexedGeometry<f64>` and feature
 /// property maps until a point or box query actually inspects the tile.
@@ -15,6 +18,7 @@ use crate::style::{feature_state::SourceFeatureState, source::PromoteId};
 pub struct LazyMvtIndex {
     mvt_bytes: Arc<[u8]>,
     compressed: bool,
+    rescale: Option<(WorldTileCoords, WorldTileCoords)>,
     promote_id: Option<PromoteId>,
     feature_state: Option<Arc<SourceFeatureState>>,
     materialized: OnceLock<Vec<IndexedGeometry<f64>>>,
@@ -24,11 +28,12 @@ impl Clone for LazyMvtIndex {
     fn clone(&self) -> Self {
         let materialized = OnceLock::new();
         if let Some(list) = self.materialized.get() {
-            let _ = materialized.set(list.clone());
+            drop(materialized.set(list.clone()));
         }
         Self {
             mvt_bytes: Arc::clone(&self.mvt_bytes),
             compressed: self.compressed,
+            rescale: self.rescale,
             promote_id: self.promote_id.clone(),
             feature_state: self.feature_state.clone(),
             materialized,
@@ -37,37 +42,34 @@ impl Clone for LazyMvtIndex {
 }
 
 impl LazyMvtIndex {
-    /// Packs raw MVT bytes for storage (LZ4-compressing on `wasm32` so resident tile indices stay
-    /// compact in linear memory without linking a deflate compressor).
+    /// Compresses raw MVT bytes when compression shrinks the payload.
     pub(crate) fn pack_slice(raw: &[u8]) -> (Arc<[u8]>, bool) {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(packed) = compress_lz4_block(raw) {
+        if let Some(packed) = compress_packed(raw) {
             return (Arc::from(packed), true);
         }
         (Arc::from(raw), false)
     }
 
-    /// Packs owned raw MVT bytes without copying on native and deflating on `wasm32`.
+    /// Packs owned raw MVT bytes, compressing when compression shrinks the payload.
     pub(crate) fn pack_vec(raw: Vec<u8>) -> (Arc<[u8]>, bool) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            Self::pack_slice(&raw)
+        if let Some(packed) = compress_packed(&raw) {
+            return (Arc::from(packed), true);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            (Arc::from(raw), false)
-        }
+        (Arc::from(raw), false)
+    }
+
+    /// Decompresses packed MVT bytes produced by [`Self::pack_slice`] / [`Self::pack_vec`].
+    pub(crate) fn decompress_packed(packed: &[u8]) -> Option<Vec<u8>> {
+        decompress_packed_bytes(packed)
     }
 
     /// Creates an unmaterialized index over raw MVT bytes.
     pub fn new(mvt_bytes: Arc<[u8]>) -> Self {
-        #[cfg(target_arch = "wasm32")]
         let (mvt_bytes, compressed) = Self::pack_slice(&mvt_bytes);
-        #[cfg(not(target_arch = "wasm32"))]
-        let compressed = false;
         Self {
             mvt_bytes,
             compressed,
+            rescale: None,
             promote_id: None,
             feature_state: None,
             materialized: OnceLock::new(),
@@ -75,10 +77,11 @@ impl LazyMvtIndex {
     }
 
     /// Reconstructs an unmaterialized index from wire bytes and their compression flag.
-    pub(crate) fn from_packed(mvt_bytes: Arc<[u8]>, compressed: bool) -> Self {
+    pub fn from_packed(mvt_bytes: Arc<[u8]>, compressed: bool) -> Self {
         Self {
             mvt_bytes,
             compressed,
+            rescale: None,
             promote_id: None,
             feature_state: None,
             materialized: OnceLock::new(),
@@ -95,14 +98,27 @@ impl LazyMvtIndex {
         Self {
             mvt_bytes,
             compressed,
+            rescale: None,
             promote_id,
             feature_state: feature_state.map(Arc::new),
             materialized: OnceLock::new(),
         }
     }
 
+    /// Attaches an `(ancestor, descendant)` rescaling pair so dormant overscaled indices clip and
+    /// rescale from the shared ancestor MVT bytes only when a feature query materializes them.
+    pub fn with_rescale(mut self, rescale: Option<(WorldTileCoords, WorldTileCoords)>) -> Self {
+        self.rescale = rescale;
+        self
+    }
+
+    /// Optional `(ancestor, descendant)` coordinates to rescale raw bytes on materialization.
+    pub fn rescale(&self) -> Option<(WorldTileCoords, WorldTileCoords)> {
+        self.rescale
+    }
+
     /// Underlying stored MVT byte slice and whether it is deflate-compressed.
-    pub(crate) fn wire_bytes(&self) -> (&Arc<[u8]>, bool) {
+    pub fn wire_bytes(&self) -> (&Arc<[u8]>, bool) {
         (&self.mvt_bytes, self.compressed)
     }
 
@@ -115,17 +131,19 @@ impl LazyMvtIndex {
     pub fn geometries(&self) -> &[IndexedGeometry<f64>] {
         self.materialized.get_or_init(|| {
             if self.compressed {
-                if let Some(raw) = decompress_lz4_block(&self.mvt_bytes) {
-                    return crate::vector::index_mvt_bytes(
+                if let Some(raw) = Self::decompress_packed(&self.mvt_bytes) {
+                    return crate::vector::index_mvt_bytes_rescaled(
                         &raw,
+                        self.rescale,
                         self.promote_id.as_ref(),
                         self.feature_state.as_ref(),
                     );
                 }
                 return Vec::new();
             }
-            crate::vector::index_mvt_bytes(
+            crate::vector::index_mvt_bytes_rescaled(
                 &self.mvt_bytes,
+                self.rescale,
                 self.promote_id.as_ref(),
                 self.feature_state.as_ref(),
             )
@@ -166,7 +184,59 @@ impl LazyMvtIndex {
 }
 
 const MAX_DECOMPRESSED_MVT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const DEFLATE_MAGIC: [u8; 4] = *b"ZMVT";
 
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_packed(raw: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    if raw.len() < 16 {
+        return None;
+    }
+    let orig_len = u32::try_from(raw.len()).ok()?;
+    let mut out = Vec::with_capacity(raw.len() / 2 + 16);
+    out.extend_from_slice(&DEFLATE_MAGIC);
+    out.extend_from_slice(&orig_len.to_le_bytes());
+    let mut encoder = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
+    encoder.write_all(raw).ok()?;
+    let mut compressed = encoder.finish().ok()?;
+    if compressed.len() < raw.len() {
+        compressed.shrink_to_fit();
+        Some(compressed)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compress_packed(raw: &[u8]) -> Option<Vec<u8>> {
+    compress_lz4_block(raw)
+}
+
+fn decompress_packed_bytes(packed: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if packed.starts_with(&DEFLATE_MAGIC) {
+        use std::io::Read as _;
+        let &[b0, b1, b2, b3] = packed.get(4..8)? else {
+            return None;
+        };
+        let expected = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
+        if expected > MAX_DECOMPRESSED_MVT_BYTES {
+            return None;
+        }
+        let payload = packed.get(8..)?;
+        let mut out = Vec::with_capacity(expected);
+        let decoder = flate2::read::DeflateDecoder::new(payload);
+        decoder
+            .take((expected as u64) + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        return (out.len() == expected).then_some(out);
+    }
+    decompress_lz4_block(packed)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn push_lz4_extra(out: &mut Vec<u8>, mut len: usize) {
     if len < 15 {
         return;
@@ -179,7 +249,7 @@ fn push_lz4_extra(out: &mut Vec<u8>, mut len: usize) {
     out.push(len as u8);
 }
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg(any(target_arch = "wasm32", test))]
 fn compress_lz4_block(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < 16 {
         return None;
@@ -199,8 +269,14 @@ fn compress_lz4_block(raw: &[u8]) -> Option<Vec<u8>> {
         let b3 = *raw.get(ip + 3)?;
         let seq = u32::from_le_bytes([b0, b1, b2, b3]);
         let hash = (seq.wrapping_mul(2_654_435_761) >> 20) as usize;
-        let prev = table[hash];
-        table[hash] = (ip as u32).saturating_add(1);
+        let prev = match table.get_mut(hash) {
+            Some(slot) => {
+                let prev = *slot;
+                *slot = (ip as u32).saturating_add(1);
+                prev
+            }
+            None => 0,
+        };
         if prev > 0 {
             let ref_pos = (prev - 1) as usize;
             let offset = ip.saturating_sub(ref_pos);
@@ -258,8 +334,10 @@ fn read_lz4_extra(packed: &[u8], pos: &mut usize, base: usize) -> Option<usize> 
 }
 
 fn decompress_lz4_block(packed: &[u8]) -> Option<Vec<u8>> {
-    let hdr = packed.get(..4)?;
-    let expected = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let &[b0, b1, b2, b3] = packed.get(..4)? else {
+        return None;
+    };
+    let expected = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
     if expected > MAX_DECOMPRESSED_MVT_BYTES {
         return None;
     }
@@ -306,7 +384,7 @@ fn decompress_lz4_block(packed: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compress_lz4_block, decompress_lz4_block};
+    use super::{compress_lz4_block, decompress_lz4_block, LazyMvtIndex};
 
     #[test]
     fn lz4_block_round_trips_repetitive_and_rle_streams() {
@@ -321,6 +399,17 @@ mod tests {
         if let Some(packed) = packed {
             assert!(packed.len() * 2 < sample.len());
             assert_eq!(decompress_lz4_block(&packed).as_deref(), Some(&sample[..]));
+            assert_eq!(
+                LazyMvtIndex::decompress_packed(&packed).as_deref(),
+                Some(&sample[..])
+            );
         }
+        let (native_packed, compressed) = LazyMvtIndex::pack_slice(&sample);
+        assert!(compressed);
+        assert!(native_packed.len() * 2 < sample.len());
+        assert_eq!(
+            LazyMvtIndex::decompress_packed(&native_packed).as_deref(),
+            Some(&sample[..])
+        );
     }
 }

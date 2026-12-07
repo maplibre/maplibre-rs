@@ -51,6 +51,8 @@ pub struct LineLabelWire {
     #[serde(default)]
     image_sizes: Vec<[f32; 2]>,
     first_glyph_index: usize,
+    #[serde(default)]
+    text_offset_y: f32,
 }
 
 impl From<&Feature> for SymbolFeature {
@@ -95,6 +97,7 @@ impl From<&Feature> for SymbolFeature {
                 glyph_offsets: line.glyph_offsets.clone(),
                 image_sizes: line.image_sizes.clone(),
                 first_glyph_index: line.first_glyph_index,
+                text_offset_y: line.text_offset_y,
             }),
         }
     }
@@ -126,6 +129,7 @@ impl From<SymbolFeature> for Feature {
                 properties,
                 sort_key: feature.sort_key,
                 geometry_type: feature.geometry_type,
+                source_feature_index: None,
             },
             anchor_shifts: feature.anchor_shifts,
             text_sets: feature.text_sets.iter().map(|set| set[0]..set[1]).collect(),
@@ -143,6 +147,7 @@ impl From<SymbolFeature> for Feature {
                 glyph_offsets: line.glyph_offsets,
                 image_sizes: line.image_sizes,
                 first_glyph_index: line.first_glyph_index,
+                text_offset_y: line.text_offset_y,
             }),
         }
     }

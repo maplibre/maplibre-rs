@@ -40,6 +40,7 @@ fn label(id: u64, sort_key: f32, at: [f32; 2]) -> Feature {
             properties: Default::default(),
             sort_key,
             geometry_type: crate::style::filter::GeometryType::Point,
+            source_feature_index: None,
         },
         bbox: Box2D::zero(),
         indices: 0..0,
@@ -90,7 +91,10 @@ fn placed(buckets: Vec<SymbolLayerData>) -> World {
         by_tile.entry(key).or_default().push(bucket);
     }
     for (_, layers) in by_tile {
-        let at = layers[0].coords;
+        let Some(first_layer) = layers.first() else {
+            continue;
+        };
+        let at = first_layer.coords;
         world
             .tiles
             .spawn_mut(at)
@@ -98,6 +102,7 @@ fn placed(buckets: Vec<SymbolLayerData>) -> World {
             .insert(SymbolLayersDataComponent {
                 pending_assets: false,
                 layers,
+                ..Default::default()
             });
     }
     world.resources.insert(placed);
@@ -372,4 +377,67 @@ fn labels_that_may_overlap_come_in_the_order_drawn_on_the_rotated_screen() {
     let found =
         query_rendered_symbols_in(&world, &style, screen, &QueryOptions::default()).expect("query");
     assert_eq!(ids(&found), [1, 3, 2]);
+}
+
+#[test]
+fn query_rendered_symbols_resolves_pruned_properties_and_filters_from_geometry_index() {
+    use std::sync::Arc;
+
+    use crate::{
+        io::geometry_index::{ExactGeometry, IndexedGeometry, TileIndex},
+        style::expression::{FeatureProperties, Value, FEATURE_STATE_PREFIX},
+    };
+
+    let style = style();
+    let tile = coords(0, 0, 0);
+    let mut pruned_props = FeatureProperties::default();
+    pruned_props.insert(format!("{FEATURE_STATE_PREFIX}hover"), Value::Bool(true));
+
+    let mut feat = label(99, 0.0, [100.0, 100.0]);
+    feat.data.properties = Arc::new(pruned_props);
+    feat.data.source_feature_index = Some(5);
+
+    let mut world = placed(vec![bucket(tile, "low", vec![feat])]);
+
+    let mut full_props = FeatureProperties::default();
+    full_props.insert("name".into(), Value::String("Zürich".into()));
+    full_props.insert("class".into(), Value::String("city".into()));
+    world.tiles.geometry_index.index_tile(
+        &tile,
+        Some("s".to_owned()),
+        TileIndex::Linear {
+            list: vec![IndexedGeometry {
+                bounds: rstar::AABB::from_point(geo_types::Point::new(100.0, 100.0)),
+                exact: ExactGeometry::Point(geo_types::Point::new(100.0, 100.0)),
+                properties: Arc::new(full_props),
+                source_layer: Arc::from("places"),
+                id: Some(99),
+                feature_index: 5,
+            }],
+        },
+    );
+
+    let options = QueryOptions {
+        layers: None,
+        filter: Some(serde_json::json!(["==", ["get", "class"], "city"])),
+    };
+    let found = query_rendered_symbols_in(
+        &world,
+        &style,
+        QueryGeometry::Point([150.0, 120.0]),
+        &options,
+    )
+    .expect("query succeeds");
+    let [first] = found.as_slice() else {
+        panic!("expected 1 rendered symbol, got {}", found.len());
+    };
+    assert_eq!(
+        first.properties.get("name"),
+        Some(&serde_json::json!("Zürich"))
+    );
+    assert_eq!(
+        first.properties.get("class"),
+        Some(&serde_json::json!("city"))
+    );
+    assert_eq!(first.state.get("hover"), Some(&serde_json::json!(true)));
 }

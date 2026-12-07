@@ -39,6 +39,7 @@ pub(crate) struct PatternResources {
     /// Every image of the style by its pattern key, for the layers in `per_feature`.
     images: FxHashMap<u32, PatternBinding>,
     sampler: wgpu::Sampler,
+    last_update: Option<(u64, usize, u32)>,
 }
 
 /// Bind group layout of one layer's pattern: the image size, the image and its sampler.
@@ -104,6 +105,7 @@ pub(crate) fn per_feature_pattern(paint: &LayerPaint) -> Option<StyleProperty<Pa
 pub(crate) fn names_missing_image(paint: Option<&LayerPaint>, style: &Style, zoom: f64) -> bool {
     let value = match paint {
         Some(LayerPaint::Fill(fill)) => fill.fill_pattern.as_ref(),
+        Some(LayerPaint::Line(line)) => line.line_pattern.as_ref(),
         Some(LayerPaint::FillExtrusion(extrusion)) => extrusion.fill_extrusion_pattern.as_ref(),
         Some(LayerPaint::Background(background)) => background.background_pattern.as_ref(),
         _ => None,
@@ -128,10 +130,14 @@ fn pattern_scale(zoom: f64) -> f32 {
 pub(super) fn premultiplied(data: &[u8]) -> Vec<u8> {
     let mut out = data.to_vec();
     for texel in out.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(texel[3]);
-        for channel in &mut texel[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-        }
+        let [r, g, b, a] = *texel;
+        let alpha = u16::from(a);
+        *texel = [
+            ((u16::from(r) * alpha + 127) / 255) as u8,
+            ((u16::from(g) * alpha + 127) / 255) as u8,
+            ((u16::from(b) * alpha + 127) / 255) as u8,
+            a,
+        ];
     }
     out
 }
@@ -166,6 +172,7 @@ impl PatternResources {
             per_feature: FxHashSet::default(),
             images: FxHashMap::default(),
             sampler,
+            last_update: None,
         }
     }
 
@@ -179,6 +186,10 @@ impl PatternResources {
         zoom: f64,
     ) {
         let scale = pattern_scale(zoom);
+        let key = (style.revision(), style.images.len(), scale.to_bits());
+        if self.last_update == Some(key) {
+            return;
+        }
         self.layers.retain(|id, binding| {
             let keep = style.layers.iter().any(|layer| layer.layer_id() == *id);
             if !keep {
@@ -230,6 +241,7 @@ impl PatternResources {
                 }
             }
         }
+        self.last_update = Some(key);
     }
 
     /// Keeps a binding for every image of the style while a layer picks its image per feature.

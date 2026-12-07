@@ -31,10 +31,6 @@ pub enum WebError {
     /// A tile worker received a kernel configuration it cannot decode.
     #[error("decoding the tile worker's kernel configuration failed")]
     KernelConfigDecoding(#[source] serde_json::Error),
-    /// A tile worker received a second kernel configuration.
-    #[allow(dead_code)]
-    #[error("the tile worker already has a kernel configuration")]
-    KernelConfigAlreadySet,
     /// A tile worker received a style it cannot decode.
     #[error("decoding the tile worker's style failed")]
     StyleDecoding(#[source] serde_json::Error),
@@ -86,10 +82,10 @@ pub enum JSError {
     #[cfg(feature = "renderer")]
     #[error(transparent)]
     Map(#[from] maplibre::map::MapError),
-    #[cfg(feature = "renderer")]
+    #[cfg(feature = "winit-window")]
     #[error(transparent)]
     Host(#[from] maplibre_winit::WinitHostError),
-    #[cfg(feature = "renderer")]
+    #[cfg(feature = "winit-window")]
     #[error("event loop closed before map initialization completed")]
     ClosedBeforeReady,
     /// The map stopped before it applied a command.

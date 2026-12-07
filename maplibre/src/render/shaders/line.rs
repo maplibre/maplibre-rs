@@ -13,15 +13,74 @@ pub struct LineShader {
 impl Shader for LineShader {
     fn describe_vertex(&self) -> VertexState {
         line_vertex(concat!(
-            include_str!("projection.vertex.wgsl"),
-            include_str!("line_ground.wgsl"),
-            include_str!("line_flat.wgsl"),
-            include_str!("line.vertex.wgsl")
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/projection.vertex.wgsl"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line_ground.wgsl"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line_flat.wgsl"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line.vertex.wgsl"
+            ))
         ))
     }
 
     fn describe_fragment(&self) -> FragmentState {
-        line_fragment(self.format)
+        line_fragment(
+            self.format,
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line.fragment.wgsl"
+            )),
+        )
+    }
+}
+
+/// Lean stroked-path shader for plain solid lines without dashes, patterns, gradients, or terrain.
+pub struct PlainLineShader {
+    /// Format of the color attachment used by the render pipeline.
+    pub format: wgpu::TextureFormat,
+    /// Uses globe projection when `true`, or pure Mercator projection when `false`.
+    pub globe: bool,
+}
+
+impl Shader for PlainLineShader {
+    fn describe_vertex(&self) -> VertexState {
+        let source = if self.globe {
+            concat!(
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/projection.vertex.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/line_plain_globe.vertex.wgsl"
+                ))
+            )
+        } else {
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line_plain_flat.vertex.wgsl"
+            ))
+        };
+        line_vertex(source)
+    }
+
+    fn describe_fragment(&self) -> FragmentState {
+        line_fragment(
+            self.format,
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line_plain.fragment.wgsl"
+            )),
+        )
     }
 }
 
@@ -35,16 +94,37 @@ pub struct TerrainLineShader {
 impl Shader for TerrainLineShader {
     fn describe_vertex(&self) -> VertexState {
         line_vertex(concat!(
-            include_str!("projection.vertex.wgsl"),
-            include_str!("line_ground.wgsl"),
-            include_str!("terrain_surface.wgsl.part"),
-            include_str!("line_terrain.wgsl"),
-            include_str!("line.vertex.wgsl")
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/projection.vertex.wgsl"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line_ground.wgsl"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/terrain_surface.wgsl.part"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line_terrain.wgsl"
+            )),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line.vertex.wgsl"
+            ))
         ))
     }
 
     fn describe_fragment(&self) -> FragmentState {
-        line_fragment(self.format)
+        line_fragment(
+            self.format,
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/line.fragment.wgsl"
+            )),
+        )
     }
 }
 
@@ -67,7 +147,7 @@ fn line_vertex(source: &'static str) -> VertexState {
             tile_layout(),
             // layer metadata
             VertexBufferLayout {
-                array_stride: 0,
+                array_stride: std::mem::size_of::<ShaderLayerMetadata>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: vec![
                     attribute(
@@ -98,9 +178,9 @@ fn line_vertex(source: &'static str) -> VertexState {
     }
 }
 
-fn line_fragment(format: wgpu::TextureFormat) -> FragmentState {
+fn line_fragment(format: wgpu::TextureFormat, source: &'static str) -> FragmentState {
     FragmentState {
-        source: include_str!("line.fragment.wgsl"),
+        source,
         entry_point: "main",
         targets: vec![Some(wgpu::ColorTargetState {
             format,

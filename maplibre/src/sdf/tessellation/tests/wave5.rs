@@ -62,7 +62,10 @@ fn symbol_avoid_edges_drops_edge_crossing_point_and_line_labels_and_keeps_interi
         1,
         "left-edge and right-edge crossing point labels are suppressed"
     );
-    assert_eq!(with_avoid.features[0].text_anchor.x, 2048.0);
+    assert_eq!(
+        with_avoid.features.first().map(|f| f.text_anchor.x),
+        Some(2048.0)
+    );
     assert_eq!(with_avoid.quad_buffer.indices.len(), 4 * 6);
 
     // Variable anchor near left tile boundary: `right` crosses x < 0, `left` stays inside [0, 4096],
@@ -125,7 +128,7 @@ fn shaped_opentype_runs_emit_single_ligature_and_indic_conjunct_quads() {
             ..Default::default()
         },
     );
-    let mut runs = std::collections::HashMap::new();
+    let mut runs = rustc_hash::FxHashMap::default();
     runs.insert(
         "fi".to_owned(),
         vec![crate::font::ShapedGlyph {

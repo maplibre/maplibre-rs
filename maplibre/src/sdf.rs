@@ -37,9 +37,9 @@ mod placement;
 pub(crate) mod populate_world_system;
 pub mod provided;
 mod queue_system;
-mod render_commands;
+pub(crate) mod render_commands;
 mod resource_system;
-mod textures;
+pub(crate) mod textures;
 pub(crate) mod translation;
 mod upload_system;
 pub mod visibility;
@@ -49,10 +49,95 @@ pub(crate) use depth::SymbolDepth;
 pub(crate) mod glyphs;
 pub mod tessellation;
 
-struct SymbolPipeline {
-    combined: wgpu::RenderPipeline,
-    halo: wgpu::RenderPipeline,
-    fill: wgpu::RenderPipeline,
+#[derive(Default)]
+pub(crate) struct SymbolModePipelines {
+    combined: Option<wgpu::RenderPipeline>,
+    halo: Option<wgpu::RenderPipeline>,
+    fill: Option<wgpu::RenderPipeline>,
+}
+
+pub(crate) struct SymbolPipeline {
+    atlas_layout: wgpu::BindGroupLayout,
+    depth_layout: wgpu::BindGroupLayout,
+    flat: Option<SymbolModePipelines>,
+    globe: Option<SymbolModePipelines>,
+}
+
+impl SymbolPipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let atlas_layout = crate::render::resource::create_bind_group_layout_cached(
+            device,
+            Some("symbol atlas and paint layout"),
+            &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        );
+        let depth_layout = crate::render::resource::create_bind_group_layout_cached(
+            device,
+            Some("symbol anchor depth layout"),
+            &depth::SymbolDepth::layout(),
+        );
+        Self {
+            atlas_layout,
+            depth_layout,
+            flat: None,
+            globe: None,
+        }
+    }
+
+    fn for_globe(&self, globe: bool) -> Option<&SymbolModePipelines> {
+        if globe {
+            self.globe.as_ref()
+        } else {
+            self.flat.as_ref()
+        }
+    }
+
+    fn slot_mut(&mut self, globe: bool) -> &mut Option<SymbolModePipelines> {
+        if globe {
+            &mut self.globe
+        } else {
+            &mut self.flat
+        }
+    }
+}
+
+/// Checks whether `style` declares any `"symbol"` layer.
+pub(crate) fn style_has_symbol_layers(style: &crate::style::Style) -> bool {
+    style.cached_has_symbol_layers()
+}
+
+/// Checks whether the GPU symbol pool is either uninitialized or holds zero uploaded layers.
+pub(crate) fn symbol_pool_empty(world: &World) -> bool {
+    match world.resources.get::<Eventually<SymbolBufferPool>>() {
+        Some(Eventually::Initialized(pool)) => pool.index().is_empty(),
+        _ => true,
+    }
 }
 
 /// GPU symbol geometry and paint, with collision opacity and sampled ground height per vertex.
@@ -121,6 +206,8 @@ pub struct SymbolFeatureData {
     pub sort_key: f32,
     /// The kind of the source feature's geometry, which a query reports and filters by.
     pub geometry_type: crate::style::filter::GeometryType,
+    /// Original MVT/MLT feature index within `source_layer` for runtime `GeometryIndex` lookup.
+    pub source_feature_index: Option<u32>,
 }
 
 impl Default for SymbolFeatureData {
@@ -130,6 +217,7 @@ impl Default for SymbolFeatureData {
             properties: std::sync::Arc::clone(crate::style::expression::empty_feature_properties()),
             sort_key: 0.0,
             geometry_type: crate::style::filter::GeometryType::default(),
+            source_feature_index: None,
         }
     }
 }
@@ -148,6 +236,9 @@ pub struct LineLabel {
     pub image_sizes: Vec<[f32; 2]>,
     /// Position in the index buffer where the first glyph's triangles begin; each takes six.
     pub first_glyph_index: usize,
+    /// Perpendicular `text-offset[1]` in 24-px em layout pixels, applied by offsetting the
+    /// placement polyline so glyphs wrap around corners and collision boxes match rendered text.
+    pub text_offset_y: f32,
 }
 
 /// One label of a symbol bucket.
@@ -211,6 +302,10 @@ pub struct SymbolLayersDataComponent {
     pub pending_assets: bool,
     /// Worker-produced buckets available for atlas upload and collision placement.
     pub layers: Vec<SymbolLayerData>,
+    /// Cached `(style.revision(), symbol_pool.eviction_generation())` when all layers uploaded cleanly.
+    pub uploaded_stamp: Option<(u64, u64)>,
+    /// Quantized view zoom (`(zoom * 32.0).round() as i32`) last applied to symbol atlas uniforms.
+    pub atlas_zoom_q32: Option<i32>,
 }
 
 impl TileComponent for SymbolLayersDataComponent {}

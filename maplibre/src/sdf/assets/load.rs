@@ -1,8 +1,7 @@
 //! Loads the glyph ranges and sprite images referenced by visible tile features.
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
+
+use rustc_hash::FxHashSet as HashSet;
 
 use super::{
     cache::{AssetFailure, SpriteSheet},
@@ -18,16 +17,17 @@ use crate::{
 mod local_fonts;
 mod prefetch;
 mod requests;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 pub(crate) use prefetch::spawn_style_symbol_prefetch;
-#[doc(hidden)]
 pub use prefetch::spawn_worker_symbol_prefetch;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use prefetch::warm_style_symbol_assets;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub(crate) use prefetch::PrefetchPlan;
 #[cfg(test)]
 use requests::requests;
 use requests::symbol_requests;
 pub(crate) use requests::{symbol_requests_from_tile, SymbolRequests};
 
+#[cfg(not(target_arch = "wasm32"))]
 const BUNDLED_LATIN: &[u8] = include_bytes!("../../../../data/0-255.pbf");
 
 /// A symbol asset could not be loaded, and a later attempt can succeed.
@@ -49,7 +49,7 @@ pub struct SymbolAssetConfig<'a> {
     /// The style's `sprite`, one URL or a list of `{id, url}`.
     pub sprite: Option<&'a serde_json::Value>,
     /// Images a host added to the style.
-    pub images: &'a HashMap<String, StyleImage>,
+    pub images: &'a rustc_hash::FxHashMap<String, StyleImage>,
     /// Device pixels per layout pixel of the display, which provided images are made for.
     pub pixel_ratio: f32,
     /// Full style used to resolve `promoteId` and `feature-state` while scanning symbol requests.
@@ -129,29 +129,59 @@ pub(crate) async fn load_symbol_assets_awaiting_from_tile<'l, HC: HttpClient>(
     load_symbol_assets_for_requests(client, config, req).await
 }
 
-pub(crate) async fn load_symbol_assets_for_requests<HC: HttpClient>(
+/// Fetched remote font and sprite inputs ready to pack into a [`SymbolAtlas`].
+pub(crate) struct FetchedSymbolInputs {
+    icons: HashSet<String>,
+    fonts: local_fonts::FetchedFontInputs,
+    fetched_sheets: Vec<Option<(String, Arc<SpriteSheet>)>>,
+}
+
+/// Fetches remote font ranges and sprite sheets for `req` without allocating [`AtlasBuilder`] or
+/// rasterizing Canvas2D CJK glyphs yet, overlapping network I/O with base geometry tessellation.
+pub(crate) async fn fetch_symbol_asset_inputs<HC: HttpClient>(
     client: &SourceClient<HC>,
     config: SymbolAssetConfig<'_>,
     req: SymbolRequests,
-) -> Result<LoadedSymbolAssets, SymbolAssetError> {
-    let mut builder = AtlasBuilder::new();
+) -> Result<FetchedSymbolInputs, SymbolAssetError> {
     let icons = req.icons;
     let sources = if icons.is_empty() {
         Vec::new()
     } else {
         sprite_sources(config.sprite)
     };
-    let ((), fetched_sheets) = futures::future::try_join(
-        local_fonts::load_fonts_and_shaping(client, config, req.fonts, req.labels, &mut builder),
-        futures::future::try_join_all(
+    let (fonts, fetched_sheets) = crate::util::async_join::try_join2(
+        local_fonts::fetch_font_inputs(client, config, req.fonts, req.labels),
+        crate::util::async_join::try_join_all_concurrent(
             sources
-                .iter()
-                .map(|(prefix, url)| fetch_sprite_sheet(client, prefix, url)),
+                .into_iter()
+                .map(|(prefix, url)| async move {
+                    let sheet = fetch_sprite_sheet(client, &prefix, &url)
+                        .await?
+                        .map(|(_, s)| s);
+                    Ok(sheet.map(|s| (prefix, s)))
+                })
+                .collect(),
         ),
     )
     .await?;
-    for (prefix, sheet) in fetched_sheets.into_iter().flatten() {
-        pack_sprites(&mut builder, prefix, &icons, &sheet);
+    Ok(FetchedSymbolInputs {
+        icons,
+        fonts,
+        fetched_sheets,
+    })
+}
+
+/// Synchronously packs fetched symbol fonts, Canvas2D CJK fallbacks, and sprites into an atlas.
+pub(crate) fn pack_symbol_assets<HC: HttpClient>(
+    client: &SourceClient<HC>,
+    config: SymbolAssetConfig<'_>,
+    inputs: FetchedSymbolInputs,
+) -> LoadedSymbolAssets {
+    let mut builder = AtlasBuilder::new();
+    let icons = inputs.icons;
+    local_fonts::pack_font_inputs(config, inputs.fonts, &mut builder);
+    for (prefix, sheet) in inputs.fetched_sheets.into_iter().flatten() {
+        pack_sprites(&mut builder, &prefix, &icons, &sheet);
     }
     for (name, image) in config.images {
         if icons.contains(name) {
@@ -167,11 +197,20 @@ pub(crate) async fn load_symbol_assets_for_requests<HC: HttpClient>(
             providers.record_missing(name);
         }
     }
-    Ok(LoadedSymbolAssets {
+    LoadedSymbolAssets {
         atlas: builder.finish(),
         provided,
         awaiting,
-    })
+    }
+}
+
+pub(crate) async fn load_symbol_assets_for_requests<HC: HttpClient>(
+    client: &SourceClient<HC>,
+    config: SymbolAssetConfig<'_>,
+    req: SymbolRequests,
+) -> Result<LoadedSymbolAssets, SymbolAssetError> {
+    let inputs = fetch_symbol_asset_inputs(client, config, req).await?;
+    Ok(pack_symbol_assets(client, config, inputs))
 }
 
 /// Packs the provided images among `icons` that nothing else supplied and whose answers are
@@ -258,18 +297,23 @@ pub(super) async fn glyph_range<HC: HttpClient>(
     font: &str,
     range: u32,
 ) -> Result<Option<Arc<Glyphs>>, SymbolAssetError> {
+    #[cfg(not(target_arch = "wasm32"))]
     let bundled = || client.assets().bundled_glyphs(BUNDLED_LATIN);
     let Some(template) = template else {
+        #[cfg(not(target_arch = "wasm32"))]
         return Ok(if range == 0 {
             bundled().await.ok()
         } else {
             None
         });
+        #[cfg(target_arch = "wasm32")]
+        return Ok(None);
     };
     let url = glyph_url(template, font, range);
     match client.assets().glyphs(client, &url).await {
         Ok(glyphs) => Ok(Some(glyphs)),
         Err(AssetFailure::Retryable(reason)) => Err(SymbolAssetError { url, reason }),
+        #[cfg(not(target_arch = "wasm32"))]
         Err(_) if range == 0 => Ok(bundled().await.ok()),
         Err(_) => Ok(None),
     }
@@ -344,22 +388,9 @@ fn pack_sprites(
             continue;
         };
         let (x, y, width, height) = (entry.x, entry.y, entry.width, entry.height);
-        if width == 0
-            || height == 0
-            || x.saturating_add(width) > image.width()
-            || y.saturating_add(height) > image.height()
-        {
-            continue;
-        }
-        let pixels = image::imageops::crop_imm(image, x, y, width, height).to_image();
         // Colour icons are stored premultiplied, so filtering them never darkens an edge with
         // the colour of the clear texels around it.
-        let packed = if entry.sdf {
-            pixels.into_raw()
-        } else {
-            premultiply(pixels.as_raw())
-        };
-        let Some(rect) = builder.pack(width, height, &packed) else {
+        let Some(rect) = builder.pack_cropped_rgba(image, [x, y, width, height], !entry.sdf) else {
             continue;
         };
         builder.atlas.icons.insert(

@@ -39,7 +39,70 @@ const unshareByteSource = (data, dataOffset, size, sabCtor, getSabView, getScrat
     return -1;
 };
 
-export const ensureWebGpuCompatibility = (scope = globalThis) => {
+const ADAPTER_INFO_DEFAULTS = {
+    vendor: "",
+    architecture: "",
+    device: "",
+    description: "",
+    subgroupMinSize: 0,
+    subgroupMaxSize: 0,
+    isFallbackAdapter: false,
+};
+
+const normalizeProtoDefaults = (proto, defaults) => {
+    if (!proto) return;
+    for (const [key, fallback] of Object.entries(defaults)) {
+        const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+        if (!descriptor) {
+            try {
+                Object.defineProperty(proto, key, {
+                    get: () => fallback,
+                    configurable: true,
+                });
+            } catch {
+                // Ignore non-extensible host prototypes.
+            }
+        } else if (descriptor.configurable && typeof descriptor.get === "function") {
+            const origGet = descriptor.get;
+            Object.defineProperty(proto, key, {
+                ...descriptor,
+                get() {
+                    const value = origGet.call(this);
+                    return value === undefined || value === null ? fallback : value;
+                },
+            });
+        }
+    }
+};
+
+const normalizeAdapterInfo = (info) => {
+    const base = info && typeof info === "object" ? info : {};
+    for (const [key, fallback] of Object.entries(ADAPTER_INFO_DEFAULTS)) {
+        const value = base[key];
+        if (value !== undefined && value !== null) continue;
+        try {
+            Object.defineProperty(base, key, {
+                value: fallback,
+                configurable: true,
+                enumerable: true,
+            });
+        } catch {
+            const wrapped = {...base};
+            for (const [k, fb] of Object.entries(ADAPTER_INFO_DEFAULTS)) {
+                if (wrapped[k] === undefined || wrapped[k] === null) {
+                    wrapped[k] = fb;
+                }
+            }
+            return wrapped;
+        }
+    }
+    return base;
+};
+
+export const ensureWebGpuCompatibility = (
+    scope = globalThis,
+    { sharedMemory = true, traceGpuCalls = true } = {},
+) => {
     if (!scope || scope[COMPAT_APPLIED]) {
         return;
     }
@@ -52,48 +115,54 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
         // Proceed even if scope is non-extensible.
     }
 
-    const adapterInfoCtor = scope?.GPUAdapterInfo;
-    const proto = adapterInfoCtor?.prototype;
-    if (proto) {
-        const defaults = {
-            vendor: "",
-            architecture: "",
-            device: "",
-            description: "",
-            subgroupMinSize: 0,
-            subgroupMaxSize: 0,
-            isFallbackAdapter: false,
-        };
+    normalizeProtoDefaults(scope?.GPUAdapterInfo?.prototype, ADAPTER_INFO_DEFAULTS);
 
-        for (const [key, fallback] of Object.entries(defaults)) {
-            const descriptor = Object.getOwnPropertyDescriptor(proto, key);
-            if (!descriptor) {
-                try {
-                    Object.defineProperty(proto, key, {
-                        get: () => fallback,
-                        configurable: true,
-                    });
-                } catch {
-                    // Ignore non-extensible host prototypes.
-                }
-            } else if (descriptor.configurable && typeof descriptor.get === "function") {
-                const origGet = descriptor.get;
-                Object.defineProperty(proto, key, {
-                    ...descriptor,
+    const adapterProto = scope?.GPUAdapter?.prototype;
+    if (adapterProto) {
+        normalizeProtoDefaults(adapterProto, {isFallbackAdapter: false});
+        const infoDesc = Object.getOwnPropertyDescriptor(adapterProto, "info");
+        if (!infoDesc) {
+            try {
+                Object.defineProperty(adapterProto, "info", {
                     get() {
-                        const value = origGet.call(this);
-                        return value === undefined || value === null ? fallback : value;
+                        return normalizeAdapterInfo({});
                     },
+                    configurable: true,
                 });
+            } catch {
+                // Ignore non-extensible host prototypes.
             }
+        } else if (infoDesc.configurable && typeof infoDesc.get === "function") {
+            const origInfoGet = infoDesc.get;
+            Object.defineProperty(adapterProto, "info", {
+                ...infoDesc,
+                get() {
+                    return normalizeAdapterInfo(origInfoGet.call(this));
+                },
+            });
+        }
+        if (typeof adapterProto.requestAdapterInfo === "function") {
+            const origRequestAdapterInfo = adapterProto.requestAdapterInfo;
+            adapterProto.requestAdapterInfo = async function (...args) {
+                return normalizeAdapterInfo(await origRequestAdapterInfo.apply(this, args));
+            };
         }
     }
 
     const sabCtor = scope?.SharedArrayBuffer;
+    const sabViews = typeof WeakMap === "function" ? new WeakMap() : null;
     let cachedSab = null;
     let cachedSabLen = -1;
     let cachedSabView = null;
     const getSabView = (srcBuffer) => {
+        if (sabViews) {
+            let view = sabViews.get(srcBuffer);
+            if (!view || view.byteLength !== srcBuffer.byteLength) {
+                view = new Uint8Array(srcBuffer);
+                sabViews.set(srcBuffer, view);
+            }
+            return view;
+        }
         if (srcBuffer !== cachedSab || srcBuffer.byteLength !== cachedSabLen || !cachedSabView) {
             cachedSab = srcBuffer;
             cachedSabLen = srcBuffer.byteLength;
@@ -102,13 +171,22 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
         return cachedSabView;
     };
     let byteScratch = new Uint8Array(65536);
+    let smallScratchWrites = 0;
     const getByteScratch = (minBytes) => {
         if (byteScratch.byteLength < minBytes) {
+            smallScratchWrites = 0;
             let nextCap = byteScratch.byteLength || 65536;
             while (nextCap < minBytes) {
                 nextCap *= 2;
             }
             byteScratch = new Uint8Array(nextCap);
+        } else if (byteScratch.byteLength > 2 * 1024 * 1024 && minBytes <= 256 * 1024) {
+            if (++smallScratchWrites >= 64) {
+                smallScratchWrites = 0;
+                byteScratch = new Uint8Array(256 * 1024);
+            }
+        } else {
+            smallScratchWrites = 0;
         }
         return byteScratch;
     };
@@ -127,22 +205,25 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
         // Ignore non-extensible global objects.
     }
 
-    const queueProto = scope?.GPUQueue?.prototype;
+    const patchQueueAndPass = sharedMemory || traceGpuCalls;
+    const queueProto = patchQueueAndPass ? scope?.GPUQueue?.prototype : null;
     if (queueProto) {
         if (typeof queueProto.writeBuffer === "function") {
             const origWriteBuffer = queueProto.writeBuffer;
             queueProto.writeBuffer = function (buffer, bufferOffset, data, dataOffset, size) {
-                curWriteBufferCalls++;
-                const copiedLen = unshareByteSource(
-                    data,
-                    dataOffset,
-                    size,
-                    sabCtor,
-                    getSabView,
-                    getByteScratch,
-                );
+                if (traceGpuCalls) curWriteBufferCalls++;
+                const copiedLen = sharedMemory
+                    ? unshareByteSource(
+                          data,
+                          dataOffset,
+                          size,
+                          sabCtor,
+                          getSabView,
+                          getByteScratch,
+                      )
+                    : -1;
                 if (copiedLen >= 0) {
-                    curWriteBufferBytes += copiedLen;
+                    if (traceGpuCalls) curWriteBufferBytes += copiedLen;
                     return origWriteBuffer.call(
                         this,
                         buffer,
@@ -152,7 +233,7 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
                         copiedLen,
                     );
                 }
-                if (data) {
+                if (traceGpuCalls && data) {
                     const bpe = ArrayBuffer.isView(data) ? (data.BYTES_PER_ELEMENT || 1) : 1;
                     const elemOff = dataOffset ?? 0;
                     const elemLen = size ?? (data.byteLength / bpe - elemOff);
@@ -166,7 +247,7 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
             };
         }
 
-        if (typeof queueProto.submit === "function") {
+        if (traceGpuCalls && typeof queueProto.submit === "function") {
             const origSubmit = queueProto.submit;
             queueProto.submit = function (commandBuffers) {
                 if (curPasses > 0) {
@@ -183,7 +264,7 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
             };
         }
 
-        if (typeof queueProto.writeTexture === "function") {
+        if (sharedMemory && typeof queueProto.writeTexture === "function") {
             const origWriteTexture = queueProto.writeTexture;
             queueProto.writeTexture = function (destination, data, dataLayout, size) {
                 if (data && (ArrayBuffer.isView(data) ? isSharedBuffer(data.buffer, sabCtor) : isSharedBuffer(data, sabCtor))) {
@@ -266,31 +347,35 @@ export const ensureWebGpuCompatibility = (scope = globalThis) => {
         };
     };
 
-    patchSetBindGroup(scope?.GPURenderPassEncoder?.prototype);
-    patchSetBindGroup(scope?.GPUComputePassEncoder?.prototype);
-    patchSetBindGroup(scope?.GPURenderBundleEncoder?.prototype);
-
-    const encProto = scope?.GPUCommandEncoder?.prototype;
-    if (encProto && typeof encProto.beginRenderPass === "function") {
-        const origBeginRenderPass = encProto.beginRenderPass;
-        encProto.beginRenderPass = function (descriptor) {
-            curPasses++;
-            return origBeginRenderPass.call(this, descriptor);
-        };
+    if (sharedMemory) {
+        patchSetBindGroup(scope?.GPURenderPassEncoder?.prototype);
+        patchSetBindGroup(scope?.GPUComputePassEncoder?.prototype);
+        patchSetBindGroup(scope?.GPURenderBundleEncoder?.prototype);
     }
-    const rpeProto = scope?.GPURenderPassEncoder?.prototype;
-    if (rpeProto && typeof rpeProto.setVertexBuffer === "function") {
-        const origSetVertexBuffer = rpeProto.setVertexBuffer;
-        rpeProto.setVertexBuffer = function (slot, buffer, offset, size) {
-            curSetVertexBuffers++;
-            if (arguments.length <= 2) {
-                return origSetVertexBuffer.call(this, slot, buffer);
-            }
-            if (arguments.length === 3) {
-                return origSetVertexBuffer.call(this, slot, buffer, offset);
-            }
-            return origSetVertexBuffer.call(this, slot, buffer, offset, size);
-        };
+
+    if (traceGpuCalls) {
+        const encProto = scope?.GPUCommandEncoder?.prototype;
+        if (encProto && typeof encProto.beginRenderPass === "function") {
+            const origBeginRenderPass = encProto.beginRenderPass;
+            encProto.beginRenderPass = function (descriptor) {
+                curPasses++;
+                return origBeginRenderPass.call(this, descriptor);
+            };
+        }
+        const rpeProto = scope?.GPURenderPassEncoder?.prototype;
+        if (rpeProto && typeof rpeProto.setVertexBuffer === "function") {
+            const origSetVertexBuffer = rpeProto.setVertexBuffer;
+            rpeProto.setVertexBuffer = function (slot, buffer, offset, size) {
+                curSetVertexBuffers++;
+                if (arguments.length <= 2) {
+                    return origSetVertexBuffer.call(this, slot, buffer);
+                }
+                if (arguments.length === 3) {
+                    return origSetVertexBuffer.call(this, slot, buffer, offset);
+                }
+                return origSetVertexBuffer.call(this, slot, buffer, offset, size);
+            };
+        }
     }
 
     let liveGpuBufferBytes = 0;

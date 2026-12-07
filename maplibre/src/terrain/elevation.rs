@@ -35,6 +35,8 @@ struct CenterDemSmoothing {
 pub(crate) fn globe_orbits_center(style: &crate::style::Style) -> bool {
     style.projection.as_ref().is_some_and(|projection| {
         projection.projection_type == crate::projection::ProjectionType::VerticalPerspective
+            || (projection.projection_type == crate::projection::ProjectionType::Globe
+                && style.center_altitude.is_some())
     })
 }
 
@@ -80,6 +82,13 @@ pub fn center_elevation_system(
     if style.terrain.is_none() {
         return Ok(());
     }
+    let vp_bits = |vs: &ViewState| {
+        (*AsRef::<[[f64; 4]; 4]>::as_ref(&vs.view_projection().0)).map(|col| col.map(f64::to_bits))
+    };
+    let vp_before = world
+        .resources
+        .get::<crate::terrain::coverage::PreparedTerrainRegion>()
+        .map(|_| vp_bits(view_state));
     let now_ts = world.resources.get::<FrameInput>().map(|f| f.timestamp);
     let center_ready = ground_center_smoothed(view_state, world, now_ts);
     if !past_mercator_rows(view_state) {
@@ -99,6 +108,28 @@ pub fn center_elevation_system(
     {
         if let Some(state) = world.resources.get_mut::<CenterDemSmoothing>() {
             state.last_zoom = view_state.zoom().value();
+        }
+    }
+    if let Some(before) = vp_before
+        && vp_bits(view_state) == before
+    {
+        if let Some(dem_tile_size) = world
+            .resources
+            .get::<crate::terrain::coverage::PreparedTerrainRegion>()
+            .map(|prepared| prepared.key.dem_tile_size())
+        {
+            let refreshed = crate::terrain::coverage::PreparedTerrainKey::capture_for_style(
+                style,
+                view_state,
+                world,
+                dem_tile_size,
+            );
+            if let Some(prepared) = world
+                .resources
+                .get_mut::<crate::terrain::coverage::PreparedTerrainRegion>()
+            {
+                prepared.key = refreshed;
+            }
         }
     }
     Ok(())
@@ -148,54 +179,91 @@ fn ground_center_smoothed(
         return true;
     }
 
-    let current = view_state.center_elevation();
-    let mut keep_anim = false;
-    {
+    let keep_anim = {
         let state = world.resources.get_or_init_mut::<CenterDemSmoothing>();
-        let dt = match (state.last_timestamp, now_ts) {
-            (Some(prev), Some(now)) if now > prev => now - prev,
-            _ => Duration::ZERO,
-        };
-        let moved_px = (mercator[0] - state.last_mercator[0])
-            .hypot(mercator[1] - state.last_mercator[1])
-            * world_size;
-        let camera_moved =
-            !state.initialized || moved_px > 0.5 || (zoom_val - state.last_zoom).abs() > 1e-3;
-        let dem_refined_only = !camera_moved
-            && state.last_dem_zoom.is_some()
-            && state.last_dem_zoom != dem_zoom
-            && (target - current).abs() > 1.0;
-
-        if camera_moved || dt.is_zero() || dt > Duration::from_millis(250) {
-            state.smoothing_active = false;
-        } else if dem_refined_only {
-            state.smoothing_active = true;
-        }
-
-        if state.smoothing_active {
-            let alpha = (1.0 - (-dt.as_secs_f64() * 14.0).exp()).clamp(0.10, 1.0);
-            let next = current + (target - current) * alpha;
-            if (target - next).abs() <= 0.2 {
-                view_state.set_center_elevation(target);
-                state.smoothing_active = false;
-            } else {
-                view_state.set_center_elevation(next);
-                keep_anim = true;
-            }
-        } else {
-            view_state.set_center_elevation(target);
-        }
-
-        state.last_mercator = mercator;
-        state.last_zoom = zoom_val;
-        state.last_dem_zoom = dem_zoom;
-        state.last_timestamp = now_ts;
-        state.initialized = true;
-    }
+        step_center_smoothing(
+            view_state,
+            state,
+            SmoothingSample {
+                target,
+                dem_zoom,
+                mercator,
+                zoom_val,
+                world_size,
+                now_ts,
+            },
+        )
+    };
     if keep_anim {
         crate::render::frame_signals::keep_animating(world);
     }
     true
+}
+
+struct SmoothingSample {
+    target: f64,
+    dem_zoom: Option<u8>,
+    mercator: [f64; 2],
+    zoom_val: f64,
+    world_size: f64,
+    now_ts: Option<Duration>,
+}
+
+fn step_center_smoothing(
+    view_state: &mut ViewState,
+    state: &mut CenterDemSmoothing,
+    sample: SmoothingSample,
+) -> bool {
+    let SmoothingSample {
+        target,
+        dem_zoom,
+        mercator,
+        zoom_val,
+        world_size,
+        now_ts,
+    } = sample;
+    let current = view_state.center_elevation();
+    let dt = match (state.last_timestamp, now_ts) {
+        (Some(prev), Some(now)) if now > prev => now - prev,
+        _ => Duration::ZERO,
+    };
+    let [mx, my] = mercator;
+    let [lx, ly] = state.last_mercator;
+    let moved_px = (mx - lx).hypot(my - ly) * world_size;
+    let camera_moved =
+        !state.initialized || moved_px > 0.5 || (zoom_val - state.last_zoom).abs() > 1e-3;
+    let dem_refined_only = !camera_moved
+        && state.last_dem_zoom.is_some()
+        && state.last_dem_zoom != dem_zoom
+        && (target - current).abs() > 1.0;
+
+    if camera_moved || dt.is_zero() || dt > Duration::from_millis(250) {
+        state.smoothing_active = false;
+    } else if dem_refined_only {
+        state.smoothing_active = true;
+    }
+
+    let mut keep_anim = false;
+    if state.smoothing_active {
+        let alpha = (1.0 - (-dt.as_secs_f64() * 14.0).exp()).clamp(0.10, 1.0);
+        let next = current + (target - current) * alpha;
+        if (target - next).abs() <= 0.2 {
+            view_state.set_center_elevation(target);
+            state.smoothing_active = false;
+        } else {
+            view_state.set_center_elevation(next);
+            keep_anim = true;
+        }
+    } else {
+        view_state.set_center_elevation(target);
+    }
+
+    state.last_mercator = mercator;
+    state.last_zoom = zoom_val;
+    state.last_dem_zoom = dem_zoom;
+    state.last_timestamp = now_ts;
+    state.initialized = true;
+    keep_anim
 }
 
 /// Stands the center on the loaded ground under it, where terrain holds the center and no

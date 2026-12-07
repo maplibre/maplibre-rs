@@ -38,7 +38,10 @@ fn cuts(zones: &[[f32; 2]], fixed_size: f32, stretch_size: f32) -> Vec<Cut> {
         stretch: 0.0,
     }];
     for [start, end] in zones {
-        let last = cuts[cuts.len() - 1];
+        let last = cuts.last().copied().unwrap_or(Cut {
+            fixed: 0.0,
+            stretch: 0.0,
+        });
         cuts.push(Cut {
             fixed: start - last.stretch,
             stretch: last.stretch,
@@ -83,14 +86,25 @@ fn apply_text_fit(icon: [f32; 4], stretch: &IconStretch, content: [f32; 4]) -> [
     [left, top, left + width, top + height]
 }
 
-/// The pieces of `icon` for a box `[left, top, right, bottom]` in layout pixels. Without
-/// `fitted` the icon is one piece. With it, the stretch zones grow to the box and the rest
-/// keeps its size, and a content area stands for the box itself.
-pub(super) fn icon_quads(icon: &AtlasEntry, boxed: [f32; 4], fitted: bool) -> Vec<IconQuad> {
+/// The pieces of `icon` for a box `[left, top, right, bottom]` in layout pixels. Non-stretchable
+/// icons emit a single quad. Stretchable icons slice along their stretch zones both when fitted
+/// to text (`fitted == true`, where `boxed` is the content box and fixed borders scale by
+/// `icon_size`) and when standalone (`fitted == false`, where `boxed` is the scaled outer box
+/// and fixed borders keep their unscaled pixel size).
+pub(super) fn icon_quads(
+    icon: &AtlasEntry,
+    boxed: [f32; 4],
+    fitted: bool,
+    icon_size: f32,
+) -> Vec<IconQuad> {
     let ratio = icon.metrics[3];
     let [x, y, width, height] = icon.rect;
     let (image_width, image_height) = (width as f32, height as f32);
-    let Some(stretch) = icon.stretch.as_deref().filter(|_| fitted) else {
+    let Some(stretch) = icon
+        .stretch
+        .as_deref()
+        .filter(|_| fitted || (icon_size - 1.0).abs() > 1e-4)
+    else {
         if fitted {
             return vec![IconQuad {
                 bounds: boxed,
@@ -130,75 +144,89 @@ pub(super) fn icon_quads(icon: &AtlasEntry, boxed: [f32; 4], fitted: bool) -> Ve
     let mut boxed = boxed;
     let mut offsets = ([0.0, 0.0], [stretch_width, stretch_height]);
     let mut fixed_offsets = ([0.0, 0.0], [fixed_width, fixed_height]);
-    if let Some(content) = stretch.content {
-        if stretch.text_fit_width.is_some() || stretch.text_fit_height.is_some() {
-            boxed = apply_text_fit(boxed, stretch, content);
+    if fitted {
+        if let Some(content) = stretch.content {
+            if stretch.text_fit_width.is_some() || stretch.text_fit_height.is_some() {
+                boxed = apply_text_fit(boxed, stretch, content);
+            }
+            let stretch_before = [
+                within(&stretch_x, 0.0, content[0]),
+                within(&stretch_y, 0.0, content[1]),
+            ];
+            let stretch_inside = [
+                within(&stretch_x, content[0], content[2]),
+                within(&stretch_y, content[1], content[3]),
+            ];
+            offsets = (stretch_before, stretch_inside);
+            fixed_offsets = (
+                [
+                    content[0] - stretch_before[0],
+                    content[1] - stretch_before[1],
+                ],
+                [
+                    content[2] - content[0] - stretch_inside[0],
+                    content[3] - content[1] - stretch_inside[1],
+                ],
+            );
         }
-        let stretch_before = [
-            within(&stretch_x, 0.0, content[0]),
-            within(&stretch_y, 0.0, content[1]),
-        ];
-        let stretch_inside = [
-            within(&stretch_x, content[0], content[2]),
-            within(&stretch_y, content[1], content[3]),
-        ];
-        offsets = (stretch_before, stretch_inside);
-        fixed_offsets = (
-            [
-                content[0] - stretch_before[0],
-                content[1] - stretch_before[1],
-            ],
-            [
-                content[2] - content[0] - stretch_inside[0],
-                content[3] - content[1] - stretch_inside[1],
-            ],
-        );
     }
     let [left, top, right, bottom] = boxed;
     let (icon_width, icon_height) = (right - left, bottom - top);
 
+    let fixed_scale = if fitted {
+        icon_size / ratio
+    } else {
+        1.0 / ratio
+    };
+
     // A position along an axis: the stretched share of the box plus the fixed pixels.
-    let place = |cut: Cut, axis: usize| {
-        let (origin, span) = if axis == 0 {
-            (left, icon_width)
+    let place = |cut: Cut, y_axis: bool| {
+        let (origin, span, stretch_total, off0, off1, fix0, fix1) = if y_axis {
+            (
+                top,
+                icon_height,
+                stretch_height,
+                offsets.0[1],
+                offsets.1[1],
+                fixed_offsets.0[1],
+                fixed_offsets.1[1],
+            )
         } else {
-            (top, icon_height)
+            (
+                left,
+                icon_width,
+                stretch_width,
+                offsets.0[0],
+                offsets.1[0],
+                fixed_offsets.0[0],
+                fixed_offsets.1[0],
+            )
         };
-        let stretch_total = if axis == 0 {
-            stretch_width
-        } else {
-            stretch_height
-        };
-        let em = (cut.stretch - offsets.0[axis]) / offsets.1[axis] * span + origin;
-        let px = (cut.fixed - fixed_offsets.0[axis])
-            - fixed_offsets.1[axis] * cut.stretch / stretch_total;
+        let em = (cut.stretch - off0) / off1 * span + origin;
+        let px = (cut.fixed - fix0) - fix1 * cut.stretch / stretch_total;
         // A box smaller than the pixels that cannot stretch grows to hold them: the stretched
         // share never scales below the fixed content.
-        let at_least = (fixed_offsets.1[axis] / ratio / span).max(1.0);
-        em * at_least + px / ratio
+        let at_least = (fix1 * fixed_scale / span).max(1.0);
+        em * at_least + px * fixed_scale
     };
     let x_cuts = cuts(&stretch_x, fixed_width, stretch_width);
     let y_cuts = cuts(&stretch_y, fixed_height, stretch_height);
     let mut quads = Vec::new();
     for columns in x_cuts.windows(2) {
+        let [col0, col1] = columns else { continue };
         for rows in y_cuts.windows(2) {
-            let (x1, x2) = (
-                columns[0].stretch + columns[0].fixed,
-                columns[1].stretch + columns[1].fixed,
-            );
-            let (y1, y2) = (
-                rows[0].stretch + rows[0].fixed,
-                rows[1].stretch + rows[1].fixed,
-            );
+            let [row0, row1] = rows else { continue };
+            let (x1, x2) = (col0.stretch + col0.fixed, col1.stretch + col1.fixed);
+            let (y1, y2) = (row0.stretch + row0.fixed, row1.stretch + row1.fixed);
             if x2 <= x1 || y2 <= y1 {
                 continue;
             }
             quads.push(IconQuad {
                 bounds: [
-                    place(columns[0], 0),
-                    place(rows[0], 1),
-                    place(columns[1], 0),
-                    place(rows[1], 1),
+                    place(*col0, false),
+                    place(*row0, true),
+                    place(*col1, false),
+                    place(*row1, true),
                 ],
                 rect: [
                     x + x1 as u32,

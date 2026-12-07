@@ -41,6 +41,7 @@ fn each_glyph_writes_its_own_pose_to_its_six_indices() {
         glyph_offsets: vec![-10.0, 10.0],
         image_sizes: vec![[0.0; 2]; 2],
         first_glyph_index: 6,
+        text_offset_y: 0.0,
     };
     let poses = [
         GlyphPose {
@@ -54,29 +55,27 @@ fn each_glyph_writes_its_own_pose_to_its_six_indices() {
             rise: 12.5,
         },
     ];
-    let mut metadata = vec![SDFShaderFeatureMetadata::default(); 12];
+    let mut metadata = vec![SDFShaderFeatureMetadata::default(); 3];
     write_glyph_poses(&layer, &line, &poses, &mut metadata);
-    assert!(
-        metadata[..4].iter().all(|entry| !entry.has_pose()),
-        "the icon has no pose"
-    );
-    assert!(metadata[4..8].iter().all(|entry| {
-        let p = entry.decoded_pose();
-        [p[0], p[1], p[3]] == [-10.0, 0.0, POSED_GLYPH] && (p[2] - 0.5).abs() < 1e-4
-    }));
-    assert!(metadata[8..].iter().all(|entry| {
-        let p = entry.decoded_pose();
-        [p[0], p[1], p[3]] == [10.0, 5.0, POSED_GLYPH + 12.5] && (p[2] - 0.75).abs() < 1e-4
-    }));
+    let [m0, m1, m2] = metadata.as_slice() else {
+        panic!("expected 3 metadata slots, got {}", metadata.len());
+    };
+    assert!(!m0.has_pose(), "the icon has no pose");
+    let p = m1.decoded_pose();
+    assert!([p[0], p[1], p[3]] == [-10.0, 0.0, POSED_GLYPH] && (p[2] - 0.5).abs() < 1e-4);
+    let p = m2.decoded_pose();
+    assert!([p[0], p[1], p[3]] == [10.0, 5.0, POSED_GLYPH + 12.5] && (p[2] - 0.75).abs() < 1e-4);
 }
 
 #[test]
 fn a_changed_pose_is_detected_as_dirty_by_metadata_diff() {
     let before = vec![SDFShaderFeatureMetadata::default(); 4];
     let mut after = before.clone();
-    after[2].set_glyph_pose(1.0, 0.0, 0.0, 0.0);
+    if let Some(slot) = after.get_mut(2) {
+        slot.set_glyph_pose(1.0, 0.0, 0.0, 0.0);
+    }
     assert_ne!(
-        bytemuck::bytes_of(&before[2]),
-        bytemuck::bytes_of(&after[2])
+        before.get(2).map(bytemuck::bytes_of),
+        after.get(2).map(bytemuck::bytes_of)
     );
 }

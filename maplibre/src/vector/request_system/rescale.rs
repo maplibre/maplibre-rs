@@ -24,22 +24,57 @@ type Point = (i64, i64);
 
 /// Brings the features of `tile`, cut for `from`, into the grid of its descendant `to`.
 pub fn into_descendant(tile: &mut Tile, from: WorldTileCoords, to: WorldTileCoords) {
-    let levels = u32::from(u8::from(to.z).saturating_sub(u8::from(from.z))).min(31);
-    if levels == 0 {
+    if u8::from(to.z) <= u8::from(from.z) {
         return;
     }
-    let scale = 1_i64 << levels;
-    let column = i64::from(to.x) - (i64::from(from.x) << levels);
-    let row = i64::from(to.y) - (i64::from(from.y) << levels);
     for layer in &mut tile.layers {
-        let extent = i64::from(layer.extent.unwrap_or(4096)).max(1);
-        let frame = Frame {
+        let _changed = into_descendant_layer(layer, from, to);
+    }
+}
+
+/// Brings `layer`'s features from `from` into descendant tile `to`, clipping out non-intersecting
+/// features; returns `false` when `to.z <= from.z` so nothing changed.
+pub(crate) fn into_descendant_layer(
+    layer: &mut tile::Layer,
+    from: WorldTileCoords,
+    to: WorldTileCoords,
+) -> bool {
+    let Some(frame) = DescendantFrame::for_extent(from, to, layer.extent.unwrap_or(4096)) else {
+        return false;
+    };
+    layer.features.retain_mut(|feature| frame.cut(feature));
+    true
+}
+
+/// Rescaling and clipping frame for bringing an ancestor MVT layer into a descendant tile.
+pub(crate) struct DescendantFrame(Frame);
+
+impl DescendantFrame {
+    /// Builds the rescaling frame for transforming an MVT layer of `extent` from `from` to `to`.
+    pub(crate) fn for_extent(
+        from: WorldTileCoords,
+        to: WorldTileCoords,
+        extent: u32,
+    ) -> Option<Self> {
+        let levels = u32::from(u8::from(to.z).saturating_sub(u8::from(from.z))).min(31);
+        if levels == 0 {
+            return None;
+        }
+        let scale = 1_i64 << levels;
+        let column = i64::from(to.x) - (i64::from(from.x) << levels);
+        let row = i64::from(to.y) - (i64::from(from.y) << levels);
+        let extent = i64::from(extent).max(1);
+        Some(Self(Frame {
             scale,
             offset: (column * extent, row * extent),
             low: -extent / BUFFER_DIVISOR,
             high: extent + extent / BUFFER_DIVISOR,
-        };
-        layer.features.retain_mut(|feature| frame.cut(feature));
+        }))
+    }
+
+    /// Rescales `feature` in place; `false` when nothing of it lies in the frame.
+    pub(crate) fn cut(&self, feature: &mut tile::Feature) -> bool {
+        self.0.cut(feature)
     }
 }
 
@@ -72,6 +107,9 @@ impl Kind {
 impl Frame {
     /// Rescales the feature in place; `false` when nothing of it lies in the frame.
     fn cut(&self, feature: &mut tile::Feature) -> bool {
+        if !self.geometry_may_intersect(&feature.geometry) {
+            return false;
+        }
         let Some(kind) = Kind::of(feature) else {
             return false;
         };
@@ -131,7 +169,8 @@ impl Frame {
         for part in parts {
             let mut current: Vec<Point> = Vec::new();
             for pair in part.windows(2) {
-                let Some((start, end, entered, left)) = self.clip_segment(pair[0], pair[1]) else {
+                let [p0, p1] = *pair else { continue };
+                let Some((start, end, entered, left)) = self.clip_segment(p0, p1) else {
                     flush(&mut out, &mut current);
                     continue;
                 };
@@ -221,8 +260,12 @@ impl Frame {
             let mut out: Vec<Point> = Vec::new();
             let count = ring.len();
             for index in 0..count {
-                let current = ring[index];
-                let previous = ring[(index + count - 1) % count];
+                let Some(&current) = ring.get(index) else {
+                    continue;
+                };
+                let Some(&previous) = ring.get((index + count - 1) % count) else {
+                    continue;
+                };
                 let (current_in, previous_in) =
                     (self.within(edge, current), self.within(edge, previous));
                 if current_in {
@@ -284,7 +327,9 @@ fn flush(out: &mut Vec<Vec<Point>>, current: &mut Vec<Point>) {
 fn signed_area(ring: &[Point]) -> i128 {
     let mut area = 0_i128;
     for (index, point) in ring.iter().enumerate() {
-        let next = ring[(index + 1) % ring.len()];
+        let Some(&next) = ring.get((index + 1) % ring.len()) else {
+            continue;
+        };
         area += i128::from(point.0) * i128::from(next.1) - i128::from(next.0) * i128::from(point.1);
     }
     area
@@ -306,8 +351,7 @@ fn decode(geometry: &[u32]) -> Option<Vec<Vec<Point>>> {
     let mut current: Vec<Point> = Vec::new();
     let mut cursor = (0_i64, 0_i64);
     let mut index = 0;
-    while index < geometry.len() {
-        let word = geometry[index];
+    while let Some(&word) = geometry.get(index) {
         index += 1;
         let (id, count) = (word & 7, (word >> 3) as usize);
         match id {

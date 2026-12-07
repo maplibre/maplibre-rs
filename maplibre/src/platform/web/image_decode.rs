@@ -16,7 +16,25 @@ fn js_error_text(err: &JsValue) -> String {
                 .ok()
                 .and_then(|msg| msg.as_string())
         })
-        .unwrap_or_else(|| format!("{err:?}"))
+        .unwrap_or_else(|| "js error".to_owned())
+}
+
+#[cfg(web_sys_unstable_apis)]
+fn get_image_data(
+    ctx: &OffscreenCanvasRenderingContext2d,
+    width: i32,
+    height: i32,
+) -> Result<web_sys::ImageData, JsValue> {
+    ctx.get_image_data(0, 0, width, height)
+}
+
+#[cfg(not(web_sys_unstable_apis))]
+fn get_image_data(
+    ctx: &OffscreenCanvasRenderingContext2d,
+    width: i32,
+    height: i32,
+) -> Result<web_sys::ImageData, JsValue> {
+    ctx.get_image_data(0.0, 0.0, f64::from(width), f64::from(height))
 }
 
 /// Decodes encoded image bytes into straight-alpha RGBA8 pixels using the browser's image decoder.
@@ -39,11 +57,11 @@ pub(crate) async fn decode_rgba_bytes(bytes: &[u8]) -> Result<RgbaImage, String>
         .map_err(|_| "createImageBitmap is unavailable in this JS global scope".to_owned())?;
 
     let options = Object::new();
-    let _ = Reflect::set(
+    drop(Reflect::set(
         &options,
         &JsValue::from_str("colorSpaceConversion"),
         &JsValue::from_str("none"),
-    );
+    ));
 
     let promise = create_fn
         .call2(&global, &blob, &options)
@@ -76,11 +94,11 @@ pub(crate) async fn decode_rgba_bytes(bytes: &[u8]) -> Result<RgbaImage, String>
         }
     };
     let ctx_opts = Object::new();
-    let _ = Reflect::set(
+    drop(Reflect::set(
         &ctx_opts,
         &JsValue::from_str("willReadFrequently"),
         &JsValue::TRUE,
-    );
+    ));
     let ctx = canvas
         .get_context_with_context_options("2d", &ctx_opts)
         .ok()
@@ -95,9 +113,7 @@ pub(crate) async fn decode_rgba_bytes(bytes: &[u8]) -> Result<RgbaImage, String>
     bitmap.close();
     draw_res.map_err(|e| js_error_text(&e))?;
 
-    let image_data = ctx
-        .get_image_data(0, 0, w_i32, h_i32)
-        .map_err(|e| js_error_text(&e))?;
+    let image_data = get_image_data(&ctx, w_i32, h_i32).map_err(|e| js_error_text(&e))?;
     let raw = image_data.data().0;
     RgbaImage::from_raw(width, height, raw)
         .ok_or_else(|| "decoded RGBA8 byte length did not match width * height * 4".to_owned())

@@ -1,5 +1,5 @@
 //! Queues [PhaseItems](crate::render::render_phase::PhaseItem) for rendering.
-use phase_cache::{CachedVectorPhases, VectorPhaseCacheKey, VectorQueueScratch};
+use phase_cache::{VectorPhaseCacheKey, VectorQueueScratch};
 use rustc_hash::FxHashSet;
 
 use crate::{
@@ -20,8 +20,8 @@ use crate::{
     },
     vector::{
         render_commands::{
-            DrawCircleTiles, DrawExtrusionClear, DrawExtrusionColor, DrawExtrusionDepth,
-            DrawExtrusionPatternColor, DrawExtrusionTranslucentBack, DrawExtrusionTranslucentFront,
+            DrawCircleTiles, DrawExtrusionColor, DrawExtrusionDepth, DrawExtrusionPatternColor,
+            DrawExtrusionStencilClear, DrawExtrusionTranslucentBack, DrawExtrusionTranslucentFront,
             DrawLineTiles, DrawPatternTiles, DrawVectorTiles,
         },
         VectorBufferPool,
@@ -42,7 +42,7 @@ pub fn queue_system(
     if renderer.settings.buffer_pools.is_empty() {
         return Ok(());
     }
-    let _ = world.resources.get_or_init_mut::<VectorQueueScratch>();
+    let _scratch = world.resources.get_or_init_mut::<VectorQueueScratch>();
     let Some((
         Initialized(tile_view_pattern),
         Initialized(buffer_pool),
@@ -62,10 +62,29 @@ pub fn queue_system(
 
     let zoom = view_state.zoom().value();
     let style_zoom = view_state.style_zoom().value();
-    let uses_globe = style
-        .projection
-        .as_ref()
-        .is_some_and(|specification| specification.projection_type.uses_globe_rendering(zoom));
+    let transition = style.projection.as_ref().map_or(0.0, |specification| {
+        specification.projection_type.globe_transition(zoom)
+    });
+    let external_view = view_state.has_external_view();
+    let needs_mask_borders = if transition <= 0.0 {
+        false
+    } else if transition < 1.0
+        || zoom >= crate::render::projection::PRECISE_GLOBE_ZOOM
+        || external_view
+    {
+        true
+    } else {
+        let (min_z, max_z) = tile_view_pattern.vector_zoom_bounds();
+        crate::render::projection::needs_vector_stencil_borders(
+            transition,
+            zoom,
+            external_view,
+            min_z,
+            max_z,
+        )
+    };
+    let skip_draped =
+        style.terrain.is_some() && crate::terrain::source::dem_source(style).is_some();
 
     let layer_state_digest = scratch.sync_style_sets(style, style_zoom);
     let cache_key = VectorPhaseCacheKey {
@@ -73,7 +92,8 @@ pub fn queue_system(
         buffer_pool_rev: buffer_pool.revision(),
         style_rev: style.revision(),
         layer_state_digest,
-        uses_globe,
+        needs_mask_borders,
+        skip_draped,
     };
     if let Some(cached) = &scratch.cached_phases {
         if cached.key == cache_key {
@@ -92,6 +112,8 @@ pub fn queue_system(
         translucent_extrusion_layers,
         unclipped_3d_layers,
         zero_opacity_layers,
+        drapeable_layers,
+        has_visible_heatmap,
         active_unclipped_3d_shapes,
         queued_unclipped_3d,
         extrusion_colors,
@@ -100,23 +122,25 @@ pub fn queue_system(
         ..
     } = scratch;
     active_unclipped_3d_shapes.clear();
-    for view_tile in tile_view_pattern.iter() {
-        view_tile.render_kind(TileKind::Vector, |shape| {
-            if let Some(layer_entries) = buffer_pool_index.get_layers(shape.coords()) {
-                for layer_entry in layer_entries {
-                    if unclipped_3d_layers.contains(&layer_entry.style_layer_id)
-                        && !zero_opacity_layers.contains(&layer_entry.style_layer_id)
-                        && layer_entry.style_layer.is_visible_at(style_zoom)
-                    {
-                        active_unclipped_3d_shapes.insert((
-                            shape.wrap,
-                            shape.coords(),
-                            layer_entry.style_layer.index,
-                        ));
+    if !unclipped_3d_layers.is_empty() {
+        for view_tile in tile_view_pattern.iter() {
+            view_tile.render_kind(TileKind::Vector, |shape| {
+                if let Some(layer_entries) = buffer_pool_index.get_layers(shape.coords()) {
+                    for layer_entry in layer_entries {
+                        if unclipped_3d_layers.contains(&layer_entry.style_layer_id)
+                            && !zero_opacity_layers.contains(&layer_entry.style_layer_id)
+                            && layer_entry.style_layer.is_visible_at(style_zoom)
+                        {
+                            active_unclipped_3d_shapes.insert((
+                                shape.wrap,
+                                shape.coords(),
+                                layer_entry.style_layer.index,
+                            ));
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     }
     // Every tile's depth is drawn before any tile's colour, so an extrusion that crosses tiles
     // shows its nearest surface once instead of once per tile.
@@ -131,26 +155,36 @@ pub fn queue_system(
         // draw tile normal or the source e.g. parent or children
         view_tile.render_kind(TileKind::Vector, |source_shape| {
             let shape_data = source_shape.draw_data();
-            if uses_globe {
-                mask_phase.add(TileMaskItem {
-                    projection: ProjectionBinding::View,
-                    draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
-                    source_shape: shape_data,
-                    generate_borders: true,
-                    is_vector: true,
-                });
+            let mut mask_emitted = false;
+            let mut ensure_mask = |mask_phase: &mut RenderPhase<TileMaskItem>| {
+                if !mask_emitted {
+                    mask_emitted = true;
+                    if needs_mask_borders {
+                        mask_phase.add(TileMaskItem {
+                            projection: ProjectionBinding::View,
+                            draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
+                            source_shape: shape_data,
+                            generate_borders: true,
+                            is_vector: true,
+                        });
+                    }
+                    mask_phase.add(TileMaskItem {
+                        projection: ProjectionBinding::View,
+                        draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
+                        source_shape: shape_data,
+                        generate_borders: false,
+                        is_vector: true,
+                    });
+                }
+            };
+            if !skip_draped || *has_visible_heatmap {
+                ensure_mask(mask_phase);
             }
-            mask_phase.add(TileMaskItem {
-                projection: ProjectionBinding::View,
-                draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
-                source_shape: shape_data,
-                generate_borders: false,
-                is_vector: true,
-            });
 
             if let Some(layer_entries) = buffer_pool_index.get_layers(source_shape.coords()) {
                 for (slot_idx, layer_entry) in layer_entries.iter().enumerate() {
-                    if zero_opacity_layers.contains(&layer_entry.style_layer_id)
+                    if (skip_draped && drapeable_layers.contains(&layer_entry.style_layer_id))
+                        || zero_opacity_layers.contains(&layer_entry.style_layer_id)
                         || missing_image_layers.contains(&layer_entry.style_layer_id)
                         || !layer_entry.style_layer.is_visible_at(style_zoom)
                     {
@@ -207,21 +241,29 @@ pub fn queue_system(
                                 &DrawState::<LayerItem, DrawExtrusionTranslucentBack>::INSTANCE
                             }
                             "fill-extrusion" => {
-                                extrusion_clears.push(LayerItem {
-                                    projection: ProjectionBinding::View,
-                                    draw_function:
-                                        &DrawState::<LayerItem, DrawExtrusionClear>::INSTANCE,
-                                    index: layer_entry.style_layer.index,
-                                    generate_borders: false,
-                                    style_layer: layer_id,
-                                    entry_slot,
-                                    tile: Tile {
-                                        coords: layer_entry.coords,
-                                    },
-                                    source_shape: shape_data,
-                                    mask_group: MaskGroup::Vector,
-                                    run: None,
-                                });
+                                ensure_mask(mask_phase);
+                                if !extrusion_clears
+                                    .iter()
+                                    .any(|item| item.style_layer == layer_id)
+                                {
+                                    extrusion_clears.push(LayerItem {
+                                        projection: ProjectionBinding::View,
+                                        draw_function: &DrawState::<
+                                            LayerItem,
+                                            DrawExtrusionStencilClear,
+                                        >::INSTANCE,
+                                        index: layer_entry.style_layer.index,
+                                        generate_borders: false,
+                                        style_layer: layer_id,
+                                        entry_slot: UNSET_ENTRY_SLOT,
+                                        tile: Tile {
+                                            coords: layer_entry.coords,
+                                        },
+                                        source_shape: shape_data,
+                                        mask_group: MaskGroup::Vector,
+                                        run: None,
+                                    });
+                                }
                                 let color: &'static dyn crate::render::render_phase::Draw<
                                     LayerItem,
                                 > = if pattern_layers.contains(&layer_id) {
@@ -257,6 +299,7 @@ pub fn queue_system(
                         .then(|| buffer_pool.sort_runs_by_id(layer_entry.coords, layer_id))
                         .flatten();
                     if let Some(runs) = runs.filter(|runs| !runs.is_empty()) {
+                        ensure_mask(mask_phase);
                         for (key, range) in runs {
                             layer_item_phase.add(LayerItem {
                                 projection: ProjectionBinding::View,
@@ -278,6 +321,9 @@ pub fn queue_system(
                             });
                         }
                         continue;
+                    }
+                    if mask_group == MaskGroup::Vector {
+                        ensure_mask(mask_phase);
                     }
                     layer_item_phase.add(LayerItem {
                         projection: ProjectionBinding::View,
@@ -308,11 +354,17 @@ pub fn queue_system(
 
     mask_phase.sort_tail(mask_start);
     layer_item_phase.sort_tail(layer_start);
-    scratch.cached_phases = Some(CachedVectorPhases {
-        key: cache_key,
-        masks: mask_phase.items()[mask_start..].to_vec(),
-        layers: layer_item_phase.items()[layer_start..].to_vec(),
-    });
+    let mask_slice = mask_phase.items().get(mask_start..).unwrap_or_default();
+    let layer_slice = layer_item_phase
+        .items()
+        .get(layer_start..)
+        .unwrap_or_default();
+    let cached = scratch.cached_phases.get_or_insert_default();
+    cached.key = cache_key;
+    cached.masks.clear();
+    cached.masks.extend_from_slice(mask_slice);
+    cached.layers.clear();
+    cached.layers.extend_from_slice(layer_slice);
 
     Ok(())
 }

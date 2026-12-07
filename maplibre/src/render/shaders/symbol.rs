@@ -7,13 +7,33 @@ pub struct SymbolShader {
     pub format: wgpu::TextureFormat,
 }
 
+impl SymbolShader {
+    /// Returns the globe-aware vertex descriptor or the lean flat-Mercator variant (`flat_main`).
+    pub fn describe_vertex_for_globe(&self, globe: bool) -> VertexState {
+        let mut vertex = self.describe_vertex();
+        if !globe {
+            vertex.entry_point = "flat_main";
+        }
+        vertex
+    }
+}
+
 impl Shader for SymbolShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
             source: concat!(
-                include_str!("projection.vertex.wgsl"),
-                include_str!("symbol_uniforms.wgsl"),
-                include_str!("sdf.vertex.wgsl")
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/projection.vertex.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/symbol_uniforms.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/sdf.vertex.wgsl"
+                ))
             ),
             entry_point: "main",
             buffers: vec![
@@ -65,8 +85,14 @@ impl Shader for SymbolShader {
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
             source: concat!(
-                include_str!("symbol_uniforms.wgsl"),
-                include_str!("sdf.fragment.wgsl")
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/symbol_uniforms.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/sdf.fragment.wgsl"
+                ))
             ),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {

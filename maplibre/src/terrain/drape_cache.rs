@@ -7,9 +7,11 @@
 //! for the next tile that needs one.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     hash::{Hash, Hasher},
 };
+
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::{coords::WorldTileCoords, terrain::drape_targets::TargetSpec};
 
@@ -22,7 +24,12 @@ pub const HARD_MAX_DRAPE_TEXTURES: usize = crate::render::memory_budget::DRAPE_T
 /// content arrives or leaves and not when any other tile's does.
 pub(crate) trait SourceContent {
     /// Identity of the uploaded style-layer geometry, or `None` when it has no allocation.
-    fn vector_layer_revision(&self, coords: WorldTileCoords, layer_id: &str) -> Option<u64>;
+    fn vector_layer_revision(
+        &self,
+        coords: WorldTileCoords,
+        layer_id: crate::style::StyleLayerId,
+        cached_revision: u64,
+    ) -> Option<u64>;
     /// Revision of the raster binding, or `None` while no texture is uploaded.
     fn raster_revision(&self, coords: WorldTileCoords, layer: &str) -> Option<u64>;
     /// Identity of the evaluated uniforms used by a DEM-shaded layer.
@@ -36,7 +43,7 @@ pub(crate) fn fingerprint(
     clear: wgpu::Color,
     paint_zoom: f64,
 ) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
+    let mut hasher = rustc_hash::FxHasher::default();
     spec.coords.hash(&mut hasher);
     crate::vector::upload_system::drape_paint_zoom(paint_zoom)
         .to_bits()
@@ -44,29 +51,42 @@ pub(crate) fn fingerprint(
     for component in [clear.r, clear.g, clear.b, clear.a] {
         component.to_bits().hash(&mut hasher);
     }
-    let mut shapes: Vec<&crate::terrain::drape_targets::ShapeSpec> = spec.shapes.iter().collect();
-    shapes.sort_by_key(|shape| shape.source);
-    for shape in shapes {
-        shape.source.hash(&mut hasher);
-        for layer in &shape.vector_layers {
-            layer.id.hash(&mut hasher);
-            layer.index.hash(&mut hasher);
-            layer.coords.hash(&mut hasher);
-            content
-                .vector_layer_revision(layer.coords, &layer.id)
-                .hash(&mut hasher);
-        }
-        for (id, index, dem) in &shape.raster_layers {
-            id.hash(&mut hasher);
-            index.hash(&mut hasher);
-            dem.hash(&mut hasher);
-            content.raster_revision(shape.source, id).hash(&mut hasher);
-            if *dem {
-                content.dem_layer_fingerprint(id).hash(&mut hasher);
-            }
+    if let [shape] = spec.shapes.as_slice() {
+        hash_shape_spec(shape, content, &mut hasher);
+    } else if spec.shapes.len() > 1 {
+        let mut shapes: Vec<&crate::terrain::drape_targets::ShapeSpec> =
+            spec.shapes.iter().collect();
+        shapes.sort_by_key(|shape| shape.source);
+        for shape in shapes {
+            hash_shape_spec(shape, content, &mut hasher);
         }
     }
     hasher.finish()
+}
+
+fn hash_shape_spec(
+    shape: &crate::terrain::drape_targets::ShapeSpec,
+    content: &impl SourceContent,
+    hasher: &mut rustc_hash::FxHasher,
+) {
+    shape.source.hash(hasher);
+    for layer in &shape.vector_layers {
+        layer.id.hash(hasher);
+        layer.index.hash(hasher);
+        layer.coords.hash(hasher);
+        content
+            .vector_layer_revision(layer.coords, layer.id, layer.content_revision)
+            .hash(hasher);
+    }
+    for (id, index, dem) in &shape.raster_layers {
+        id.hash(hasher);
+        index.hash(hasher);
+        dem.hash(hasher);
+        content.raster_revision(shape.source, id).hash(hasher);
+        if *dem {
+            content.dem_layer_fingerprint(id).hash(hasher);
+        }
+    }
 }
 
 struct Entry<T> {
@@ -109,7 +129,7 @@ pub struct DrapeCache<T, K = WorldTileCoords> {
 impl<T, K> Default for DrapeCache<T, K> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             parked: VecDeque::new(),
             free: Vec::new(),
         }
@@ -214,7 +234,51 @@ impl<T, K: Copy + Eq + std::hash::Hash> DrapeCache<T, K> {
         if self.take_unshown().is_some() {
             return;
         }
-        let _ = self.parked.pop_back();
+        drop(self.parked.pop_back());
+    }
+
+    fn reuse_or_evict_existing(
+        &mut self,
+        coords: &K,
+        fingerprint: u64,
+        (may_create, shown): (bool, bool),
+        has_reusable_free: bool,
+        keep_existing: &impl Fn(&T) -> bool,
+    ) -> Option<DrapeState> {
+        if let Some(entry) = self.entries.get_mut(coords) {
+            if !shown && entry.has_content {
+                return Some(DrapeState::Unchanged);
+            }
+            if keep_existing(&entry.texture) || (!may_create && !has_reusable_free) {
+                entry.shown |= shown;
+                return Some(entry.acquire(fingerprint));
+            }
+            if let Some(old) = self.entries.remove(coords) {
+                self.recycle_to_free(old.texture);
+            }
+            return None;
+        }
+        let index = self
+            .parked
+            .iter()
+            .position(|(parked, _)| parked == coords)?;
+        let (_, mut entry) = self.parked.remove(index)?;
+        if keep_existing(&entry.texture) || (!may_create && !has_reusable_free) {
+            entry.shown |= shown;
+            let state = entry.acquire(fingerprint);
+            self.entries.insert(*coords, entry);
+            return Some(state);
+        }
+        self.recycle_to_free(entry.texture);
+        None
+    }
+
+    fn take_reusable_texture(&mut self, reusable: &impl Fn(&T) -> bool) -> Option<T> {
+        self.take_unshown_matching(reusable)
+            .or_else(|| self.take_parked_matching(reusable))
+            .or_else(|| self.free.pop())
+            .or_else(|| self.take_unshown())
+            .or_else(|| self.parked.pop_back().map(|(_, entry)| entry.texture))
     }
 
     fn acquire_as(
@@ -227,29 +291,15 @@ impl<T, K: Copy + Eq + std::hash::Hash> DrapeCache<T, K> {
         create: impl FnOnce() -> T,
     ) -> DrapeState {
         let has_reusable_free = self.free.iter().any(&reusable);
-        if let Some(entry) = self.entries.get_mut(&coords) {
-            if !shown && entry.has_content {
-                return DrapeState::Unchanged;
-            }
-            if keep_existing(&entry.texture) || (!may_create && !has_reusable_free) {
-                entry.shown |= shown;
-                return entry.acquire(fingerprint);
-            }
-            if let Some(old) = self.entries.remove(&coords) {
-                self.recycle_to_free(old.texture);
-            }
-        } else if let Some(index) = self.parked.iter().position(|(parked, _)| *parked == coords) {
-            if let Some((_, mut entry)) = self.parked.remove(index) {
-                if keep_existing(&entry.texture) || (!may_create && !has_reusable_free) {
-                    entry.shown |= shown;
-                    let state = entry.acquire(fingerprint);
-                    self.entries.insert(coords, entry);
-                    return state;
-                }
-                self.recycle_to_free(entry.texture);
-            }
+        if let Some(state) = self.reuse_or_evict_existing(
+            &coords,
+            fingerprint,
+            (may_create, shown),
+            has_reusable_free,
+            &keep_existing,
+        ) {
+            return state;
         }
-
         // A matching spare texture first, then a new one while the budget allows. Past the budget
         // a view takes the texture of a drape prepared ahead of it that none has shown, then the
         // one parked longest ago; a drape prepared ahead takes neither, and a tile that finds none
@@ -267,27 +317,14 @@ impl<T, K: Copy + Eq + std::hash::Hash> DrapeCache<T, K> {
                     create()
                 } else if !shown {
                     return DrapeState::Withheld;
+                } else if let Some(texture) = self.take_reusable_texture(&reusable) {
+                    texture
                 } else {
-                    match self
-                        .take_unshown_matching(&reusable)
-                        .or_else(|| self.take_parked_matching(&reusable))
-                        .or_else(|| self.free.pop())
-                        .or_else(|| self.take_unshown())
-                        .or_else(|| self.parked.pop_back().map(|(_, entry)| entry.texture))
-                    {
-                        Some(texture) => texture,
-                        None => return DrapeState::Withheld,
-                    }
+                    return DrapeState::Withheld;
                 }
             }
             None if !shown => return DrapeState::Withheld,
-            None => match self
-                .take_unshown_matching(&reusable)
-                .or_else(|| self.take_parked_matching(&reusable))
-                .or_else(|| self.free.pop())
-                .or_else(|| self.take_unshown())
-                .or_else(|| self.parked.pop_back().map(|(_, entry)| entry.texture))
-            {
+            None => match self.take_reusable_texture(&reusable) {
                 Some(texture) => texture,
                 None => return DrapeState::Withheld,
             },

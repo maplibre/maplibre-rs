@@ -25,7 +25,7 @@ use crate::{
     render::resource::{BackingBufferDescriptor, Queue},
     style::layer::StyleLayer,
     vector::{
-        resource::{BackingBufferType, BufferPool},
+        resource::{BackingBufferType, BufferPool, LayerGeometryUpload, UniformLayerUpload},
         tessellation::OverAlignedVertexBuffer,
     },
 };
@@ -443,3 +443,4 @@ fn more_feature_records_than_vertices_are_refused() {
 
 mod compact;
 mod paging;
+mod shared_collision;

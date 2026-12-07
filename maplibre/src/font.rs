@@ -10,6 +10,12 @@ mod sdf;
 mod shaper;
 mod spec;
 mod system;
+#[cfg(any(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "font-shaping",
+    feature = "thread-safe-futures"
+))]
 mod woff1;
 #[cfg(feature = "font-shaping")]
 mod woff2;
@@ -27,11 +33,15 @@ pub use sdf::{
 };
 pub use shaper::{face_glyph_atlas_key, GlyphKey, ShapedGlyph};
 #[cfg(feature = "font-shaping")]
-pub use shaper::{shape_slice_with_font, shape_text_runs};
+pub use shaper::{
+    shape_slice_with_font, shape_slice_with_font_vertical, shape_text_runs,
+    shape_text_runs_vertical,
+};
 pub use spec::{
     default_local_ideograph_font_family, deserialize_local_ideograph_font_family,
-    is_default_local_ideograph_font_family, parse_font_stack_entry, FontFaceRule, FontFaces,
-    FontStyle, FontWeight, UnicodeRange,
+    is_default_local_ideograph_font_family, parse_font_stack_entry,
+    parse_local_ideograph_font_family, FontFaceRule, FontFaces, FontStyle, FontWeight,
+    UnicodeRange,
 };
 pub use system::{FontSystem, LoadedFace};
 

@@ -133,6 +133,15 @@ pub struct TerrainFrame {
 /// Requests, stores, drapes and draws the DEM tiles of a style that declares `terrain`.
 pub struct TerrainPlugin<T>(PhantomData<T>);
 
+fn resolve_terrain_frame_view_system(
+    ctx: &mut crate::context::MapContext,
+) -> crate::tcs::system::SystemResult {
+    if ctx.style.terrain.is_none() {
+        return Ok(());
+    }
+    crate::render::resolved_view::resolve_frame_view_system(ctx)
+}
+
 impl<T: DemTransferables> Default for TerrainPlugin<T> {
     fn default() -> Self {
         Self(PhantomData)
@@ -162,18 +171,17 @@ impl<E: Environment, T: DemTransferables> Plugin<E> for TerrainPlugin<T> {
             RenderStageLabel::Request,
             SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
         )?;
-        // Prepare rather than Request: headless rendering drops the Request stage, and the
-        // elevation must be known before the Queue stage builds the view pattern. The index
-        // runs first so the center elevation samples this frame's tiles.
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, coverage::coverage_system)?;
+        // Sync DEM bounds first so center elevation sees arriving DEMs, then resolve center
+        // elevation before building the tight terrain covering and `PreparedTerrainRegion`.
+        schedule
+            .add_system_to_stage(RenderStageLabel::Prepare, coverage::sync_dem_bounds_system)?;
         schedule.add_system_to_stage(
             RenderStageLabel::Prepare,
             elevation::center_elevation_system,
         )?;
-        schedule.add_system_to_stage(
-            RenderStageLabel::Prepare,
-            crate::render::resolved_view::resolve_frame_view_system,
-        )?;
+        schedule.add_system_to_stage(RenderStageLabel::Prepare, coverage::coverage_system)?;
+        schedule
+            .add_system_to_stage(RenderStageLabel::Prepare, resolve_terrain_frame_view_system)?;
         schedule
             .add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system)?;
         schedule.add_system_to_stage(RenderStageLabel::Queue, upload_system::upload_system)?;
@@ -203,4 +211,20 @@ impl<E: Environment, T: DemTransferables> Plugin<E> for TerrainPlugin<T> {
         }
         Ok(())
     }
+}
+
+/// Monotonic epoch bumped whenever terrain DEM tile state commits, ingests, or evicts.
+#[derive(Default)]
+pub(crate) struct DemArrivalEpoch(pub u64);
+
+pub(crate) fn bump_dem_arrival_epoch(world: &mut World) {
+    let epoch = world.resources.get_or_init_mut::<DemArrivalEpoch>();
+    epoch.0 = epoch.0.wrapping_add(1);
+}
+
+pub(crate) fn dem_arrival_epoch(world: &World) -> u64 {
+    world
+        .resources
+        .get::<DemArrivalEpoch>()
+        .map_or(0, |epoch| epoch.0)
 }

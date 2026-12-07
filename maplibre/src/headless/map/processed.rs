@@ -25,7 +25,9 @@ use crate::{
         },
         feature_paint::{intern::TilePropertyInterner, TileFeaturePaintComponent},
         process_vector_tile_with_assets,
-        transferables::{LayerIndexed, LayerTessellated, SymbolLayerTessellated},
+        transferables::{
+            LayerIndexed, LayerTessellated, SymbolLayerTessellated, TileTessellated as _,
+        },
         DefaultVectorTransferables, ProcessVectorContext, VectorLayerBucket,
         VectorLayerBucketComponent, VectorTileRequest, VectorTransferables,
     },
@@ -37,6 +39,7 @@ pub type VectorLayer = <DefaultVectorTransferables as VectorTransferables>::Laye
 pub type SymbolLayer = <DefaultVectorTransferables as VectorTransferables>::SymbolLayerTessellated;
 /// The query index of a source's tile as the headless worker produces it.
 pub type IndexedLayer = <DefaultVectorTransferables as VectorTransferables>::LayerIndexed;
+type TileCompleted = <DefaultVectorTransferables as VectorTransferables>::TileTessellated;
 
 /// Every layer a headless processing step produced, by kind.
 #[derive(Debug, Default)]
@@ -47,6 +50,8 @@ pub struct ProcessedLayers {
     pub symbols: Vec<Box<SymbolLayer>>,
     /// Feature geometry each source tile indexes for queries.
     pub indexes: Vec<Box<IndexedLayer>>,
+    /// Coordinates that completed tessellation (including empty tiles).
+    pub completed_tiles: Vec<WorldTileCoords>,
 }
 
 impl ProcessedLayers {
@@ -55,11 +60,137 @@ impl ProcessedLayers {
         self.vector.append(&mut other.vector);
         self.symbols.append(&mut other.symbols);
         self.indexes.append(&mut other.indexes);
+        self.completed_tiles.append(&mut other.completed_tiles);
     }
 
     /// Whether processing produced no layer of any kind.
     pub fn is_empty(&self) -> bool {
         self.vector.is_empty() && self.symbols.is_empty()
+    }
+
+    fn insert_vector_layers(
+        vector: impl IntoIterator<Item = Box<VectorLayer>>,
+        style: &Style,
+        tiles: &mut Tiles,
+        memo: &mut FeatureStateArcMemo,
+        interner: &mut TilePropertyInterner,
+    ) -> Result<BTreeMap<WorldTileCoords, u8>, HeadlessMapOperationError> {
+        let mut layers_by_tile = BTreeMap::new();
+        let mut overscaled_by_tile: BTreeMap<WorldTileCoords, u8> = BTreeMap::new();
+        let mut paint_by_tile: BTreeMap<_, TileFeaturePaintComponent> = BTreeMap::new();
+        for mut layer in vector {
+            let coords = layer.coords;
+            let overscaled_zoom = layer.overscaled_zoom();
+            overscaled_by_tile
+                .entry(coords)
+                .and_modify(|zoom| *zoom = (*zoom).max(overscaled_zoom))
+                .or_insert(overscaled_zoom);
+            let mut entries = layer.take_feature_paint();
+            let mut bucket = (*layer).to_bucket();
+            let _: bool = sync_arriving_vector_bucket(
+                style,
+                overscaled_zoom,
+                &mut bucket,
+                &mut entries,
+                memo,
+            );
+            if let Some(mut entries) = entries.filter(|e| !e.is_empty()) {
+                interner.intern_entries(tiles, coords, &mut entries);
+                paint_by_tile
+                    .entry(coords)
+                    .or_default()
+                    .committed
+                    .insert(bucket.style_layer_id.clone(), entries);
+            }
+            layers_by_tile
+                .entry(coords)
+                .or_insert_with(Vec::new)
+                .push(VectorLayerBucket::AvailableLayer(bucket));
+        }
+
+        for (coords, layers) in layers_by_tile {
+            let overscaled_zoom = overscaled_by_tile.get(&coords).copied().unwrap_or(0);
+            let mut tile = tiles
+                .spawn_mut(coords)
+                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?;
+            tile.insert(VectorLayerBucketComponent {
+                done: true,
+                failed: false,
+                layers,
+                overscaled_zoom,
+                uploaded_stamp: None,
+            });
+            if let Some(paint) = paint_by_tile.remove(&coords) {
+                tile.insert(paint);
+            }
+        }
+        Ok(overscaled_by_tile)
+    }
+
+    fn insert_symbol_and_completed(
+        symbols: impl IntoIterator<Item = Box<SymbolLayer>>,
+        completed_tiles: Vec<WorldTileCoords>,
+        overscaled_by_tile: &BTreeMap<WorldTileCoords, u8>,
+        style: &Style,
+        tiles: &mut Tiles,
+        memo: &mut FeatureStateArcMemo,
+        interner: &mut TilePropertyInterner,
+    ) -> Result<(), HeadlessMapOperationError> {
+        let mut symbols_by_tile = BTreeMap::new();
+        for layer in symbols {
+            let coords = layer.coords();
+            let mut bucket = (*layer).to_bucket();
+            let _: bool = sync_arriving_symbol_bucket(style, &mut bucket, memo);
+            interner.intern_symbol_bucket(tiles, &mut bucket);
+            symbols_by_tile
+                .entry(coords)
+                .or_insert_with(Vec::new)
+                .push(bucket);
+        }
+        // A tile whose only layers are symbols is still a delivered tile, as when a worker
+        // reports it finished, or its labels would never be covered.
+        for (coords, layers) in symbols_by_tile {
+            let overscaled_zoom = overscaled_by_tile.get(&coords).copied().unwrap_or(0);
+            let need_vector = tiles.query::<&VectorLayerBucketComponent>(coords).is_none();
+            let mut tile = tiles
+                .spawn_mut(coords)
+                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?;
+            if need_vector {
+                tile.insert(VectorLayerBucketComponent {
+                    done: true,
+                    failed: false,
+                    layers: Vec::new(),
+                    overscaled_zoom,
+                    uploaded_stamp: None,
+                });
+            }
+            tile.insert(SymbolLayersDataComponent {
+                layers,
+                pending_assets: false,
+                ..Default::default()
+            });
+        }
+        // Empty tiles (e.g. blank MVT or missing source-layer) emit `TileTessellated` without
+        // layers; marking their bucket done suppresses parent fallback.
+        for coords in completed_tiles {
+            let overscaled_zoom = overscaled_by_tile.get(&coords).copied().unwrap_or(0);
+            if let Some(bucket) = tiles.query_mut::<&mut VectorLayerBucketComponent>(coords) {
+                bucket.done = true;
+                bucket.failed = false;
+            } else {
+                let mut tile = tiles
+                    .spawn_mut(coords)
+                    .ok_or(HeadlessMapOperationError::InvalidTile { coords })?;
+                tile.insert(VectorLayerBucketComponent {
+                    done: true,
+                    failed: false,
+                    layers: Vec::new(),
+                    overscaled_zoom,
+                    uploaded_stamp: None,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn insert_into_tiles(
@@ -78,74 +209,17 @@ impl ProcessedLayers {
             tiles.geometry_index.index_tile(&coords, source, tile_index);
         }
 
-        let mut layers_by_tile = BTreeMap::new();
-        let mut paint_by_tile: BTreeMap<_, TileFeaturePaintComponent> = BTreeMap::new();
-        for mut layer in self.vector {
-            let coords = layer.coords;
-            let mut entries = layer.take_feature_paint();
-            let mut bucket = (*layer).to_bucket();
-            let _ = sync_arriving_vector_bucket(style, 0, &mut bucket, &mut entries, &mut memo);
-            if let Some(mut entries) = entries.filter(|e| !e.is_empty()) {
-                interner.intern_entries(tiles, coords, &mut entries);
-                paint_by_tile
-                    .entry(coords)
-                    .or_default()
-                    .committed
-                    .insert(bucket.style_layer_id.clone(), entries);
-            }
-            layers_by_tile
-                .entry(coords)
-                .or_insert_with(Vec::new)
-                .push(VectorLayerBucket::AvailableLayer(bucket));
-        }
-
-        for (coords, layers) in layers_by_tile {
-            let mut tile = tiles
-                .spawn_mut(coords)
-                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?;
-            tile.insert(VectorLayerBucketComponent {
-                done: true,
-                failed: false,
-                layers,
-                overscaled_zoom: 0,
-            });
-            if let Some(paint) = paint_by_tile.remove(&coords) {
-                tile.insert(paint);
-            }
-        }
-
-        let mut symbols_by_tile = BTreeMap::new();
-        for layer in self.symbols {
-            let coords = layer.coords();
-            let mut bucket = (*layer).to_bucket();
-            let _ = sync_arriving_symbol_bucket(style, &mut bucket, &mut memo);
-            interner.intern_symbol_bucket(tiles, &mut bucket);
-            symbols_by_tile
-                .entry(coords)
-                .or_insert_with(Vec::new)
-                .push(bucket);
-        }
-        // A tile whose only layers are symbols is still a delivered tile, as when a worker
-        // reports it finished, or its labels would never be covered.
-        for (coords, layers) in symbols_by_tile {
-            let need_vector = tiles.query::<&VectorLayerBucketComponent>(coords).is_none();
-            let mut tile = tiles
-                .spawn_mut(coords)
-                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?;
-            if need_vector {
-                tile.insert(VectorLayerBucketComponent {
-                    done: true,
-                    failed: false,
-                    layers: Vec::new(),
-                    overscaled_zoom: 0,
-                });
-            }
-            tile.insert(SymbolLayersDataComponent {
-                layers,
-                pending_assets: false,
-            });
-        }
-        Ok(())
+        let overscaled_by_tile =
+            Self::insert_vector_layers(self.vector, style, tiles, &mut memo, &mut interner)?;
+        Self::insert_symbol_and_completed(
+            self.symbols,
+            self.completed_tiles,
+            &overscaled_by_tile,
+            style,
+            tiles,
+            &mut memo,
+            &mut interner,
+        )
     }
 
     fn from_messages(messages: Vec<Message>) -> Result<Self, HeadlessMapOperationError> {
@@ -163,6 +237,11 @@ impl ProcessedLayers {
                 layers
                     .indexes
                     .push(message.into_transferable::<IndexedLayer>()?);
+            } else if message.has_tag(TileCompleted::message_tag()) {
+                let tess = message.into_transferable::<TileCompleted>()?;
+                if !tess.failed() {
+                    layers.completed_tiles.push(tess.coords());
+                }
             }
         }
         Ok(layers)
@@ -194,7 +273,7 @@ pub fn process_tile_layers_with_atlas(
         layer,
         coords,
         projection,
-        (atlas, overscaled_zoom),
+        (atlas, overscaled_zoom, true),
         (None, None),
     )
 }
@@ -215,12 +294,13 @@ pub fn process_tile_layers_for_style(
             style.feature_state.source(name).cloned(),
         )
     });
+    let has_dem_source = crate::terrain::source::dem_source(style).is_some();
     process_tile_layers_with_state(
         tile_data,
         layer,
         coords,
         projection,
-        (atlas, overscaled_zoom),
+        (atlas, overscaled_zoom, has_dem_source),
         source_state,
     )
 }
@@ -230,7 +310,7 @@ fn process_tile_layers_with_state(
     layer: &StyleLayer,
     coords: WorldTileCoords,
     projection: ProjectionType,
-    (atlas, overscaled_zoom): (Option<Arc<SymbolAtlas>>, u8),
+    (atlas, overscaled_zoom, has_dem_source): (Option<Arc<SymbolAtlas>>, u8, bool),
     (promote_id, feature_state): (
         Option<crate::style::source::PromoteId>,
         Option<crate::style::feature_state::SourceFeatureState>,
@@ -239,6 +319,7 @@ fn process_tile_layers_with_state(
     let mut processor = ProcessVectorContext::<DefaultVectorTransferables, HeadlessContext>::new(
         HeadlessContext::default(),
     )
+    .with_has_dem_source(has_dem_source)
     .with_source_feature_state(promote_id, feature_state);
     process_vector_tile_with_assets(
         tile_data,
@@ -298,6 +379,8 @@ pub fn process_geojson_layers_with_atlas(
             atlas,
             overscaled_zoom,
             buffer,
+            generate_id: false,
+            promote_id: None,
         },
         &context,
     )

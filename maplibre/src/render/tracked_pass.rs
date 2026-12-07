@@ -10,6 +10,11 @@ use std::ops::Range;
 
 use smallvec::SmallVec;
 
+use super::pass_refs::{
+    update_bound_bind_group, update_bound_slice, update_extra_bind_group,
+    update_extra_vertex_buffer, BoundBindGroup, BoundSlice, HandleId, PassFrameRefs,
+};
+
 /// What a pass recorded, and what it skipped because it was already bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PassStats {
@@ -35,15 +40,20 @@ impl PassStats {
 /// What the passes of the frames so far recorded, until a host takes the counts.
 #[derive(Default)]
 pub struct RenderStats {
-    recorded: std::sync::Mutex<PassStats>,
+    draws: std::sync::atomic::AtomicU32,
+    state_changes: std::sync::atomic::AtomicU32,
+    redundant_state_changes: std::sync::atomic::AtomicU32,
     frame_draws: std::sync::atomic::AtomicU32,
 }
 
 impl RenderStats {
     fn record(&self, stats: PassStats) {
-        self.frame_draws
-            .fetch_add(stats.draws, std::sync::atomic::Ordering::Relaxed);
-        crate::platform::lock_unpoisoned(&self.recorded).add(stats);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.frame_draws.fetch_add(stats.draws, Relaxed);
+        self.draws.fetch_add(stats.draws, Relaxed);
+        self.state_changes.fetch_add(stats.state_changes, Relaxed);
+        self.redundant_state_changes
+            .fetch_add(stats.redundant_state_changes, Relaxed);
     }
 
     /// Takes the draw calls recorded during the current frame without resetting [`Self::take`].
@@ -54,12 +64,22 @@ impl RenderStats {
 
     /// The counts since the last [`Self::take`], leaving them in place.
     pub fn peek(&self) -> PassStats {
-        *crate::platform::lock_unpoisoned(&self.recorded)
+        use std::sync::atomic::Ordering::Relaxed;
+        PassStats {
+            draws: self.draws.load(Relaxed),
+            state_changes: self.state_changes.load(Relaxed),
+            redundant_state_changes: self.redundant_state_changes.load(Relaxed),
+        }
     }
 
     /// The counts since the last call, leaving zero behind.
     pub fn take(&self) -> PassStats {
-        std::mem::take(&mut *crate::platform::lock_unpoisoned(&self.recorded))
+        use std::sync::atomic::Ordering::Relaxed;
+        PassStats {
+            draws: self.draws.swap(0, Relaxed),
+            state_changes: self.state_changes.swap(0, Relaxed),
+            redundant_state_changes: self.redundant_state_changes.swap(0, Relaxed),
+        }
     }
 }
 
@@ -131,37 +151,29 @@ impl DrawCapabilities {
     }
 }
 
-/// A bound buffer range, compared by buffer identity, offset and size.
-#[derive(Clone, PartialEq)]
-struct BoundSlice {
-    buffer: wgpu::Buffer,
-    offset: wgpu::BufferAddress,
-    size: wgpu::BufferAddress,
-}
-
-impl BoundSlice {
-    #[inline]
-    fn matches(&self, slice: &wgpu::BufferSlice<'_>) -> bool {
-        self.offset == slice.offset() && self.size == slice.size() && &self.buffer == slice.buffer()
-    }
-
-    fn of(slice: &wgpu::BufferSlice<'_>) -> Self {
-        Self {
-            buffer: slice.buffer().clone(),
-            offset: slice.offset(),
-            size: slice.size(),
-        }
-    }
-}
-
 /// The state a pass has bound.
-#[derive(Default)]
 struct BoundState {
-    pipeline: Option<wgpu::RenderPipeline>,
-    bind_groups: Vec<Option<(wgpu::BindGroup, SmallVec<[wgpu::DynamicOffset; 2]>)>>,
-    vertex_buffers: Vec<Option<BoundSlice>>,
+    pipeline: Option<HandleId>,
+    bind_groups: [Option<BoundBindGroup>; 4],
+    extra_bind_groups: SmallVec<[(u32, BoundBindGroup); 0]>,
+    vertex_buffers: [Option<BoundSlice>; 4],
+    extra_vertex_buffers: SmallVec<[(u32, BoundSlice); 0]>,
     index_buffer: Option<(BoundSlice, wgpu::IndexFormat)>,
     stencil_reference: Option<u32>,
+}
+
+impl Default for BoundState {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            bind_groups: std::array::from_fn(|_| None),
+            extra_bind_groups: SmallVec::new(),
+            vertex_buffers: [None; 4],
+            extra_vertex_buffers: SmallVec::new(),
+            index_buffer: None,
+            stencil_reference: None,
+        }
+    }
 }
 
 /// Records into a [`wgpu::RenderPass`], skipping state that is already bound.
@@ -169,6 +181,8 @@ pub struct TrackedRenderPass<'w> {
     pass: wgpu::RenderPass<'w>,
     bound: BoundState,
     stats: PassStats,
+    base_vertex_cap: Option<bool>,
+    frame_refs: Option<PassFrameRefs<'w>>,
 }
 
 impl<'w> TrackedRenderPass<'w> {
@@ -178,7 +192,33 @@ impl<'w> TrackedRenderPass<'w> {
             pass,
             bound: BoundState::default(),
             stats: PassStats::default(),
+            base_vertex_cap: None,
+            frame_refs: None,
         }
+    }
+
+    /// Attaches pass-scoped immutable render resources resolved once at pass start.
+    pub(crate) fn with_frame_refs(mut self, frame_refs: PassFrameRefs<'w>) -> Self {
+        if let Some(cap) = frame_refs.capabilities {
+            self.base_vertex_cap = Some(cap.base_vertex);
+        }
+        self.frame_refs = Some(frame_refs);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn frame_refs(&self) -> Option<&PassFrameRefs<'w>> {
+        self.frame_refs.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn base_vertex(&self, world: &crate::tcs::world::World) -> bool {
+        self.base_vertex_cap.unwrap_or_else(|| {
+            world
+                .resources
+                .get::<DrawCapabilities>()
+                .is_some_and(|capabilities| capabilities.base_vertex)
+        })
     }
 
     /// What the pass has recorded so far.
@@ -204,9 +244,10 @@ impl<'w> TrackedRenderPass<'w> {
 
     /// Binds `pipeline` unless it is bound already.
     pub fn set_pipeline(&mut self, pipeline: &wgpu::RenderPipeline) {
-        let changed = self.bound.pipeline.as_ref() != Some(pipeline);
+        let id = HandleId::of(pipeline);
+        let changed = self.bound.pipeline != Some(id);
         if self.count(changed) {
-            self.bound.pipeline = Some(pipeline.clone());
+            self.bound.pipeline = Some(id);
             self.pass.set_pipeline(pipeline);
         }
     }
@@ -218,55 +259,36 @@ impl<'w> TrackedRenderPass<'w> {
         bind_group: &wgpu::BindGroup,
         offsets: &[wgpu::DynamicOffset],
     ) {
-        let index = index as usize;
-        let is_same = self
-            .bound
-            .bind_groups
-            .get(index)
-            .and_then(|slot| slot.as_ref())
-            .is_some_and(|(bound_bg, bound_offsets)| {
-                bound_bg == bind_group && bound_offsets.as_slice() == offsets
-            });
-
-        if self.count(!is_same) {
-            if self.bound.bind_groups.len() <= index {
-                self.bound.bind_groups.resize_with(index + 1, || None);
-            }
-            self.bound.bind_groups[index] =
-                Some((bind_group.clone(), SmallVec::from_slice(offsets)));
-            self.pass.set_bind_group(index as u32, bind_group, offsets);
+        let bg_id = HandleId::of(bind_group);
+        let changed = if let Some(slot) = self.bound.bind_groups.get_mut(index as usize) {
+            update_bound_bind_group(slot, bg_id, offsets)
+        } else {
+            update_extra_bind_group(&mut self.bound.extra_bind_groups, index, bg_id, offsets)
+        };
+        if self.count(changed) {
+            self.pass.set_bind_group(index, bind_group, offsets);
         }
     }
 
     /// Binds `slice` at vertex buffer `slot` unless that range is bound there.
     pub fn set_vertex_buffer(&mut self, slot: u32, slice: wgpu::BufferSlice<'_>) {
-        let slot_idx = slot as usize;
-        let is_same = self
-            .bound
-            .vertex_buffers
-            .get(slot_idx)
-            .and_then(|bound| bound.as_ref())
-            .is_some_and(|bound| bound.matches(&slice));
-
-        if self.count(!is_same) {
-            if self.bound.vertex_buffers.len() <= slot_idx {
-                self.bound.vertex_buffers.resize_with(slot_idx + 1, || None);
-            }
-            self.bound.vertex_buffers[slot_idx] = Some(BoundSlice::of(&slice));
+        let next = BoundSlice::of(&slice);
+        let changed = if let Some(bound_slot) = self.bound.vertex_buffers.get_mut(slot as usize) {
+            update_bound_slice(bound_slot, next)
+        } else {
+            update_extra_vertex_buffer(&mut self.bound.extra_vertex_buffers, slot, next)
+        };
+        if self.count(changed) {
             self.pass.set_vertex_buffer(slot, slice);
         }
     }
 
     /// Binds `slice` as the index buffer unless that range and format are bound.
     pub fn set_index_buffer(&mut self, slice: wgpu::BufferSlice<'_>, format: wgpu::IndexFormat) {
-        let is_same = self
-            .bound
-            .index_buffer
-            .as_ref()
-            .is_some_and(|(bound, bound_format)| *bound_format == format && bound.matches(&slice));
-
-        if self.count(!is_same) {
-            self.bound.index_buffer = Some((BoundSlice::of(&slice), format));
+        let next = BoundSlice::of(&slice);
+        let changed = self.bound.index_buffer != Some((next, format));
+        if self.count(changed) {
+            self.bound.index_buffer = Some((next, format));
             self.pass.set_index_buffer(slice, format);
         }
     }

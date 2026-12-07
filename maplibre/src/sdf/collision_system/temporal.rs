@@ -67,6 +67,7 @@ pub(super) struct PlacementHistory {
     states: FxHashMap<String, FxHashMap<u64, Vec<State>>>,
     now: Duration,
     prev_now: Option<Duration>,
+    active_frame_touched_at: Duration,
     clock_ms: f32,
     fade_until_ms: f32,
     fade_duration_ms: f32,
@@ -81,6 +82,7 @@ impl Default for PlacementHistory {
             states: FxHashMap::default(),
             now: Duration::ZERO,
             prev_now: None,
+            active_frame_touched_at: Duration::ZERO,
             clock_ms: 0.0,
             fade_until_ms: 0.0,
             fade_duration_ms: DEFAULT_FADE_DURATION_MS,
@@ -118,6 +120,35 @@ impl PlacementHistory {
         self.clock_ms
     }
 
+    /// Records the latest timestamp for states claimed by the most recent placement epoch so
+    /// throttled/skipped frames stay O(1) and expire lazily at the next epoch commit.
+    pub(super) fn touch_active_states(&mut self, now: Duration) {
+        if now > self.active_frame_touched_at {
+            self.active_frame_touched_at = now;
+        }
+    }
+
+    /// Rebases the monotonic millisecond fade clock back to `0.0` once every fade has settled and
+    /// the clock approaches half of the 19-bit GPU `start_ticks` limit (`2_097_148 ms`).
+    pub(super) fn rebase_clock_if_idle(&mut self) -> bool {
+        if self.is_fading() || self.clock_ms < 1_000_000.0 {
+            return false;
+        }
+        self.clock_ms = 0.0;
+        self.fade_until_ms = 0.0;
+        for layer_states in self.states.values_mut() {
+            for states in layer_states.values_mut() {
+                for state in states.iter_mut() {
+                    for ramp in &mut state.ramp {
+                        ramp.start = ramp.target;
+                        ramp.start_time_ms = 0.0;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn is_fading(&self) -> bool {
         self.fade_duration_ms > 0.0 && self.clock_ms < self.fade_until_ms
     }
@@ -129,7 +160,8 @@ impl PlacementHistory {
         if self.is_fading() {
             self.clock_ms
         } else {
-            self.fade_until_ms + 1.0
+            // +4.0 ms guarantees the shader clock clears any 4 ms `start_ticks` step + rounding.
+            self.fade_until_ms + 4.0
         }
     }
 
@@ -141,11 +173,20 @@ impl PlacementHistory {
     pub(super) fn begin_with_duration(&mut self, now: Duration, fade_duration: Duration) {
         self.set_fade_duration(fade_duration);
         self.advance_clock(now);
+        let prev_frame = self.frame;
+        let touched = self.active_frame_touched_at;
+        self.active_frame_touched_at = now;
         self.frame = self.frame.wrapping_add(1);
         self.repeats.begin();
+        let retention = Duration::from_secs(1).max(fade_duration);
         self.states.retain(|_, layer_states| {
             layer_states.retain(|_, states| {
-                states.retain(|state| now.saturating_sub(state.last_seen) < Duration::from_secs(1));
+                states.retain_mut(|state| {
+                    if state.claimed == prev_frame && touched > state.last_seen {
+                        state.last_seen = touched;
+                    }
+                    now.saturating_sub(state.last_seen) < retention
+                });
                 !states.is_empty()
             });
             !layer_states.is_empty()
@@ -277,16 +318,21 @@ impl PlacementHistory {
         }) else {
             return [FadeRamp::default(); 2];
         };
-        let state = &mut states[index];
+        let Some(state) = states.get_mut(index) else {
+            return [FadeRamp::default(); 2];
+        };
         // A label repeated across tiles is drawn once, so a parent and child that are both
         // visible do not double up.
         if state.claimed == frame {
             return [FadeRamp::default(); 2];
         }
-        for (i, &visible) in target.iter().enumerate() {
+        let [ramp0, ramp1] = &mut state.ramp;
+        let [vis0, vis1] = target;
+        let [prev0, prev1] = state.target;
+        for (ramp_slot, visible, prev_visible) in [(ramp0, vis0, prev0), (ramp1, vis1, prev1)] {
             let new_target = if visible { 1.0 } else { 0.0 };
             if immediate {
-                state.ramp[i] = if visible {
+                *ramp_slot = if visible {
                     FadeRamp {
                         start: 1.0,
                         target: 1.0,
@@ -297,20 +343,20 @@ impl PlacementHistory {
                 };
                 continue;
             }
-            let current = state.ramp[i].at(now_ms, fade_duration_ms);
-            if state.target[i] != visible {
-                state.ramp[i] = FadeRamp {
+            let current = ramp_slot.at(now_ms, fade_duration_ms);
+            if prev_visible != visible {
+                *ramp_slot = FadeRamp {
                     start: current,
                     target: new_target,
                     start_time_ms: now_ms,
                 };
             } else if !visible && current <= 0.0 {
-                state.ramp[i] = FadeRamp::default();
+                *ramp_slot = FadeRamp::default();
             }
             if (current - new_target).abs() > 1e-4 {
                 self.fade_until_ms = self
                     .fade_until_ms
-                    .max(state.ramp[i].start_time_ms + fade_duration_ms);
+                    .max(ramp_slot.start_time_ms + fade_duration_ms);
             }
         }
         state.target = target;

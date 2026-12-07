@@ -213,3 +213,87 @@ test('tracks live GPUDevice createBuffer minus idempotent destroy bytes', () => 
     b2.destroy();
     assert.equal(getLiveGpuBufferBytes(scope), 0);
 });
+
+test('skips per-draw queue/pass wrappers when sharedMemory and traceGpuCalls are false (ST fast path)', () => {
+    class MockAdapterInfo {}
+    class MockQueue {
+        writeBuffer() {}
+        submit() {}
+        writeTexture() {}
+    }
+    class MockRenderPass {
+        setBindGroup() {}
+        setVertexBuffer() {}
+    }
+    class MockCommandEncoder {
+        beginRenderPass() {}
+    }
+    class MockDevice {
+        createBuffer() {
+            return { destroy() {} };
+        }
+    }
+
+    const origWriteBuffer = MockQueue.prototype.writeBuffer;
+    const origSetBindGroup = MockRenderPass.prototype.setBindGroup;
+    const origSetVertexBuffer = MockRenderPass.prototype.setVertexBuffer;
+    const origBeginRenderPass = MockCommandEncoder.prototype.beginRenderPass;
+
+    const scope = {
+        GPUAdapterInfo: MockAdapterInfo,
+        GPUQueue: MockQueue,
+        GPURenderPassEncoder: MockRenderPass,
+        GPUCommandEncoder: MockCommandEncoder,
+        GPUDevice: MockDevice,
+    };
+    ensureWebGpuCompatibility(scope, {sharedMemory: false, traceGpuCalls: false});
+
+    // Per-draw hot methods remain unwrapped in ST mode.
+    assert.equal(MockQueue.prototype.writeBuffer, origWriteBuffer);
+    assert.equal(MockRenderPass.prototype.setBindGroup, origSetBindGroup);
+    assert.equal(MockRenderPass.prototype.setVertexBuffer, origSetVertexBuffer);
+    assert.equal(MockCommandEncoder.prototype.beginRenderPass, origBeginRenderPass);
+
+    // GPUAdapterInfo polyfill and GPU buffer byte tracking remain active.
+    const info = new MockAdapterInfo();
+    assert.equal(info.subgroupMinSize, 0);
+    const device = new MockDevice();
+    const buf = device.createBuffer({size: 4096});
+    assert.equal(getLiveGpuBufferBytes(scope), 4096);
+    buf.destroy();
+    assert.equal(getLiveGpuBufferBytes(scope), 0);
+});
+
+test('normalizes GPUAdapter.info, requestAdapterInfo, and isFallbackAdapter even without GPUAdapterInfo', async () => {
+    class MockAdapter {
+        get info() {
+            return Object.freeze({vendor: 'Apple', subgroupMinSize: null});
+        }
+        async requestAdapterInfo() {
+            return {architecture: 'common-3', description: undefined};
+        }
+    }
+    const scope = {GPUAdapter: MockAdapter};
+    ensureWebGpuCompatibility(scope, {sharedMemory: false, traceGpuCalls: false});
+
+    const adapter = new MockAdapter();
+    assert.equal(adapter.isFallbackAdapter, false);
+    assert.equal(adapter.info.vendor, 'Apple');
+    assert.equal(adapter.info.subgroupMinSize, 0);
+    assert.equal(adapter.info.subgroupMaxSize, 0);
+    assert.equal(adapter.info.isFallbackAdapter, false);
+
+    const asyncInfo = await adapter.requestAdapterInfo();
+    assert.equal(asyncInfo.architecture, 'common-3');
+    assert.equal(asyncInfo.description, '');
+    assert.equal(asyncInfo.vendor, '');
+    assert.equal(asyncInfo.isFallbackAdapter, false);
+
+    class MinimalAdapter {}
+    const minScope = {GPUAdapter: MinimalAdapter};
+    ensureWebGpuCompatibility(minScope, {sharedMemory: false, traceGpuCalls: false});
+    const minAdapter = new MinimalAdapter();
+    assert.equal(minAdapter.isFallbackAdapter, false);
+    assert.equal(minAdapter.info.vendor, '');
+    assert.equal(minAdapter.info.subgroupMinSize, 0);
+});

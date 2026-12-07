@@ -4,7 +4,7 @@
 //! request's outcome lands or the request is given up. The tiles marked loading are kept in a
 //! set, so counting them reads that set instead of every tile.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::{
     coords::WorldTileCoords,
@@ -27,7 +27,7 @@ pub(crate) enum LoadState {
     Reloading,
     /// The last request brought its result.
     Loaded,
-    /// The last request failed for now and is retried later.
+    /// The last request failed temporarily and is scheduled for retry later.
     Errored,
 }
 
@@ -39,25 +39,50 @@ impl LoadState {
 
 /// A tile's load state per request family.
 #[derive(Debug, Default)]
-pub(crate) struct TileLoad([LoadState; 3]);
+pub(crate) struct TileLoad {
+    raster: LoadState,
+    dem: LoadState,
+    vector: LoadState,
+}
 impl TileComponent for TileLoad {}
 
 impl TileLoad {
+    fn slot(&self, kind: RequestKind) -> LoadState {
+        match kind {
+            RequestKind::Raster => self.raster,
+            RequestKind::Dem => self.dem,
+            RequestKind::Vector => self.vector,
+        }
+    }
+
+    fn slot_mut(&mut self, kind: RequestKind) -> &mut LoadState {
+        match kind {
+            RequestKind::Raster => &mut self.raster,
+            RequestKind::Dem => &mut self.dem,
+            RequestKind::Vector => &mut self.vector,
+        }
+    }
+
     /// The state of the family's request.
     pub(crate) fn state(&self, kind: RequestKind) -> LoadState {
-        self.0[kind.index()]
+        self.slot(kind)
     }
 
     /// Whether some family's request is in flight.
     pub(crate) fn is_loading(&self) -> bool {
-        self.0.iter().any(|state| state.is_loading())
+        [self.raster, self.dem, self.vector]
+            .into_iter()
+            .any(LoadState::is_loading)
     }
 }
 
 /// Tiles marked loading since they were last counted; a tile that settled or was evicted since
 /// leaves the set the next time it is pruned.
 #[derive(Debug, Default)]
-struct LoadingTiles(HashSet<WorldTileCoords>);
+struct LoadingTiles {
+    tiles: HashSet<WorldTileCoords>,
+    last_pruned_frame: u64,
+}
 
 /// Cumulative count of tile requests admitted across all families in this world.
 #[derive(Clone, Copy, Debug, Default)]
@@ -72,7 +97,7 @@ pub(crate) fn issued(world: &mut World, coords: WorldTileCoords, kind: RequestKi
         tile.insert(TileLoad::default());
     }
     if let Some(load) = world.tiles.query_mut::<&mut TileLoad>(coords) {
-        let state = &mut load.0[kind.index()];
+        let state = load.slot_mut(kind);
         *state = match *state {
             LoadState::Loaded | LoadState::Reloading => LoadState::Reloading,
             LoadState::Unloaded | LoadState::Loading | LoadState::Errored => LoadState::Loading,
@@ -82,7 +107,7 @@ pub(crate) fn issued(world: &mut World, coords: WorldTileCoords, kind: RequestKi
     world
         .resources
         .get_or_init_mut::<LoadingTiles>()
-        .0
+        .tiles
         .insert(coords);
     let total = world.resources.get_or_init_mut::<TotalRequestsIssued>();
     total.0 = total.0.saturating_add(1);
@@ -117,7 +142,7 @@ pub(crate) fn abandoned(world: &mut World, coords: WorldTileCoords, kind: Reques
 
 fn set(world: &mut World, coords: WorldTileCoords, kind: RequestKind, state: LoadState) {
     if let Some(load) = world.tiles.query_mut::<&mut TileLoad>(coords) {
-        load.0[kind.index()] = state;
+        *load.slot_mut(kind) = state;
     }
 }
 
@@ -132,7 +157,7 @@ pub(crate) fn is_loading(tiles: &Tiles, coords: WorldTileCoords) -> bool {
 pub(crate) fn loading_count(world: &World) -> usize {
     world.resources.get::<LoadingTiles>().map_or(0, |loading| {
         loading
-            .0
+            .tiles
             .iter()
             .filter(|coords| is_loading(&world.tiles, **coords))
             .count()
@@ -149,18 +174,23 @@ pub(crate) fn total_issued(world: &World) -> u64 {
 
 /// Drops the tiles that settled or were evicted since they were marked loading.
 fn prune(world: &mut World) {
+    let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
     let Some(loading) = world.resources.get::<LoadingTiles>() else {
         return;
     };
+    if host_frame > 0 && loading.last_pruned_frame == host_frame {
+        return;
+    }
     let settled: Vec<_> = loading
-        .0
+        .tiles
         .iter()
         .filter(|coords| !is_loading(&world.tiles, **coords))
         .copied()
         .collect();
     if let Some(loading) = world.resources.get_mut::<LoadingTiles>() {
+        loading.last_pruned_frame = host_frame;
         for coords in settled {
-            loading.0.remove(&coords);
+            loading.tiles.remove(&coords);
         }
     }
 }

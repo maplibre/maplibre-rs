@@ -2,19 +2,67 @@ import * as maplibre from "../wasm/maplibre";
 import {initializeWasm} from "../wasm-instance.mjs";
 import {ensureWebGpuCompatibility} from "../webgpu-compat.mjs";
 
-type InitMessage = {
-    type: "init"
-    id: number
+type PreinitMessage = {
+    type: "preinit"
     module: WebAssembly.Module
+    memory?: WebAssembly.Memory
     canvas: OffscreenCanvas
     width: number
     height: number
     scaleFactor: number
     ports: MessagePort[]
+    eagerWorkerCount?: number
+}
+
+type FinishInitMessage = {
+    type: "finish_init"
+    id: number
+    styleJson?: string
+}
+
+type PreinitDeferredMessage = {
+    type: "preinit_deferred"
+    id: number
+    module: WebAssembly.Module
+    memory?: WebAssembly.Memory
+    canvas: OffscreenCanvas
+    width: number
+    height: number
+    scaleFactor: number
+    ports: MessagePort[]
+    eagerWorkerCount?: number
+}
+
+type StyleReadyMessage = {
+    type: "style_ready"
+    styleJson?: string
+}
+
+type StyleErrorMessage = {
+    type: "style_error"
+    error: string
+}
+
+type InitMessage = {
+    type: "init"
+    id: number
+    module: WebAssembly.Module
+    memory?: WebAssembly.Memory
+    canvas: OffscreenCanvas
+    width: number
+    height: number
+    scaleFactor: number
+    ports: MessagePort[]
+    eagerWorkerCount?: number
     styleJson?: string
 }
 
 type RenderWorkerMessage =
+    | PreinitMessage
+    | FinishInitMessage
+    | PreinitDeferredMessage
+    | StyleReadyMessage
+    | StyleErrorMessage
     | InitMessage
     | { type: "resize", width: number, height: number, scaleFactor: number }
     | { type: "pmove", x: number, y: number }
@@ -28,38 +76,158 @@ type RenderWorkerMessage =
     | { type: "destroy" }
 
 if (!WEBGL) {
-    ensureWebGpuCompatibility(self);
+    ensureWebGpuCompatibility(self, {sharedMemory: MULTITHREADED, traceGpuCalls: false});
 }
 
 let runner: any = null;
 let controller: any = null;
 let ready: Promise<void> | null = null;
+let preinitPromise: Promise<any> | null = null;
+let activeWasmMemory: WebAssembly.Memory | undefined;
+let dormantPorts: Array<MessagePort | null> = [];
+let destroyed = false;
+let pendingStyleDeferred: {
+    resolve: (styleJson?: string) => void
+    reject: (reason: unknown) => void
+    settled: boolean
+} | null = null;
 
 const postReply = (id: number, ok: boolean, value: unknown) => {
     postMessage(ok ? {type: "rpc_ok", id, result: value} : {type: "rpc_err", id, error: String(value)});
 };
 
-if (!WEBGL) {
+const instantiateAndStartPorts = async (
+    module: WebAssembly.Module,
+    ports: MessagePort[],
+    eagerCount: number,
+    memory?: WebAssembly.Memory,
+) => {
+    const wasm = await initializeWasm(module, memory, true);
+    activeWasmMemory = memory ?? wasm.memory;
+    if (MULTITHREADED && !memory) {
+        for (let i = 0; i < eagerCount && i < ports.length; i++) {
+            ports[i].postMessage({type: "wasm_init", module, memory: activeWasmMemory});
+        }
+    }
+};
+
+const createPortAcquirer = (
+    module: WebAssembly.Module,
+    ports: Array<MessagePort | null>,
+    eagerWorkerCount: number | undefined,
+    hasSharedMemory: boolean,
+) => {
+    let nextPort = 0;
+    const eagerCount = MULTITHREADED
+        ? Math.min(eagerWorkerCount ?? ports.length, ports.length)
+        : ports.length;
+    dormantPorts = ports.slice();
+    return () => {
+        const idx = nextPort++;
+        if (idx >= ports.length) return undefined;
+        const port = ports[idx];
+        ports[idx] = null;
+        dormantPorts[idx] = null;
+        if (port && MULTITHREADED && idx >= eagerCount) {
+            postMessage({type: "spawn_mt_worker", slot: idx});
+            if (!hasSharedMemory && activeWasmMemory) {
+                port.postMessage({type: "wasm_init", module, memory: activeWasmMemory});
+            }
+        }
+        return port ?? undefined;
+    };
+};
+
 onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
     const msg = event.data;
     if (!msg) return;
 
-    if (msg.type === "init") {
-        const initPromise = (async () => {
-            const wasm = await initializeWasm(msg.module, undefined);
-            if (MULTITHREADED) {
-                for (const port of msg.ports) {
-                    port.postMessage({type: "wasm_init", module: msg.module, memory: wasm.memory});
-                }
+    if (msg.type === "destroy") {
+        destroyed = true;
+        if (pendingStyleDeferred && !pendingStyleDeferred.settled) {
+            pendingStyleDeferred.settled = true;
+            pendingStyleDeferred.reject(new Error("Offscreen map destroyed"));
+        }
+        pendingStyleDeferred = null;
+        if (preinitPromise) {
+            const stalePreinit = preinitPromise;
+            preinitPromise = null;
+            try {
+                const pre = await stalePreinit;
+                pre?.free?.();
+            } catch {
+                // Ignore preinit errors during teardown.
             }
-            let nextPort = 0;
-            runner = await (maplibre as any).run_maplibre_offscreen(
-                msg.canvas,
-                msg.width,
-                msg.height,
-                msg.scaleFactor,
-                () => msg.ports[nextPort++],
-                msg.styleJson,
+        }
+        if (ready) {
+            try {
+                await ready;
+            } catch {
+                // Ignore init errors during teardown.
+            }
+        }
+        for (const port of dormantPorts.splice(0)) {
+            port?.close();
+        }
+        if (controller) {
+            controller.setArenaCameraListener?.(null);
+            controller.setArenaTelemetryListener?.(null);
+            controller.free?.();
+            controller = null;
+        }
+        if (runner) {
+            runner.destroy?.();
+            runner.free?.();
+            runner = null;
+        }
+        activeWasmMemory = undefined;
+        postMessage({type: "destroyed"});
+        return;
+    }
+
+    if (destroyed) return;
+
+    if (msg.type === "style_ready") {
+        if (pendingStyleDeferred && !pendingStyleDeferred.settled) {
+            pendingStyleDeferred.settled = true;
+            pendingStyleDeferred.resolve(msg.styleJson);
+        }
+        pendingStyleDeferred = null;
+        return;
+    }
+
+    if (msg.type === "style_error") {
+        if (pendingStyleDeferred && !pendingStyleDeferred.settled) {
+            pendingStyleDeferred.settled = true;
+            pendingStyleDeferred.reject(new Error(msg.error));
+        }
+        pendingStyleDeferred = null;
+        return;
+    }
+
+    if (msg.type === "preinit_deferred") {
+        let resolveStyle: (styleJson?: string) => void = () => {};
+        let rejectStyle: (reason: unknown) => void = () => {};
+        const stylePromise = new Promise<string | undefined>((resolve, reject) => {
+            resolveStyle = resolve;
+            rejectStyle = reject;
+        });
+        pendingStyleDeferred = {resolve: resolveStyle, reject: rejectStyle, settled: false};
+        const {id, module, memory, canvas, width, height, scaleFactor, ports, eagerWorkerCount} = msg;
+        const hasSharedMemory = Boolean(memory);
+        const initPromise = (async () => {
+            const eagerCount = MULTITHREADED
+                ? Math.min(eagerWorkerCount ?? ports.length, ports.length)
+                : ports.length;
+            await instantiateAndStartPorts(module, ports, eagerCount, memory);
+            const acquirePort = createPortAcquirer(module, ports, eagerWorkerCount, hasSharedMemory);
+            runner = await (maplibre as any).run_maplibre_offscreen_deferred(
+                canvas,
+                width,
+                height,
+                scaleFactor,
+                acquirePort,
+                stylePromise,
             );
             controller = runner.controller();
         })();
@@ -67,10 +235,85 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
         try {
             await initPromise;
             ready = null;
-            postReply(msg.id, true, undefined);
+            if (!destroyed) postReply(id, true, undefined);
         } catch (err) {
             ready = null;
-            postReply(msg.id, false, err);
+            if (!destroyed) postReply(id, false, err);
+        }
+        return;
+    }
+
+    if (msg.type === "preinit") {
+        const {module, memory, canvas, width, height, scaleFactor, ports, eagerWorkerCount} = msg;
+        const hasSharedMemory = Boolean(memory);
+        preinitPromise = (async () => {
+            const eagerCount = MULTITHREADED
+                ? Math.min(eagerWorkerCount ?? ports.length, ports.length)
+                : ports.length;
+            await instantiateAndStartPorts(module, ports, eagerCount, memory);
+            const acquirePort = createPortAcquirer(module, ports, eagerWorkerCount, hasSharedMemory);
+            return (maplibre as any).preinit_maplibre_offscreen(
+                canvas,
+                width,
+                height,
+                scaleFactor,
+                acquirePort,
+            );
+        })();
+        preinitPromise.catch(() => {});
+        return;
+    }
+
+    if (msg.type === "finish_init") {
+        const initPromise = (async () => {
+            const activePreinit = preinitPromise;
+            preinitPromise = null;
+            if (!activePreinit) {
+                throw new Error("Missing preinit state for finish_init");
+            }
+            const pre = await activePreinit;
+            runner = await (maplibre as any).finish_maplibre_offscreen(pre, msg.styleJson);
+            controller = runner.controller();
+        })();
+        ready = initPromise;
+        try {
+            await initPromise;
+            ready = null;
+            if (!destroyed) postReply(msg.id, true, undefined);
+        } catch (err) {
+            ready = null;
+            if (!destroyed) postReply(msg.id, false, err);
+        }
+        return;
+    }
+
+    if (msg.type === "init") {
+        const {id, module, memory, canvas, width, height, scaleFactor, ports, eagerWorkerCount, styleJson} = msg;
+        const hasSharedMemory = Boolean(memory);
+        const initPromise = (async () => {
+            const eagerCount = MULTITHREADED
+                ? Math.min(eagerWorkerCount ?? ports.length, ports.length)
+                : ports.length;
+            await instantiateAndStartPorts(module, ports, eagerCount, memory);
+            const acquirePort = createPortAcquirer(module, ports, eagerWorkerCount, hasSharedMemory);
+            runner = await (maplibre as any).run_maplibre_offscreen(
+                canvas,
+                width,
+                height,
+                scaleFactor,
+                acquirePort,
+                styleJson,
+            );
+            controller = runner.controller();
+        })();
+        ready = initPromise;
+        try {
+            await initPromise;
+            ready = null;
+            if (!destroyed) postReply(id, true, undefined);
+        } catch (err) {
+            ready = null;
+            if (!destroyed) postReply(id, false, err);
         }
         return;
     }
@@ -85,7 +328,7 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
             return;
         }
     }
-    if (!runner || !controller) {
+    if (!runner || !controller || destroyed) {
         if (msg.type === "rpc") {
             postReply(msg.id, false, "Offscreen map is closed");
         }
@@ -127,11 +370,6 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
                 }
             }
             break;
-        case "destroy":
-            runner.destroy();
-            runner = null;
-            controller = null;
-            break;
         case "rpc": {
             try {
                 const fn = controller[msg.method];
@@ -148,4 +386,3 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
         }
     }
 };
-}

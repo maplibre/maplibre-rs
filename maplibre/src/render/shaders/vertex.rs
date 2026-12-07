@@ -129,20 +129,41 @@ pub struct SDFShaderFeatureMetadata {
     pub halo: [u8; 4],
 }
 
+/// Placement style and animation parameters packed into [`SDFShaderFeatureMetadata`].
+#[derive(Clone, Copy, Debug)]
+pub struct SymbolPlacementMetadata {
+    /// Final target opacity in `[0, 1]`.
+    pub target_opacity: f32,
+    /// Ground elevation in metres.
+    pub elevation: f32,
+    /// Fade-in start opacity in `[0, 1]`.
+    pub start_opacity: f32,
+    /// Fade-in start timestamp in milliseconds.
+    pub start_time_ms: f32,
+    /// Screen/anchor shift `[dx, dy]`.
+    pub shift: [f32; 2],
+    /// Primary fill or text RGBA color.
+    pub color: [f32; 4],
+    /// Halo RGBA color.
+    pub halo: [f32; 4],
+    /// Packed `[text_size, halo_width, halo_blur, style_opacity]`.
+    pub params: [f32; 4],
+}
+
 impl SDFShaderFeatureMetadata {
     /// Packs placement visibility, fade ramp, anchor shift, and paint style into 32 bytes.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_placement(
-        target_opacity: f32,
-        elevation: f32,
-        start_opacity: f32,
-        start_time_ms: f32,
-        shift: [f32; 2],
-        color: [f32; 4],
-        halo: [f32; 4],
-        params: [f32; 4],
-    ) -> Self {
+    pub fn from_placement(spec: SymbolPlacementMetadata) -> Self {
+        let SymbolPlacementMetadata {
+            target_opacity,
+            elevation,
+            start_opacity,
+            start_time_ms,
+            shift,
+            color,
+            halo,
+            params,
+        } = spec;
         let u8_norm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
         let target_u8 = u8_norm(target_opacity);
         let start_u8 = u8_norm(start_opacity);
@@ -152,7 +173,7 @@ impl SDFShaderFeatureMetadata {
         let halo_b_q4 = (params[2].max(0.0) * 16.0).round().min(255.0) as u32;
         let elev_i20 = (elevation * 16.0).round().clamp(-524_288.0, 524_287.0) as i32;
         let elev_bits = (elev_i20 as u32) & 0x000f_ffff;
-        let start_ticks = (start_time_ms.max(0.0) * 0.25).round().min(524_287.0) as u32;
+        let start_ticks = (start_time_ms.max(0.0) * 0.25).floor().min(524_287.0) as u32;
         Self {
             packed: [
                 elev_bits | (halo_w_q4 << 20) | (((start_ticks >> 16) & 0x7) << 29),
@@ -206,6 +227,16 @@ impl SDFShaderFeatureMetadata {
     pub fn set_target_opacity(&mut self, opacity: f32) {
         let u = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
         self.packed[3] = (self.packed[3] & !0xff) | u;
+    }
+
+    /// Settles a finished fade at clock origin (`start = target`, `start_time_ms = 0`) when the
+    /// CPU fade clock rebases back to zero so existing GPU quads do not regress.
+    #[inline]
+    pub fn rebase_settled_fade_to_zero(&mut self) {
+        let target_u8 = self.packed[3] & 0xff;
+        self.packed[3] = (self.packed[3] & !0xff00) | (target_u8 << 8);
+        self.packed[0] &= 0x1fff_ffff;
+        self.packed[2] &= 0x0000_ffff;
     }
 
     /// Whether this vertex carries an along-line glyph pose (`true`) rather than an anchor shift.

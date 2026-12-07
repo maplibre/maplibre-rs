@@ -7,7 +7,7 @@ jobs:
   run-benchmarks:
     name: Benchmark
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,9 +38,9 @@ jobs:
           HEAD_SHA="$(git rev-parse HEAD)"
           git fetch origin "$BASE_REF" --depth=1
           git checkout --detach FETCH_HEAD
-          cargo bench -p benchmarks --target x86_64-unknown-linux-gnu -- $CRITERION_ARGS --save-baseline base
+          cargo bench -p benchmarks --benches --target x86_64-unknown-linux-gnu -- $CRITERION_ARGS --save-baseline base
           git checkout --detach "$HEAD_SHA"
-          cargo bench -p benchmarks --target x86_64-unknown-linux-gnu -- $CRITERION_ARGS --baseline base
+          cargo bench -p benchmarks --benches --target x86_64-unknown-linux-gnu -- $CRITERION_ARGS --baseline base
           critcmp base new | tee benchmark-comparison.txt
           {
             echo "## Criterion Benchmark Comparison (\`base\` vs \`HEAD\`)"
@@ -62,5 +62,5 @@ jobs:
         env:
           WGPU_BACKEND: vulkan
         run: |
-          cargo bench -p benchmarks --target x86_64-unknown-linux-gnu -- \
+          cargo bench -p benchmarks --benches --target x86_64-unknown-linux-gnu -- \
             --warm-up-time 1 --measurement-time 2 --sample-size 10

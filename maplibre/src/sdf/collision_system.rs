@@ -6,23 +6,20 @@ use controller::{PlacementController, PlacementTriggers};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 use signatures::obstructed_grid;
-use signatures::{
-    content_signature, has_symbol_depth_occluders, terrain_signature, visible_layers, VisibleLayer,
-};
+use signatures::visible_layers;
 
+use super::collision_grid::CollisionGrid;
 #[cfg(test)]
 use super::placement::canonical_tile;
 use crate::{
     context::MapContext,
     coords::WorldTileCoords,
-    render::{
-        eventually::{Eventually, Eventually::Initialized},
-        projection::projection_data_for_view,
-    },
+    render::{eventually::Eventually, projection::projection_data_for_view},
     sdf::SymbolBufferPool,
     tcs::system::{System, SystemError, SystemResult},
 };
 
+mod active;
 mod controller;
 mod draw_sort;
 mod family;
@@ -31,9 +28,12 @@ mod repeat_spacing;
 mod rules;
 mod signatures;
 mod sliced;
+mod sync;
 mod temporal;
 mod upload_diff;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod proptests;
 #[cfg(test)]
 mod tests;
 
@@ -59,8 +59,13 @@ pub struct CollisionSystem {
     draw_sort: draw_sort::DrawSort,
     /// Persistent scratch set of currently visible covering tile coordinates.
     seen: FxHashSet<WorldTileCoords>,
+    sig_cache: signatures::SignatureCache,
+    grid_cache: CollisionGrid,
     /// Revision of the host's label obstacles the last placement kept clear.
     obstacles: u64,
+    initial_boot_loading: bool,
+    initial_boot_finished: bool,
+    initial_boot_started_at: Option<std::time::Duration>,
 }
 
 /// World-level counter recording how many times [`CollisionSystem`] has executed.
@@ -80,64 +85,18 @@ impl CollisionSystem {
     pub fn runs(&self) -> u32 {
         self.runs
     }
-}
 
-impl System for CollisionSystem {
-    fn name(&self) -> Cow<'static, str> {
-        "sdf_collision_system".into()
-    }
-
-    fn run(
+    fn build_triggers(
         &mut self,
-        MapContext {
-            world,
-            style,
-            view_state,
-            renderer,
-            ..
-        }: &mut MapContext,
-    ) -> SystemResult {
-        if renderer.settings.symbol_pools.is_empty() {
-            return Ok(());
-        }
-        let config = world
-            .resources
-            .get::<PlacementConfig>()
-            .copied()
-            .unwrap_or_default();
-        if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
-            sync_symbol_depth_fade(
-                world,
-                &renderer.queue,
-                &renderer.render_graph,
-                &self.history,
-            );
-            self.prune_inactive_symbol_draws(world);
-            return Ok(());
-        }
-
-        let now = world
-            .resources
-            .get::<crate::render::frame_input::FrameInput>()
-            .map_or(std::time::Duration::ZERO, |input| input.timestamp);
-        self.history.set_fade_duration(config.fade_duration);
-        self.history.advance_clock(now);
-
-        self.runs = self.runs.wrapping_add(1);
-        let stats = world.resources.get_or_init_mut::<CollisionStats>();
-        stats.runs = stats.runs.wrapping_add(1);
-
-        self.seen.clear();
-        if let Some(covering) = world.resources.get::<super::covering::SymbolCovering>() {
-            self.seen.extend(covering.tiles.iter().copied());
-        }
-        let zoom = view_state.style_zoom().value();
-        let mut layers = visible_layers(world, style, zoom, &self.seen);
-
-        let content_sig = content_signature(world, &layers);
-        let terrain_sig = terrain_signature(world);
-        let external_view = view_state.has_external_view();
-        let view = (view_state.view_projection().0, view_state.viewport_size());
+        ctx: &MapContext,
+        content_sig: u64,
+        terrain_sig: u64,
+    ) -> (PlacementTriggers, ViewSignature, bool, u64) {
+        let external_view = ctx.view_state.has_external_view();
+        let view = (
+            ctx.view_state.view_projection().0,
+            ctx.view_state.viewport_size(),
+        );
         let view_valid = AsRef::<[[f64; 4]; 4]>::as_ref(&view.0)
             .iter()
             .flatten()
@@ -152,8 +111,8 @@ impl System for CollisionSystem {
         if view_valid {
             self.last_frame_view = Some(view);
         }
-
-        let obstacles = world
+        let obstacles = ctx
+            .world
             .resources
             .get::<super::obstacles::LabelObstacles>()
             .map_or(0, super::obstacles::LabelObstacles::revision);
@@ -167,248 +126,368 @@ impl System for CollisionSystem {
                 || self.last_external_view != Some(external_view),
             obstructed: obstacles != self.obstacles,
         };
+        (triggers, view, view_valid, obstacles)
+    }
 
-        let earlier_stage_spent = world
+    fn maybe_sort_bearing(
+        &mut self,
+        ctx: &mut MapContext,
+        zoom: f64,
+        moving_this_frame: bool,
+        caller_immediate: bool,
+    ) -> bool {
+        let bearing = ctx.view_state.camera().get_bearing().0;
+        if moving_this_frame || !self.draw_sort.might_need_sort(bearing) {
+            return false;
+        }
+        let layers = visible_layers(&ctx.world, &ctx.style, zoom, &self.seen);
+        let pre_sort_budget = (!caller_immediate && self.controller.last_dt_non_zero())
+            .then_some((std::time::Duration::from_micros(400), 3));
+        if self
+            .draw_sort
+            .needs_bearing_sort(&ctx.world, (bearing, zoom), &layers)
+        {
+            self.draw_sort.follow_bearing(
+                &ctx.world,
+                &ctx.renderer.queue,
+                (bearing, zoom),
+                &layers,
+                pre_sort_budget,
+            )
+        } else {
+            false
+        }
+    }
+
+    fn run_skipped_or_deferred(
+        &mut self,
+        ctx: &mut MapContext,
+        now: std::time::Duration,
+        in_flight: usize,
+        sort_pending: bool,
+    ) {
+        self.history.touch_active_states(now);
+        active::sync_and_prune(
+            &mut ctx.world,
+            &ctx.renderer,
+            &self.history,
+            &self.uploaded,
+            ctx.view_state.camera().get_pitch().0,
+        );
+        if self.history.is_fading() || self.controller.is_pending() || sort_pending {
+            crate::render::frame_signals::keep_animating(&mut ctx.world);
+        } else if self.initial_boot_loading
+            && active::can_finish_initial_boot(&ctx.world, in_flight)
+        {
+            self.initial_boot_finished = true;
+            self.initial_boot_loading = false;
+        }
+    }
+
+    fn try_short_circuit_boot_loading(
+        &mut self,
+        ctx: &mut MapContext,
+        now: std::time::Duration,
+        in_flight: usize,
+        triggers: &PlacementTriggers,
+    ) -> bool {
+        if !(self.initial_boot_loading
+            && in_flight > 0
+            && !triggers.moving_this_frame
+            && !triggers.obstructed
+            && self.initial_boot_started_at.is_some_and(|start| {
+                now.saturating_sub(start) < std::time::Duration::from_millis(250)
+            }))
+        {
+            return false;
+        }
+        self.controller.advance_clock(now);
+        active::sync_and_prune(
+            &mut ctx.world,
+            &ctx.renderer,
+            &self.history,
+            &self.uploaded,
+            ctx.view_state.camera().get_pitch().0,
+        );
+        true
+    }
+
+    fn try_step_active_epoch(
+        &mut self,
+        ctx: &mut MapContext,
+        triggers: &PlacementTriggers,
+        (zoom, now, in_flight): (f64, std::time::Duration, usize),
+        (caller_immediate, view_valid, earlier_stage_spent): (bool, bool, std::time::Duration),
+    ) -> Option<SystemResult> {
+        self.active_epoch.as_ref()?;
+        let env = active::ActiveStepEnv {
+            triggers,
+            zoom,
+            now,
+            in_flight,
+            moving_this_frame: triggers.moving_this_frame,
+            caller_immediate,
+            view_valid,
+            fade_zero: caller_immediate,
+            earlier_stage_spent,
+        };
+        active::handle_aborted_or_deferred_active_epoch(self, ctx, &env)
+    }
+
+    fn run_placement_step(
+        &mut self,
+        ctx: &mut MapContext,
+        config: PlacementConfig,
+        caller_immediate: bool,
+    ) -> SystemResult {
+        let now = ctx
+            .world
+            .resources
+            .get::<crate::render::frame_input::FrameInput>()
+            .map_or(std::time::Duration::ZERO, |input| input.timestamp);
+        let in_flight = prepare_boot_and_clock(self, ctx, now, caller_immediate);
+        let zoom = ctx.view_state.style_zoom().value();
+        let (content_sig, terrain_sig) =
+            active::resolve_signatures(self, &ctx.world, &ctx.style, zoom);
+        let (triggers, view, view_valid, obstacles) =
+            self.build_triggers(ctx, content_sig, terrain_sig);
+
+        let earlier_stage_spent = ctx
+            .world
             .resources
             .get::<crate::tcs::system::timings::FrameTimings>()
             .map_or(
                 std::time::Duration::ZERO,
                 crate::tcs::system::timings::FrameTimings::elapsed_this_frame,
             );
-        if self.active_epoch.is_some() {
-            if triggers.obstructed || config.fade_duration.is_zero() || !view_valid {
-                if let Some(epoch) = self.active_epoch.take() {
-                    epoch.abort(&mut self.scratch);
-                }
-            } else {
-                self.controller.advance_clock(now);
-                self.controller.note_background_dirty(zoom, triggers);
-                let Some(mut epoch) = self.active_epoch.take() else {
-                    return Ok(());
-                };
-                if triggers.new_content || triggers.environment_changed {
-                    epoch.saw_background_change = true;
-                }
-                // If earlier upload/drape stages already spent >2 ms while the camera is actively
-                // moving, defer this symbol collision slice to the next frame to prevent combined
-                // upload + placement spikes.
-                if moving_this_frame
-                    && !config.fade_duration.is_zero()
-                    && earlier_stage_spent > std::time::Duration::from_micros(2_000)
-                {
-                    self.active_epoch = Some(epoch);
-                    sync_symbol_depth_fade(
-                        world,
-                        &renderer.queue,
-                        &renderer.render_graph,
-                        &self.history,
-                    );
-                    self.prune_inactive_symbol_draws(world);
-                    crate::render::frame_signals::keep_animating(world);
-                    return Ok(());
-                }
-                if epoch.step(
-                    world,
-                    style,
-                    &renderer.queue,
-                    &mut self.history,
-                    &mut self.uploaded,
-                    &mut self.scratch,
-                    true,
-                    moving_this_frame,
-                ) {
-                    let followup =
-                        self.history.repeats.yielded_to_previous() || epoch.saw_background_change;
-                    self.controller
-                        .record_commit(epoch.zoom, epoch.has_symbols, followup);
-                    if !moving_this_frame
-                        && self.draw_sort.needs_bearing_sort(
-                            world,
-                            (view_state.camera().get_bearing().0, zoom),
-                            &layers,
-                        )
-                    {
-                        self.draw_sort.follow_bearing(
-                            world,
-                            &renderer.queue,
-                            (view_state.camera().get_bearing().0, zoom),
-                            &layers,
-                        );
-                    }
-                    world.resources.insert(epoch.take_placed());
-                    world
-                        .resources
-                        .insert(super::query::PlacementBearing(epoch.bearing));
-                } else {
-                    self.active_epoch = Some(epoch);
-                }
-                sync_symbol_depth_fade(
-                    world,
-                    &renderer.queue,
-                    &renderer.render_graph,
-                    &self.history,
-                );
-                self.prune_inactive_symbol_draws(world);
-                if self.active_epoch.is_some()
-                    || self.history.is_fading()
-                    || self.controller.is_pending()
-                {
-                    crate::render::frame_signals::keep_animating(world);
-                }
-                return Ok(());
-            }
+        if let Some(res) = self.try_step_active_epoch(
+            ctx,
+            &triggers,
+            (zoom, now, in_flight),
+            (caller_immediate, view_valid, earlier_stage_spent),
+        ) {
+            return res;
         }
-
-        let bearing = view_state.camera().get_bearing().0;
-        if !moving_this_frame
-            && self
-                .draw_sort
-                .needs_bearing_sort(world, (bearing, zoom), &layers)
-        {
-            self.draw_sort
-                .follow_bearing(world, &renderer.queue, (bearing, zoom), &layers);
-        }
-
-        if !self.controller.should_place(now, zoom, config, triggers)
-            || (moving_this_frame
-                && !config.fade_duration.is_zero()
-                && earlier_stage_spent > std::time::Duration::from_micros(2_200)
-                && self.controller.defer_for_frame_budget(triggers))
-        {
-            sync_symbol_depth_fade(
-                world,
-                &renderer.queue,
-                &renderer.render_graph,
-                &self.history,
-            );
-            self.prune_inactive_symbol_draws(world);
-            if self.history.is_fading() || self.controller.is_pending() {
-                crate::render::frame_signals::keep_animating(world);
-            }
+        if self.try_short_circuit_boot_loading(ctx, now, in_flight, &triggers) {
             return Ok(());
         }
 
-        self.obstacles = obstacles;
-        if view_valid {
-            self.placed_view = Some(view);
+        let mut sort_pending =
+            self.maybe_sort_bearing(ctx, zoom, triggers.moving_this_frame, caller_immediate);
+        let controller_wants = self.controller.should_place(now, zoom, config, triggers);
+        let boot_final_settle = self.initial_boot_loading
+            && in_flight == 0
+            && (triggers.new_content
+                || self.controller.is_pending()
+                || !self.controller.is_initialized());
+        if !(controller_wants || boot_final_settle)
+            || (triggers.moving_this_frame
+                && !caller_immediate
+                && !self.initial_boot_loading
+                && earlier_stage_spent > std::time::Duration::from_micros(2_200)
+                && self.controller.defer_for_frame_budget(triggers))
+        {
+            self.run_skipped_or_deferred(ctx, now, in_flight, sort_pending);
+            return Ok(());
         }
-        self.last_content_signature = Some(content_sig);
-        self.last_terrain_signature = Some(terrain_sig);
-        self.last_external_view = Some(external_view);
 
-        let use_slicing = self.controller.is_initialized()
-            && self.controller.last_dt_non_zero()
-            && !config.fade_duration.is_zero()
-            && !triggers.obstructed;
-        if !moving_this_frame || !use_slicing {
-            self.draw_sort
-                .follow_bearing(world, &renderer.queue, (bearing, zoom), &layers);
+        start_new_epoch(
+            self,
+            ctx,
+            EpochStartParams {
+                view,
+                view_valid,
+                obstacles,
+                content_sig,
+                terrain_sig,
+                triggers,
+                zoom,
+                now,
+                in_flight,
+                caller_immediate,
+                boot_final_settle,
+                fade_duration: config.fade_duration,
+                sort_pending: &mut sort_pending,
+            },
+        )
+    }
+}
+
+impl System for CollisionSystem {
+    fn name(&self) -> Cow<'static, str> {
+        "sdf_collision_system".into()
+    }
+
+    fn run(&mut self, ctx: &mut MapContext) -> SystemResult {
+        if ctx.renderer.settings.symbol_pools.is_empty() {
+            return Ok(());
         }
-        layers.sort_by_key(|(index, layer, _)| {
-            (
-                std::cmp::Reverse(*index),
-                std::cmp::Reverse(u8::from(layer.coords.z)),
-                layer.coords.x,
-                layer.coords.y,
-            )
-        });
-        let projection = projection_data_for_view(style, view_state).map_err(|error| {
-            tracing::error!(%error, "symbol projection failed");
-            SystemError::Setup
-        })?;
-        let has_symbols = !layers.is_empty();
-        self.history.begin_with_duration(now, config.fade_duration);
-        self.uploaded.retain(|(coords, _), cached| {
-            let keep = self.seen.contains(coords);
-            if !keep {
-                self.scratch.recycle(std::mem::take(&mut cached.vertices));
-            }
-            keep
-        });
-        let mut epoch = sliced::ActiveEpoch::begin(world, style, view_state, projection, layers);
-        if epoch.step(
-            world,
-            style,
-            &renderer.queue,
-            &mut self.history,
-            &mut self.uploaded,
-            &mut self.scratch,
-            use_slicing,
-            moving_this_frame,
-        ) {
-            let followup_needed = self.history.repeats.yielded_to_previous();
-            self.controller
-                .record_commit(zoom, has_symbols, followup_needed);
-            world.resources.insert(epoch.take_placed());
-            world
-                .resources
-                .insert(super::query::PlacementBearing(bearing));
-        } else {
-            self.active_epoch = Some(epoch);
+        if !super::style_has_symbol_layers(&ctx.style)
+            && super::symbol_pool_empty(&ctx.world)
+            && self.uploaded.is_empty()
+            && self.active_epoch.is_none()
+            && !self.history.is_fading()
+        {
+            return Ok(());
         }
-        sync_symbol_depth_fade(
-            world,
-            &renderer.queue,
-            &renderer.render_graph,
-            &self.history,
+        let config = ctx
+            .world
+            .resources
+            .get::<PlacementConfig>()
+            .copied()
+            .unwrap_or_default();
+        let caller_immediate = config.fade_duration.is_zero();
+        if crate::render::eye_covering::EyeInFrame::reuses_content(&ctx.world) {
+            active::sync_and_prune(
+                &mut ctx.world,
+                &ctx.renderer,
+                &self.history,
+                &self.uploaded,
+                ctx.view_state.camera().get_pitch().0,
+            );
+            return Ok(());
+        }
+        self.run_placement_step(ctx, config, caller_immediate)
+    }
+}
+
+struct EpochStartParams<'a> {
+    view: ViewSignature,
+    view_valid: bool,
+    obstacles: u64,
+    content_sig: u64,
+    terrain_sig: u64,
+    triggers: PlacementTriggers,
+    zoom: f64,
+    now: std::time::Duration,
+    in_flight: usize,
+    caller_immediate: bool,
+    boot_final_settle: bool,
+    fade_duration: std::time::Duration,
+    sort_pending: &'a mut bool,
+}
+
+fn prepare_boot_and_clock(
+    sys: &mut CollisionSystem,
+    ctx: &mut MapContext,
+    now: std::time::Duration,
+    caller_immediate: bool,
+) -> usize {
+    let total_requests = crate::io::tile_backpressure::total_tile_requests(&ctx.world);
+    let in_flight = crate::io::tile_backpressure::tiles_in_flight(&ctx.world);
+    if !caller_immediate && !sys.initial_boot_finished && total_requests > 0 {
+        sys.initial_boot_loading = true;
+        if !now.is_zero() {
+            sys.initial_boot_started_at.get_or_insert(now);
+        }
+    }
+    let effective_fade_duration = if sys.initial_boot_loading {
+        std::time::Duration::ZERO
+    } else {
+        ctx.world
+            .resources
+            .get::<PlacementConfig>()
+            .map_or(std::time::Duration::from_millis(160), |c| c.fade_duration)
+    };
+    sys.history.set_fade_duration(effective_fade_duration);
+    sys.history.advance_clock(now);
+    if sys.history.rebase_clock_if_idle() {
+        if let Some(Eventually::Initialized(pool)) =
+            ctx.world.resources.get::<Eventually<SymbolBufferPool>>()
+        {
+            upload_diff::rebase_uploaded_metadata(
+                pool,
+                &ctx.renderer.queue,
+                &mut sys.uploaded,
+                &mut sys.scratch,
+            );
+        }
+    }
+    sys.runs = sys.runs.wrapping_add(1);
+    let stats = ctx.world.resources.get_or_init_mut::<CollisionStats>();
+    stats.runs = stats.runs.wrapping_add(1);
+    sys.seen.clear();
+    if let Some(covering) = ctx.world.resources.get::<super::covering::SymbolCovering>() {
+        sys.seen.extend(covering.tiles.iter().copied());
+    }
+    in_flight
+}
+
+fn start_new_epoch(
+    sys: &mut CollisionSystem,
+    ctx: &mut MapContext,
+    params: EpochStartParams<'_>,
+) -> SystemResult {
+    sys.obstacles = params.obstacles;
+    if params.view_valid {
+        sys.placed_view = Some(params.view);
+    }
+    sys.last_content_signature = Some(params.content_sig);
+    sys.last_terrain_signature = Some(params.terrain_sig);
+    sys.last_external_view = Some(params.triggers.external_view);
+
+    let use_slicing = !params.caller_immediate
+        && !params.boot_final_settle
+        && sys.controller.last_dt_non_zero()
+        && !params.triggers.obstructed
+        && (sys.initial_boot_loading
+            || sys.controller.has_ever_placed()
+            || sys.controller.is_initialized());
+    let bearing = ctx.view_state.camera().get_bearing().0;
+    let mut layers = visible_layers(&ctx.world, &ctx.style, params.zoom, &sys.seen);
+    if !use_slicing && (params.triggers.moving_this_frame || *params.sort_pending) {
+        sys.draw_sort.follow_bearing(
+            &ctx.world,
+            &ctx.renderer.queue,
+            (bearing, params.zoom),
+            &layers,
+            None,
         );
-        self.prune_inactive_symbol_draws(world);
-        if self.active_epoch.is_some() || self.history.is_fading() || self.controller.is_pending() {
-            crate::render::frame_signals::keep_animating(world);
+        *params.sort_pending = false;
+    }
+    layers.sort_by_key(|(index, layer, _)| {
+        (
+            std::cmp::Reverse(*index),
+            std::cmp::Reverse(u8::from(layer.coords.z)),
+            layer.coords.x,
+            layer.coords.y,
+        )
+    });
+    let projection = projection_data_for_view(&ctx.style, &ctx.view_state).map_err(|error| {
+        tracing::error!(%error, "symbol projection failed");
+        SystemError::Setup
+    })?;
+    let effective_fade = if sys.initial_boot_loading {
+        std::time::Duration::ZERO
+    } else {
+        params.fade_duration
+    };
+    let has_symbols = !layers.is_empty();
+    sys.history.begin_with_duration(params.now, effective_fade);
+    sys.uploaded.retain(|(coords, _), cached| {
+        let keep = sys.seen.contains(coords);
+        if !keep {
+            sys.scratch.recycle(std::mem::take(&mut cached.quads));
         }
-        Ok(())
-    }
-}
-
-fn sync_symbol_depth_fade(
-    world: &mut crate::tcs::world::World,
-    queue: &crate::render::upload_queue::UploadQueue,
-    render_graph: &crate::render::graph::RenderGraph,
-    history: &temporal::PlacementHistory,
-) {
-    let time_ms = history.effective_shader_time_ms();
-    let duration_ms = history.fade_duration_ms();
-    let skip_depth_occlusion = !has_symbol_depth_occluders(world, render_graph);
-    if let Some(Initialized(depth)) = world
-        .resources
-        .get_mut::<Eventually<super::depth::SymbolDepth>>()
-    {
-        depth.write_fade_time(queue, time_ms, duration_ms, skip_depth_occlusion);
-    }
-}
-
-impl CollisionSystem {
-    fn prune_inactive_symbol_draws(&self, world: &mut crate::tcs::world::World) {
-        use crate::{
-            render::render_phase::{Draw, DrawState, RenderPhase, TranslucentItem},
-            sdf::render_commands::DrawSymbols,
-        };
-        let now_ms = self.history.effective_shader_time_ms();
-        let fade_duration_ms = self.history.fade_duration_ms();
-        let Some((phase, Initialized(pool))) = world.resources.query_mut::<(
-            &mut RenderPhase<TranslucentItem>,
-            &Eventually<SymbolBufferPool>,
-        )>() else {
-            return;
-        };
-        let symbol_draw: &dyn Draw<TranslucentItem> =
-            &DrawState::<TranslucentItem, DrawSymbols>::INSTANCE;
-        phase.retain(|item| {
-            if !std::ptr::addr_eq(item.draw_function, symbol_draw) {
-                return true;
-            }
-            let Some(entry) =
-                pool.index()
-                    .resolve_entry(item.tile.coords, item.style_layer, item.entry_slot)
-            else {
-                return false;
-            };
-            self.uploaded
-                .get(&(item.tile.coords, item.style_layer))
-                .is_some_and(|cached| {
-                    cached.allocation_id == entry.allocation_id()
-                        && cached.is_active_at(now_ms, fade_duration_ms)
-                })
-        });
-    }
+        keep
+    });
+    let grid = std::mem::take(&mut sys.grid_cache);
+    let epoch = sliced::ActiveEpoch::begin(
+        &ctx.world,
+        &ctx.style,
+        &ctx.view_state,
+        projection,
+        layers,
+        grid,
+    );
+    sys.grid_cache = active::finish_new_epoch(
+        sys,
+        ctx,
+        epoch,
+        (params.zoom, bearing, params.in_flight, *params.sort_pending),
+        has_symbols,
+        use_slicing,
+        params.triggers.moving_this_frame,
+    );
+    Ok(())
 }

@@ -6,8 +6,8 @@ use super::{
     BackgroundShader, CircleDynamicRadiusShader, CircleFeatureStrokeShader, CircleShader,
     FillExtrusionShader, FillPatternShader, FillShader, FlatTileMaskShader,
     GlobeBackgroundPatternShader, GlobeBackgroundShader, HeatmapCompositeShader,
-    HeatmapDensityShader, LineShader, RasterShader, Shader, ShaderTileMetadata, SkyShader,
-    SymbolShader, TerrainLineShader, TerrainShader, TileMaskShader,
+    HeatmapDensityShader, LineShader, PlainLineShader, RasterShader, Shader, ShaderTileMetadata,
+    SkyShader, StencilClearShader, SymbolShader, TerrainLineShader, TerrainShader, TileMaskShader,
 };
 
 /// A stage's WGSL and its entry point.
@@ -73,7 +73,22 @@ fn stages() -> Vec<Stage> {
             }),
         ),
         ("line", Box::new(LineShader { format })),
+        (
+            "plain line flat",
+            Box::new(PlainLineShader {
+                format,
+                globe: false,
+            }),
+        ),
+        (
+            "plain line globe",
+            Box::new(PlainLineShader {
+                format,
+                globe: true,
+            }),
+        ),
         ("terrain line", Box::new(TerrainLineShader { format })),
+        ("stencil clear", Box::new(StencilClearShader { format })),
         ("circle", Box::new(CircleShader { format })),
         (
             "circle feature stroke",
@@ -102,16 +117,71 @@ fn stages() -> Vec<Stage> {
         let fragment = shader.describe_fragment();
         stages.push((name, fragment.source.to_owned(), fragment.entry_point));
     }
+    let fill_shader = FillShader { format };
+    let flat_fill_v = fill_shader.describe_vertex_for_globe(false);
+    stages.push((
+        "fill flat",
+        flat_fill_v.source.to_owned(),
+        flat_fill_v.entry_point,
+    ));
+    let opaque_fill_f = fill_shader.describe_fragment_opaque();
+    stages.push((
+        "fill opaque",
+        opaque_fill_f.source.to_owned(),
+        opaque_fill_f.entry_point,
+    ));
+    let symbol_shader = SymbolShader { format };
+    let flat_symbol_v = symbol_shader.describe_vertex_for_globe(false);
+    stages.push((
+        "symbol flat",
+        flat_symbol_v.source.to_owned(),
+        flat_symbol_v.entry_point,
+    ));
+    let symbol_f = symbol_shader.describe_fragment();
+    stages.push((
+        "symbol flat",
+        symbol_f.source.to_owned(),
+        symbol_f.entry_point,
+    ));
     // Passes that build their pipelines without the trait.
     for (name, source) in [
-        ("depth copy", include_str!("depth_copy.vertex.wgsl")),
-        ("depth copy", include_str!("depth_copy.fragment.wgsl")),
         (
             "depth copy",
-            include_str!("depth_copy_multisampled.fragment.wgsl"),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/depth_copy.vertex.wgsl"
+            )),
         ),
-        ("mipmap", include_str!("mipmap.vertex.wgsl")),
-        ("mipmap", include_str!("mipmap.fragment.wgsl")),
+        (
+            "depth copy",
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/depth_copy.fragment.wgsl"
+            )),
+        ),
+        (
+            "depth copy",
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/depth_copy_multisampled.fragment.wgsl"
+            )),
+        ),
+        (
+            "mipmap",
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/mipmap.vertex.wgsl"
+            )),
+        ),
+        (
+            "mipmap",
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/mipmap.fragment.wgsl"
+            )),
+        ),
+
+
     ] {
         stages.push((name, source.to_owned(), ""));
     }
@@ -157,6 +227,96 @@ fn every_shader_translates_to_msl_and_spirv() {
 }
 
 #[test]
+fn every_webgl2_shader_translates_to_glsl_es300() {
+    let options = naga::back::glsl::Options {
+        version: naga::back::glsl::Version::Embedded {
+            version: 300,
+            is_webgl: true,
+        },
+        writer_flags: naga::back::glsl::WriterFlags::ADJUST_COORDINATE_SPACE,
+        ..naga::back::glsl::Options::default()
+    };
+    for (name, source, entry) in stages() {
+        // Compute/multisampled depth shaders are WebGPU/native-only; WebGL2 runs 1x MSAA.
+        if source.contains("texture_multisampled_2d")
+            || source.contains("texture_depth_multisampled_2d")
+            || source.contains("@compute")
+        {
+            continue;
+        }
+        let (module, info) = validated(name, &source);
+        for point in module
+            .entry_points
+            .iter()
+            .filter(|point| entry.is_empty() || point.name == entry)
+        {
+            let pipeline_options = naga::back::glsl::PipelineOptions {
+                shader_stage: point.stage,
+                entry_point: point.name.clone(),
+                multiview: None,
+            };
+            let mut glsl = String::new();
+            let mut writer = naga::back::glsl::Writer::new(
+                &mut glsl,
+                &module,
+                &info,
+                &options,
+                &pipeline_options,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .unwrap_or_else(|error| panic!("{name} ({}): GLSL ES 300 init {error:?}", point.name));
+            writer
+                .write()
+                .unwrap_or_else(|error| panic!("{name} ({}): GLSL ES 300 {error:?}", point.name));
+            assert!(!glsl.is_empty(), "{name}: empty GLSL ES 300 output");
+        }
+    }
+}
+
+#[test]
+fn every_shader_spirv_roundtrips_with_strict_capabilities() {
+    let spv_out = naga::back::spv::Options {
+        flags: naga::back::spv::WriterFlags::LABEL_VARYINGS
+            | naga::back::spv::WriterFlags::CLAMP_FRAG_DEPTH,
+        ..naga::back::spv::Options::default()
+    };
+    let spv_in = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities: true,
+        block_ctx_dump_prefix: None,
+    };
+    for (name, source, _) in stages() {
+        let (module, info) = validated(name, &source);
+        let words = naga::back::spv::write_vec(&module, &info, &spv_out, None)
+            .unwrap_or_else(|error| panic!("{name}: SPIR-V encode {error:?}"));
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let decoded = naga::front::spv::parse_u8_slice(&bytes, &spv_in)
+            .unwrap_or_else(|error| panic!("{name}: SPIR-V decode {error:?}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&decoded)
+        .unwrap_or_else(|error| panic!("{name}: SPIR-V validate {error:?}"));
+    }
+}
+
+fn minify_wgsl_for_test(source: &str) -> String {
+    let mut out = String::new();
+    for raw_line in source.lines() {
+        let trimmed = raw_line
+            .split_once("//")
+            .map_or(raw_line, |(head, _)| head)
+            .trim();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
 fn every_shader_file_is_part_of_a_pipeline() {
     let stages = stages();
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/render/shaders");
@@ -166,10 +326,11 @@ fn every_shader_file_is_part_of_a_pipeline() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("shader");
+        let minified = minify_wgsl_for_test(&text);
         assert!(
             stages
                 .iter()
-                .any(|(_, source, _)| source.contains(text.trim())),
+                .any(|(_, source, _)| source.contains(minified.trim())),
             "{} is not part of any pipeline this test translates",
             path.display()
         );

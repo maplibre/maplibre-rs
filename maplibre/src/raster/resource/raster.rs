@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 mod has_tile;
 
@@ -15,6 +15,13 @@ use crate::{
 };
 
 type DemSourceBindings = HashMap<WorldTileCoords, (Texture, Option<DemRevision>, wgpu::BindGroup)>;
+type LayerPaintUniformBytes = [u8; std::mem::size_of::<RasterUniforms>()];
+type LayerPaintBinding = (
+    wgpu::Buffer,
+    wgpu::BindGroup,
+    Option<LayerPaintUniformBytes>,
+);
+type LayerPaintBindings = HashMap<(crate::style::StyleLayerId, bool), LayerPaintBinding>;
 
 /// Raster pipeline and sampler with independent bindings for each source and tile.
 /// Raster imagery allocates mipmapped textures; `raster-dem` layers bind views into [`GpuDemPool`](crate::terrain::GpuDemPool).
@@ -33,10 +40,11 @@ pub struct RasterResources {
     dem_bindings: HashMap<RasterSourceId, DemSourceBindings>,
     /// Uniform buffer and bind group of each raster layer's paint adjustments, and of the
     /// same paint for the layer's departing tiles.
-    layer_paints:
-        rustc_hash::FxHashMap<(crate::style::StyleLayerId, bool), (wgpu::Buffer, wgpu::BindGroup)>,
+    layer_paints: LayerPaintBindings,
     /// Advances whenever a texture is bound or updated, so cached renders of raster tiles refresh.
     revision: u64,
+    /// Advances on any texture insertion, replacement, removal, or source map change.
+    mutation_gen: u64,
 }
 
 impl RasterResources {
@@ -74,12 +82,17 @@ impl RasterResources {
             dem_bindings: Default::default(),
             layer_paints: Default::default(),
             revision: 0,
+            mutation_gen: 0,
         }
     }
 
     /// Wrapping generation advanced by each binding insertion or replacement; removal leaves it unchanged.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn mutation_generation(&self) -> u64 {
+        self.mutation_gen
     }
 
     /// Allocates an uninitialized texture with this registry's sample count.
@@ -153,7 +166,7 @@ impl RasterResources {
             .map(|(_, revision, _)| *revision)
     }
 
-    /// Drops every source binding at these coordinates without advancing the insertion generation.
+    /// Drops every source binding at these coordinates.
     pub fn remove_texture(&mut self, coords: WorldTileCoords) {
         for textures in self.bound_textures.values_mut() {
             textures.remove(coords);
@@ -161,6 +174,7 @@ impl RasterResources {
         for bindings in self.dem_bindings.values_mut() {
             bindings.remove(&coords);
         }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     /// Inserts or replaces the texture/sampler binding at group one of the raster pipeline,
@@ -173,6 +187,7 @@ impl RasterResources {
         texture: Texture,
     ) {
         self.revision = self.revision.wrapping_add(1);
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout: &self.pipeline.get_bind_group_layout(1),
             entries: &[
@@ -220,6 +235,7 @@ impl RasterResources {
         dem_rev: DemRevision,
     ) {
         self.revision = self.revision.wrapping_add(1);
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         let revision = self.revision;
         let same_texture = self
             .dem_bindings
@@ -294,6 +310,7 @@ impl RasterResources {
     pub(crate) fn forget_source(&mut self, source: &RasterSourceId) {
         self.bound_textures.remove(source);
         self.dem_bindings.remove(source);
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     /// Whether a layer of the style draws from the source, so its tiles need textures.
@@ -315,9 +332,11 @@ impl RasterResources {
         if let Some(bindings) = self.dem_bindings.get_mut(source) {
             bindings.remove(&coords);
         }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     pub(crate) fn update_layer_sources(&mut self, style: &Style) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.layer_sources.clear();
         self.dem_sources = style
             .sources
@@ -348,16 +367,15 @@ impl RasterResources {
 
     /// Marks the texture of a tile whose CPU data changed for upload on the next Queue pass.
     pub(crate) fn tile_data_changed(&mut self, source: &RasterSourceId, coords: WorldTileCoords) {
-        if self.has_border(source) {
-            if let Some((_, rev, _)) = self
-                .dem_bindings
-                .get_mut(source)
-                .and_then(|bindings| bindings.get_mut(&coords))
-            {
-                *rev = None;
-            }
-        } else {
+        if !self.has_border(source) {
             self.remove_source_texture(source, coords);
+            return;
+        }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        if let Some(b) = self.dem_bindings.get_mut(source)
+            && let Some(e) = b.get_mut(&coords)
+        {
+            e.1 = None;
         }
     }
 
@@ -428,7 +446,7 @@ impl RasterResources {
     ) {
         let key = (crate::style::StyleLayerId::intern(layer_id), departing);
         let pipeline = &self.pipeline;
-        let (buffer, _) = self.layer_paints.entry(key).or_insert_with(|| {
+        let (buffer, _, last_bytes) = self.layer_paints.entry(key).or_insert_with(|| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Raster layer paint"),
                 size: std::mem::size_of::<RasterUniforms>() as u64,
@@ -443,9 +461,15 @@ impl RasterResources {
                     resource: buffer.as_entire_binding(),
                 }],
             });
-            (buffer, bind_group)
+            (buffer, bind_group, None)
         });
-        queue.write_buffer(buffer, 0, bytemuck::bytes_of(uniforms));
+        let bytes = *bytemuck::from_bytes::<[u8; std::mem::size_of::<RasterUniforms>()]>(
+            bytemuck::bytes_of(uniforms),
+        );
+        if last_bytes.as_ref() != Some(&bytes) {
+            queue.write_buffer(buffer, 0, &bytes);
+            *last_bytes = Some(bytes);
+        }
     }
 
     /// The paint bind group of a layer written this frame, or of its departing tiles.
@@ -457,7 +481,7 @@ impl RasterResources {
     ) -> Option<&wgpu::BindGroup> {
         self.layer_paints
             .get(&(layer_id, departing))
-            .map(|(_, group)| group)
+            .map(|(_, group, _)| group)
     }
 
     /// Borrows the raster pipeline whose group-one layout defines the texture bindings.
@@ -468,7 +492,7 @@ impl RasterResources {
 
 impl Drop for RasterResources {
     fn drop(&mut self) {
-        for (_, (buffer, _)) in self.layer_paints.drain() {
+        for (_, (buffer, _, _)) in self.layer_paints.drain() {
             buffer.destroy();
         }
     }

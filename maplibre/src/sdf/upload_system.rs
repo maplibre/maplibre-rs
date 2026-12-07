@@ -1,5 +1,8 @@
 //! Uploads data to the GPU which is needed for rendering.
 
+mod layer_upload;
+use layer_upload::upload_symbol_layer;
+
 use super::{
     textures::{SymbolTextures, TextureContext},
     SymbolPipeline,
@@ -8,20 +11,122 @@ use crate::{
     context::MapContext,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        memory_budget::{FrameUploads, UploadKind},
+        memory_budget::FrameUploads,
         shaders::{EmptyLayerMetadata, SDFShaderFeatureMetadata},
         Renderer,
     },
-    sdf::{SymbolBufferPool, SymbolLayerData, SymbolLayersDataComponent},
+    sdf::{SymbolBufferPool, SymbolLayerData},
     style::{
         layer::{LayerPaint, StyleLayer},
         Style,
     },
-    tcs::{
-        system::{SystemError, SystemResult},
-        tiles::Tiles,
-    },
+    tcs::system::{SystemError, SystemResult},
 };
+
+#[derive(Default)]
+struct SymbolStyleIndex {
+    style_rev: Option<u64>,
+    by_id: rustc_hash::FxHashMap<String, usize>,
+    symbol_indices: Vec<usize>,
+}
+
+impl SymbolStyleIndex {
+    fn sync(&mut self, style: &Style) {
+        let rev = style.revision();
+        if self.style_rev == Some(rev) {
+            return;
+        }
+        self.style_rev = Some(rev);
+        self.by_id.clear();
+        self.symbol_indices.clear();
+        for (idx, layer) in style.layers.iter().enumerate() {
+            if !layer.is_hidden() && layer.type_ == "symbol" {
+                self.by_id.insert(layer.id.clone(), idx);
+                self.symbol_indices.push(idx);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SdfUploadPending(pub bool);
+
+#[derive(Clone, PartialEq, Eq)]
+struct SdfUploadKey {
+    arrival_epoch: u64,
+    style_rev: u64,
+    tiles_len: usize,
+    topology_gen: u64,
+    covering_tiles_version: u64,
+    pool_rev: u64,
+    pool_evict: u64,
+    target_zoom_q32: i32,
+    exact_zoom_q32: i32,
+    moving: bool,
+}
+
+#[derive(Default)]
+struct SdfUploadCache {
+    last_key: Option<SdfUploadKey>,
+    last_deferred: bool,
+    last_needs_atlas_settle: bool,
+    last_needs_refetch: bool,
+}
+
+impl SdfUploadCache {
+    fn build_key(world: &crate::tcs::world::World, style: &Style, zoom: f32) -> SdfUploadKey {
+        let moving = world
+            .resources
+            .get::<FrameUploads>()
+            .is_some_and(FrameUploads::is_moving);
+        let (exact_zoom_q32, target_zoom_q32, _) = atlas_zoom_target(zoom, moving);
+        let topology_gen = match world
+            .resources
+            .get::<Eventually<crate::render::tile_view_pattern::WgpuTileViewPattern>>()
+        {
+            Some(Initialized(pattern)) => pattern.topology_generation(),
+            _ => 0,
+        };
+        let covering_tiles_version = world
+            .resources
+            .get::<super::covering::SymbolCovering>()
+            .map_or(0, |covering| covering.tiles_version);
+        let (pool_rev, pool_evict) = match world.resources.get::<Eventually<SymbolBufferPool>>() {
+            Some(Initialized(pool)) => (pool.revision(), pool.eviction_generation()),
+            _ => (0, 0),
+        };
+        SdfUploadKey {
+            arrival_epoch: crate::vector::arrival_epoch(world),
+            style_rev: style.revision(),
+            tiles_len: world
+                .tiles
+                .pyramid_of::<super::SymbolLayersDataComponent>()
+                .len(),
+            topology_gen,
+            covering_tiles_version,
+            pool_rev,
+            pool_evict,
+            target_zoom_q32,
+            exact_zoom_q32,
+            moving,
+        }
+    }
+}
+
+pub(super) fn atlas_zoom_target(zoom: f32, moving: bool) -> (i32, i32, f32) {
+    let exact_zoom_q32 = (zoom * 32.0).round() as i32;
+    let target_zoom_q32 = if moving {
+        ((zoom * 8.0).round() as i32) * 4
+    } else {
+        exact_zoom_q32
+    };
+    let atlas_zoom = if moving {
+        target_zoom_q32 as f32 / 32.0
+    } else {
+        zoom
+    };
+    (exact_zoom_q32, target_zoom_q32, atlas_zoom)
+}
 
 pub fn upload_system(
     MapContext {
@@ -38,41 +143,88 @@ pub fn upload_system(
         ..
     }: &mut MapContext,
 ) -> SystemResult {
-    if settings.symbol_pools.is_empty()
-        || crate::render::eye_covering::EyeInFrame::reuses_content(world)
-    {
+    if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+        return Ok(());
+    }
+    if settings.symbol_pools.is_empty() {
+        world.resources.insert(SdfUploadPending(false));
+        return Ok(());
+    }
+    if !super::style_has_symbol_layers(style) {
+        if let Some(textures) = world.resources.get_mut::<SymbolTextures>() {
+            textures.clear();
+        }
+        if super::symbol_pool_empty(world) {
+            world.resources.insert(SdfUploadPending(false));
+            return Ok(());
+        }
+    }
+    let zoom = view_state.style_zoom().level();
+    let pre_key = SdfUploadCache::build_key(world, style, zoom);
+    if world.resources.get::<SdfUploadCache>().is_some_and(|c| {
+        !c.last_deferred
+            && !c.last_needs_atlas_settle
+            && !c.last_needs_refetch
+            && c.last_key.as_ref() == Some(&pre_key)
+    }) {
         return Ok(());
     }
     let visible = super::covering::upload_tiles(world);
+    let arrival_epoch = crate::vector::arrival_epoch(world);
     world.resources.get_or_init_mut::<FrameUploads>();
-    let Some((Initialized(symbol_buffer_pool), textures, Initialized(pipeline), budget)) =
-        world.resources.query_mut::<(
-            &mut Eventually<SymbolBufferPool>,
-            &mut SymbolTextures,
-            &Eventually<SymbolPipeline>,
-            &mut FrameUploads,
-        )>()
+    world
+        .resources
+        .get_or_init_mut::<SymbolStyleIndex>()
+        .sync(style);
+    let Some((
+        Initialized(symbol_buffer_pool),
+        textures,
+        Initialized(pipeline),
+        budget,
+        symbol_style,
+    )) = world.resources.query_mut::<(
+        &mut Eventually<SymbolBufferPool>,
+        &mut SymbolTextures,
+        &Eventually<SymbolPipeline>,
+        &mut FrameUploads,
+        &SymbolStyleIndex,
+    )>()
     else {
         return Err(SystemError::Dependencies);
     };
 
-    textures.retain(&world.tiles);
-    let zoom = view_state.style_zoom().level();
+    textures.retain_if_needed(&world.tiles, style, arrival_epoch);
 
-    let (deferred, needs_refetch) = upload_symbol_layer(
+    let (deferred, needs_refetch, needs_atlas_settle) = upload_symbol_layer(
         symbol_buffer_pool,
         textures,
         &TextureContext {
             device,
             queue,
-            pipeline: &pipeline.combined,
+            atlas_layout: &pipeline.atlas_layout,
         },
         &mut world.tiles,
-        (style, &visible, zoom),
+        (style, symbol_style, &visible, zoom),
         budget,
     );
+    let post_pool = (
+        symbol_buffer_pool.revision(),
+        symbol_buffer_pool.eviction_generation(),
+    );
     let bound = textures.take_bound();
-    if deferred {
+    world
+        .resources
+        .insert(SdfUploadPending(deferred || needs_atlas_settle));
+    let mut post_key = pre_key;
+    post_key.pool_rev = post_pool.0;
+    post_key.pool_evict = post_pool.1;
+    world.resources.insert(SdfUploadCache {
+        last_key: Some(post_key),
+        last_deferred: deferred,
+        last_needs_atlas_settle: needs_atlas_settle,
+        last_needs_refetch: needs_refetch,
+    });
+    if deferred || needs_atlas_settle {
         crate::render::frame_signals::keep_animating(world);
     }
     if needs_refetch {
@@ -86,106 +238,6 @@ pub fn upload_system(
     }
 
     Ok(())
-}
-
-/// Uploads the labels of `visible` tiles that the frame's budget admits; returns
-/// `(deferred, needs_refetch)`.
-fn upload_symbol_layer(
-    symbol_buffer_pool: &mut SymbolBufferPool,
-    textures: &mut SymbolTextures,
-    gpu: &TextureContext<'_>,
-    tiles: &mut Tiles,
-    (style, visible, zoom): (&Style, &[crate::coords::WorldTileCoords], f32),
-    budget: &mut FrameUploads,
-) -> (bool, bool) {
-    let visible_set: rustc_hash::FxHashSet<_> = visible.iter().copied().collect();
-    let mut needs_refetch = false;
-    for &coords in visible {
-        crate::vector::content::ensure(tiles, coords);
-        let Some((layers, pending)) = tiles.query_mut::<(
-            &mut SymbolLayersDataComponent,
-            &mut crate::vector::content::LayerReplacements,
-        )>(coords) else {
-            continue;
-        };
-        let loaded = symbol_buffer_pool.loaded_style_layer_ids_at(coords);
-        for style_layer in style.layers.iter().filter(|layer| !layer.is_hidden()) {
-            if let Some(committed) = layers
-                .layers
-                .iter()
-                .find(|layer| layer.style_layer_id == style_layer.id)
-            {
-                prepare_atlas(textures, gpu, committed, style_layer, zoom);
-            }
-            let replacement = pending
-                .symbols
-                .iter()
-                .position(|layer| layer.style_layer_id == style_layer.id);
-            let upload = replacement
-                .map(|index| &pending.symbols[index])
-                .or_else(|| pending_layer_data(&layers.layers, &loaded, style_layer));
-            let layer = upload.or_else(|| {
-                layers
-                    .layers
-                    .iter()
-                    .find(|layer| layer.style_layer_id == style_layer.id)
-            });
-            let Some(layer) = layer else {
-                continue;
-            };
-            let did_upload = if upload.is_some() {
-                let buffer = &layer.buffer;
-                if replacement.is_none()
-                    && buffer.usable_indices > 0
-                    && buffer.buffer.vertices.is_empty()
-                {
-                    needs_refetch = true;
-                    continue;
-                }
-                let index_stride = if buffer.buffer.vertices.len() <= 65_536 {
-                    size_of::<u16>()
-                } else {
-                    size_of::<u32>()
-                };
-                let size = buffer.buffer.vertices.len()
-                    * (size_of::<crate::render::shaders::ShaderSymbolVertex>()
-                        + size_of::<SDFShaderFeatureMetadata>())
-                    + buffer.buffer.indices.len() * index_stride;
-                if !budget.can_take(UploadKind::Geometry, size) {
-                    return (true, needs_refetch);
-                }
-                if !upload_geometry(
-                    symbol_buffer_pool,
-                    gpu,
-                    coords,
-                    style_layer,
-                    buffer,
-                    &visible_set,
-                ) {
-                    continue;
-                }
-                budget.take(UploadKind::Geometry, size);
-                true
-            } else {
-                false
-            };
-            prepare_atlas(textures, gpu, layer, style_layer, zoom);
-            if let Some(index) = replacement {
-                let mut committed = pending.symbols.remove(index);
-                committed.buffer.release_uploaded_symbol_vertices();
-                crate::vector::content::commit_symbols(layers, committed);
-            } else if did_upload {
-                if let Some(committed) = layers
-                    .layers
-                    .iter_mut()
-                    .find(|item| item.style_layer_id == style_layer.id)
-                {
-                    committed.buffer.release_uploaded_symbol_vertices();
-                }
-            }
-        }
-    }
-    (false, needs_refetch)
 }
 
 fn prepare_atlas(
@@ -245,11 +297,13 @@ fn upload_geometry(
     if let Err(error) = symbol_buffer_pool.replace_layer_geometry_uniform_unless(
         gpu.queue,
         coords,
-        style_layer.clone(),
-        buffer,
-        EmptyLayerMetadata([0; 0]),
-        SDFShaderFeatureMetadata::default(),
-        buffer.buffer.vertices.len(),
+        crate::vector::UniformLayerUpload {
+            style_layer: style_layer.clone().into(),
+            geometry: buffer,
+            layer_metadata: EmptyLayerMetadata([0; 0]),
+            uniform_feature: SDFShaderFeatureMetadata::default(),
+            records: buffer.buffer.vertices.len(),
+        },
         |candidate| visible_set.contains(&candidate),
     ) {
         tracing::error!(%coords, %error, "tile geometry upload failed");

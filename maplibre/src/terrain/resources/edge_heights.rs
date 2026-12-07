@@ -29,6 +29,7 @@ pub(crate) struct EdgeHeightTexture {
     texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
     capacity: usize,
+    uploaded_generation: Option<u64>,
 }
 
 impl EdgeHeightTexture {
@@ -49,6 +50,7 @@ impl EdgeHeightTexture {
             texture,
             view,
             capacity: rows as usize,
+            uploaded_generation: None,
         }
     }
 
@@ -64,6 +66,98 @@ impl Drop for EdgeHeightTexture {
 }
 
 impl TerrainResources {
+    /// Maximum tile rows supported by the edge height texture.
+    pub(crate) fn edge_capacity(&self) -> usize {
+        self.edge_heights.capacity()
+    }
+
+    /// Writes the edge height blocks only when `generation == 0` (fallback) or `generation` differs
+    /// from the last uploaded generation, uploading only changed contiguous row runs when resident.
+    pub(crate) fn write_edges_if_stale(
+        &mut self,
+        queue: &crate::render::upload_queue::UploadQueue,
+        generation: u64,
+        edges: &[crate::terrain::queue_system::edges::EdgeHeights],
+        dirty_rows: &[u32],
+    ) {
+        if generation != 0 && self.edge_heights.uploaded_generation == Some(generation) {
+            return;
+        }
+        let count = edges.len().min(self.edge_heights.capacity());
+        if count == 0 {
+            return;
+        }
+        if generation != 0
+            && self.edge_heights.uploaded_generation.is_some()
+            && !dirty_rows.is_empty()
+            && dirty_rows.len() * 2 < count
+        {
+            if let Some(bounded) = edges.get(..count) {
+                self.write_dirty_edge_runs(queue, bounded, dirty_rows);
+            }
+            self.edge_heights.uploaded_generation = Some(generation);
+            return;
+        }
+        if generation == 0
+            || self.edge_heights.uploaded_generation.is_none()
+            || dirty_rows.is_empty()
+            || dirty_rows.len() * 2 >= count
+        {
+            self.write_edges(queue, edges);
+        }
+        self.edge_heights.uploaded_generation = (generation != 0).then_some(generation);
+    }
+
+    fn write_dirty_edge_runs(
+        &self,
+        queue: &crate::render::upload_queue::UploadQueue,
+        edges: &[crate::terrain::queue_system::edges::EdgeHeights],
+        dirty_rows: &[u32],
+    ) {
+        let mut rows: Vec<usize> = dirty_rows
+            .iter()
+            .copied()
+            .map(|r| r as usize)
+            .filter(|&r| r < edges.len())
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let mut idx = 0;
+        while let Some(&start) = rows.get(idx) {
+            let mut end = start + 1;
+            while rows.get(idx + 1).is_some_and(|&next| next == end) {
+                idx += 1;
+                end += 1;
+            }
+            if let Some(slice) = edges.get(start..end) {
+                let copy = wgpu::TexelCopyTextureInfo {
+                    texture: &self.edge_heights.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: start as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                queue.write_texture(
+                    copy,
+                    bytemuck::cast_slice(slice),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(EDGE_BYTES_PER_TILE),
+                        rows_per_image: None,
+                    },
+                    edge_texture_size((end - start) as u32),
+                );
+            }
+            idx += 1;
+        }
+    }
+
     /// Writes the per-tile edge height blocks.
     pub(crate) fn write_edges(
         &self,
@@ -74,9 +168,12 @@ impl TerrainResources {
         if count == 0 {
             return;
         }
+        let Some(slice) = edges.get(..count) else {
+            return;
+        };
         queue.write_texture(
             self.edge_heights.texture.as_image_copy(),
-            bytemuck::cast_slice(&edges[..count]),
+            bytemuck::cast_slice(slice),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(EDGE_BYTES_PER_TILE),

@@ -153,5 +153,76 @@ fn uncovered_tiles_get_emergency_moving_upload_headroom_past_soft_cap() {
     assert_eq!(frame.geometry_tiles, MOVING_UNCOVERED_UPLOADS_PER_FRAME);
 }
 
+#[test]
+fn wasm_boot_and_post_boot_pacing_cap_burst_uploads_while_preserving_progress() {
+    use std::time::Duration;
+
+    use super::{
+        geometry_limits_for_platform, FrameUploads, WASM_BOOT_GEOMETRY_UPLOAD_BYTES,
+        WASM_BOOT_UPLOADS_PER_FRAME,
+    };
+
+    assert_eq!(
+        geometry_limits_for_platform(false, false, false, true),
+        (WASM_BOOT_UPLOADS_PER_FRAME, WASM_BOOT_GEOMETRY_UPLOAD_BYTES)
+    );
+    assert_eq!(
+        geometry_limits_for_platform(false, true, false, true),
+        (2, 1 << 20)
+    );
+    assert_eq!(
+        geometry_limits_for_platform(true, true, false, true),
+        (1, 512 << 10)
+    );
+    assert_eq!(
+        geometry_limits_for_platform(true, true, true, true),
+        (2, 1 << 20)
+    );
+    assert_eq!(
+        FrameUploads::upload_time_budget_for_platform(false, false, true, (700, 800, 1_500)),
+        Some(Duration::from_micros(1_500))
+    );
+    assert_eq!(
+        FrameUploads::upload_time_budget_for_platform(false, true, true, (700, 800, 1_500)),
+        Some(Duration::from_micros(800))
+    );
+    assert_eq!(
+        FrameUploads::upload_time_budget_for_platform(true, true, true, (700, 800, 1_500)),
+        Some(Duration::from_micros(700))
+    );
+    assert_eq!(
+        FrameUploads::upload_time_budget_for_platform(false, false, true, (350, 450, 800)),
+        Some(Duration::from_micros(800))
+    );
+
+    let mut frame = FrameUploads::default();
+    // Cold boot: capped at 4 tiles / 3 MiB on wasm, still admitting an oversized first tile.
+    assert!(frame.can_take_geometry_for_platform(WASM_BOOT_GEOMETRY_UPLOAD_BYTES + 1, false, true));
+    for _ in 0..(WASM_BOOT_UPLOADS_PER_FRAME - 1) {
+        frame.count_geometry_tile();
+    }
+    assert!(!frame.geometry_tiles_exhausted_for_platform(false, true));
+    frame.count_geometry_tile();
+    assert!(frame.geometry_tiles_exhausted_for_platform(false, true));
+
+    // Once camera moves, `post_boot` persists across `reset()` and caps stationary bursts to 2 tiles / 1 MiB.
+    frame.set_moving(true);
+    assert!(frame.is_post_boot());
+    frame.reset();
+    assert!(!frame.is_moving());
+    assert!(frame.is_post_boot());
+    for _ in 0..2 {
+        assert!(!frame.geometry_tiles_exhausted_for_platform(false, true));
+        frame.count_geometry_tile();
+    }
+    assert!(frame.geometry_tiles_exhausted_for_platform(false, true));
+    assert!(frame.can_take_geometry_for_platform(512 << 10, false, true));
+    frame.take_geometry(512 << 10, false);
+    frame.set_moving(false);
+    // Remaining 512 KiB fits in 1 MiB (`512 KiB + 512 KiB`), 512 KiB + 1 does not.
+    assert!(frame.can_take_geometry_for_platform(512 << 10, false, true));
+    assert!(!frame.can_take_geometry_for_platform((512 << 10) + 1, false, true));
+}
+
 #[cfg(all(feature = "headless", not(target_arch = "wasm32")))]
 mod uploads;

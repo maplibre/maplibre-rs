@@ -3,12 +3,10 @@
 #![deny(missing_docs)]
 use crate::{
     render::{
-        eventually::{Eventually, Eventually::Initialized},
-        projection::ProjectionGpuResources,
+        pass_refs::PassFrameRefs,
         render_phase::{PhaseItem, RenderCommand, RenderCommandResult, TileMaskItem},
         tile_mesh::{GlobeTileMeshCache, TileMeshUsage},
         tile_view_pattern::WgpuTileViewPattern,
-        MaskPipeline,
     },
     tcs::world::World,
 };
@@ -21,16 +19,18 @@ impl<P: PhaseItem> RenderCommand<P> for SetMaskPipeline {
         item: &P,
         pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some((Initialized(pipeline), Initialized(projection_resources))) =
-            world.resources.query::<(
-                &Eventually<MaskPipeline>,
-                &Eventually<ProjectionGpuResources>,
-            )>()
-        else {
+        let refs = pass.frame_refs();
+        let (Some(pipeline), Some(projection_resources)) = (
+            PassFrameRefs::resolve_mask_pipeline(refs, world),
+            PassFrameRefs::resolve_projection(refs, world),
+        ) else {
             return RenderCommandResult::Failure;
         };
         let binding = item.projection_binding();
-        pass.set_pipeline(pipeline.for_globe(projection_resources.is_globe_active(binding)));
+        let Some(mask) = pipeline.for_globe(projection_resources.is_globe_active(binding)) else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_pipeline(mask);
         pass.set_bind_group(0, projection_resources.bind_group_for(binding), &[]);
         RenderCommandResult::Success
     }
@@ -54,19 +54,14 @@ impl RenderCommand<TileMaskItem> for DrawMask {
 }
 
 impl DrawMask {
-    pub(crate) fn render_with_reference<'w>(
+    pub(crate) fn render_prepared<'w>(
         world: &'w World,
+        tile_view_pattern: &'w WgpuTileViewPattern,
+        tile_mesh_cache: &'w GlobeTileMeshCache,
         item: &TileMaskItem,
         pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
         reference: u32,
     ) -> RenderCommandResult {
-        let Some((Initialized(tile_view_pattern), tile_mesh_cache)) = world
-            .resources
-            .query::<(&Eventually<WgpuTileViewPattern>, &GlobeTileMeshCache)>()
-        else {
-            return RenderCommandResult::Failure;
-        };
-
         let tile_mask = &item.source_shape;
         let Some(mesh) = tile_mesh_cache.get(
             tile_mask.coords(),
@@ -78,10 +73,7 @@ impl DrawMask {
 
         pass.set_stencil_reference(reference);
 
-        let whole = world
-            .resources
-            .get::<crate::render::tracked_pass::DrawCapabilities>()
-            .is_some_and(|capabilities| capabilities.base_vertex);
+        let whole = pass.base_vertex(world);
         pass.set_vertex_buffer(0, mesh.vertex_buffer().slice(..));
         let instances = if whole {
             let Some(tile_instance) = tile_mask.instance_index() else {
@@ -103,6 +95,29 @@ impl DrawMask {
         pass.draw_indexed(0..mesh.index_count(), 0, instances);
 
         RenderCommandResult::Success
+    }
+
+    pub(crate) fn render_with_reference<'w>(
+        world: &'w World,
+        item: &TileMaskItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+        reference: u32,
+    ) -> RenderCommandResult {
+        let refs = pass.frame_refs();
+        let (Some(tile_view_pattern), Some(tile_mesh_cache)) = (
+            PassFrameRefs::resolve_tile_view_pattern(refs, world),
+            PassFrameRefs::resolve_tile_mesh_cache(refs, world),
+        ) else {
+            return RenderCommandResult::Failure;
+        };
+        Self::render_prepared(
+            world,
+            tile_view_pattern,
+            tile_mesh_cache,
+            item,
+            pass,
+            reference,
+        )
     }
 }
 

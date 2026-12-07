@@ -13,12 +13,14 @@ fn evaluate(json: serde_json::Value, available: &[&str]) -> Value {
         .iter()
         .map(|name| ((*name).to_owned(), ()))
         .collect();
-    let properties = FeatureProperties::from([
+    let properties: FeatureProperties = [
         ("route_1_network".to_owned(), Value::from("BAB")),
         ("route_1_ref".to_owned(), Value::from("A 115")),
         ("route_2_network".to_owned(), Value::from("e-road")),
         ("route_2_ref".to_owned(), Value::from("E 51")),
-    ]);
+    ]
+    .into_iter()
+    .collect();
     let expression = Expression::parse(&json).expect("parses");
     expression
         .evaluate(&EvaluationContext {
@@ -111,9 +113,10 @@ fn coalesce_skips_an_image_the_map_lacks_and_names_the_first_when_all_are_missin
         panic!("formatted text");
     };
     assert_eq!(
-        formatted.sections[0]
-            .image
-            .as_ref()
+        formatted
+            .sections
+            .first()
+            .and_then(|s| s.image.as_ref())
             .map(|image| image.name.as_str()),
         Some("here")
     );
@@ -130,7 +133,7 @@ fn let_and_match_carry_an_image_into_format() {
     ) else {
         panic!("formatted text");
     };
-    let section = &formatted.sections[0];
+    let section = formatted.sections.first().expect("one section");
     assert_eq!(
         section.image.as_ref().map(|image| image.name.as_str()),
         Some("shield\nBAB\nA 115")

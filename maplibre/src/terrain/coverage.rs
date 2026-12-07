@@ -11,19 +11,16 @@
 //! Between them sits the crate's stitched DEM sample, the height the drawn mesh's vertices
 //! take, which the mesh and the flat camera's gestures are built from.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
+use rustc_hash::FxHashMap as HashMap;
+
+pub use super::PolarPoleElevations;
 use crate::{
-    context::MapContext,
     coords::{TileCoords, WorldTileCoords, ZoomLevel, EXTENT},
     projection::globe::covering::{TileElevationProvider, TileElevationRange},
-    render::view_state::ViewStatePadding,
-    tcs::{system::SystemResult, tiles::Tiles},
-    terrain::{
-        request_system::dem_tile_coords,
-        source::{dem_source, DemSource},
-        DemTileComponent,
-    },
+    tcs::tiles::Tiles,
+    terrain::{request_system::dem_tile_coords, source::DemSource, DemTileComponent},
 };
 
 /// Metres added around the sampled minimum and maximum so ray casts bracket the surface.
@@ -69,6 +66,7 @@ pub struct TerrainCoverageIndex {
     rendered: HashMap<WorldTileCoords, Option<WorldTileCoords>>,
     /// Interior elevation bounds of every loaded DEM tile, without exaggeration.
     dem_bounds: crate::tcs::pyramid::TilePyramid<(f64, f64)>,
+    dem_bounds_sig: u64,
     min_elevation: f64,
     max_elevation: f64,
     exaggeration: f64,
@@ -76,8 +74,12 @@ pub struct TerrainCoverageIndex {
     maxzoom: u8,
     /// Samples along a DEM tile's side.
     dem_tile_size: u32,
+    /// Configured polar cap datum elevations.
     poles: super::PolarPoleElevations,
-    edges: Arc<HashMap<WorldTileCoords, super::queue_system::edges::EdgeHeights>>,
+    /// True after in-place DEM bounds sync before `coverage_system` rebuilds `rendered`.
+    rendered_stale: bool,
+    edges: Arc<HashMap<WorldTileCoords, Arc<super::queue_system::edges::EdgeHeights>>>,
+    edges_generation: u64,
 }
 
 impl TerrainCoverageIndex {
@@ -87,23 +89,26 @@ impl TerrainCoverageIndex {
         tiles: &Tiles,
         dem: &DemSource,
     ) -> Self {
+        let (dem_sig, _) = dem_bounds::dem_bounds_signature(tiles);
+        let bounds = dem_bounds::build_dem_bounds(tiles);
+        Self::build_with_dem_bounds(rendered, bounds, dem_sig, dem)
+    }
+
+    fn build_with_dem_bounds(
+        rendered: impl IntoIterator<Item = WorldTileCoords>,
+        bounds: crate::tcs::pyramid::TilePyramid<(f64, f64)>,
+        dem_bounds_sig: u64,
+        dem: &DemSource,
+    ) -> Self {
         let mut index = Self {
+            dem_bounds: bounds,
+            dem_bounds_sig,
             exaggeration: f64::from(dem.exaggeration),
             minzoom: dem.minzoom,
             maxzoom: dem.maxzoom,
             dem_tile_size: dem.tile_size,
             ..Self::default()
         };
-        for coords in tiles
-            .pyramid_of::<DemTileComponent>()
-            .coords_coarse_to_fine()
-        {
-            if let Some(DemTileComponent::Loaded(dem)) = tiles.query::<&DemTileComponent>(coords) {
-                index
-                    .dem_bounds
-                    .insert(coords, (dem.tile.min(), dem.tile.max()));
-            }
-        }
         let (mut min, mut max) = (0.0_f64, 0.0_f64);
         for coords in rendered {
             let zoom = u8::from(coords.z);
@@ -121,6 +126,24 @@ impl TerrainCoverageIndex {
         index.min_elevation = min - BRACKET_PADDING_METERS;
         index.max_elevation = max + BRACKET_PADDING_METERS;
         index
+    }
+
+    /// Updates loaded DEM bounds in place so `center_elevation_system` sees new tiles immediately.
+    pub(super) fn sync_dem_bounds_in_place(
+        &mut self,
+        bounds: crate::tcs::pyramid::TilePyramid<(f64, f64)>,
+        dem_bounds_sig: u64,
+        dem: &DemSource,
+        poles: super::PolarPoleElevations,
+    ) {
+        self.dem_bounds = bounds;
+        self.dem_bounds_sig = dem_bounds_sig;
+        self.exaggeration = f64::from(dem.exaggeration);
+        self.minzoom = dem.minzoom;
+        self.maxzoom = dem.maxzoom;
+        self.dem_tile_size = dem.tile_size;
+        self.poles = poles;
+        self.rendered_stale = true;
     }
 
     /// Whether any tile is rendered.
@@ -146,6 +169,40 @@ impl TerrainCoverageIndex {
     /// Configured polar cap datum elevations.
     pub fn poles(&self) -> super::PolarPoleElevations {
         self.poles
+    }
+
+    /// Number of loaded DEM tiles indexed in `dem_bounds`.
+    pub(crate) fn dem_bounds_len(&self) -> usize {
+        self.dem_bounds.len()
+    }
+
+    fn matches_inputs(
+        &self,
+        rendered: Option<&crate::coords::ViewRegion>,
+        (dem_sig, dem_count): (u64, usize),
+        dem: &DemSource,
+        poles: super::PolarPoleElevations,
+    ) -> bool {
+        if self.exaggeration.to_bits() != f64::from(dem.exaggeration).to_bits()
+            || self.minzoom != dem.minzoom
+            || self.maxzoom != dem.maxzoom
+            || self.dem_tile_size != dem.tile_size
+            || self.poles != poles
+            || self.dem_bounds_sig != dem_sig
+            || self.dem_bounds.len() != dem_count
+        {
+            return false;
+        }
+        let mut rendered_count = 0usize;
+        if let Some(region) = rendered {
+            for coords in region.iter().filter(|c| c.build_quad_key().is_some()) {
+                rendered_count += 1;
+                if !self.rendered.contains_key(&coords) {
+                    return false;
+                }
+            }
+        }
+        rendered_count == self.rendered.len()
     }
 
     /// Configures the north and south polar cap datum elevations, updating rendered bounds.
@@ -187,9 +244,8 @@ impl TerrainCoverageIndex {
 
     /// Exaggerated elevation bounds of a tile, from the loaded DEM that covers it.
     pub fn tile_elevation_range(&self, coords: WorldTileCoords) -> Option<TileElevationRange> {
-        let (min, max) = self
-            .loaded_dem_for(coords)
-            .and_then(|dem| self.dem_bounds.get(dem))?;
+        let current = dem_tile_coords(coords, self.minzoom, self.maxzoom)?;
+        let (_, &(min, max)) = self.dem_bounds.nearest_ancestor_or_self(current)?;
         let mut min_meters = min * self.exaggeration;
         let mut max_meters = max * self.exaggeration;
         let max_row = 1_i32
@@ -366,71 +422,12 @@ impl TileElevationProvider for IndexedTileElevation<'_> {
     }
 }
 
+mod dem_bounds;
+pub use dem_bounds::{coverage_system, sync_dem_bounds_system};
 mod prepared;
 pub(crate) use prepared::{
     take_or_compute_tight_terrain_region, PreparedTerrainKey, PreparedTerrainRegion,
 };
-
-/// Rebuilds the coverage index from the tiles the terrain will draw this frame.
-pub fn coverage_system(
-    MapContext {
-        style,
-        view_state,
-        world,
-        ..
-    }: &mut MapContext,
-) -> SystemResult {
-    world.resources.remove::<PreparedTerrainRegion>();
-    let Some(dem) = dem_source(style) else {
-        world.resources.insert(TerrainCoverageIndex::default());
-        return Ok(());
-    };
-    let prev_bounds = world
-        .resources
-        .get::<TerrainCoverageIndex>()
-        .map(|idx| (idx.min_elevation, idx.max_elevation, idx.dem_bounds.len()));
-    let rendered = crate::render::projection::terrain_region(
-        style,
-        view_state,
-        world,
-        dem.tile_size,
-        ViewStatePadding::Tight,
-    )
-    .map_err(|error| {
-        tracing::error!(%error, "unable to select terrain coverage tiles");
-        crate::tcs::system::SystemError::Setup
-    })?;
-    let poles = world
-        .resources
-        .get::<super::PolarPoleElevations>()
-        .copied()
-        .unwrap_or_default();
-    let index = match &rendered {
-        Some(region) => TerrainCoverageIndex::build(
-            region
-                .iter()
-                .filter(|coords| coords.build_quad_key().is_some()),
-            &world.tiles,
-            &dem,
-        )
-        .with_poles(poles),
-        None => TerrainCoverageIndex::default().with_poles(poles),
-    };
-    let bounds_unchanged = prev_bounds.is_some_and(|(min_e, max_e, count)| {
-        count == index.dem_bounds.len()
-            && (min_e - index.min_elevation).abs() < 1e-3
-            && (max_e - index.max_elevation).abs() < 1e-3
-    });
-    world.resources.insert(index);
-    if bounds_unchanged {
-        let key = PreparedTerrainKey::capture(view_state, world, dem.tile_size);
-        world.resources.insert(PreparedTerrainRegion {
-            key,
-            region: rendered,
-        });
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests;

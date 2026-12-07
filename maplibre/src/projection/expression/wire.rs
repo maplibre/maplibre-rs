@@ -43,20 +43,60 @@ impl Serialize for ProjectionWire {
     }
 }
 
-fn parse_projection(value: &Value) -> Result<ProjectionType, ProjectionExpressionError> {
+pub(crate) fn parse_projection(value: &Value) -> Result<ProjectionType, ProjectionExpressionError> {
     if let Some(name) = value.as_str() {
         return parse_projection_type(name);
     }
     let values = value
         .as_array()
         .ok_or_else(|| unsupported("projection must be a name or expression array"))?;
-    if values.len() == 3 && values.first().and_then(Value::as_str) != Some("step") {
-        return parse_transition(values);
-    }
-    match values.first().and_then(Value::as_str) {
-        Some("interpolate") => parse_interpolate(values),
-        Some("step") => parse_step(values),
-        _ => Err(unsupported("unknown projection expression operator")),
+    let fast = if values.len() == 3 && values.first().and_then(Value::as_str) != Some("step") {
+        parse_transition(values)
+    } else {
+        match values.first().and_then(Value::as_str) {
+            Some("interpolate") => parse_interpolate(values),
+            Some("step") => parse_step(values),
+            _ => Err(unsupported("unknown projection expression operator")),
+        }
+    };
+    fast.or_else(|fast_err| parse_dynamic_projection(value).map_err(|_| fast_err))
+}
+
+fn parse_dynamic_projection(value: &Value) -> Result<ProjectionType, ProjectionExpressionError> {
+    use crate::style::{
+        expression::{Expression, ProjectionDefinition},
+        property::PropertyValue,
+    };
+
+    let expression = Expression::parse_property(value, &ProjectionDefinition::spec())
+        .map_err(|error| unsupported(&error.message))?;
+    match expression {
+        Expression::Literal(folded) | Expression::Folded { value: folded, .. } => {
+            let Some(definition) = ProjectionDefinition::from_value(&folded) else {
+                return Err(unsupported("expression did not evaluate to a projection"));
+            };
+            match definition {
+                ProjectionDefinition::Named(name) => parse_projection_type(&name),
+                ProjectionDefinition::Tuple {
+                    from,
+                    to,
+                    transition,
+                }
+                | ProjectionDefinition::Interpolated {
+                    from,
+                    to,
+                    transition,
+                } => ProjectionType::transition(
+                    parse_named(&Value::String(from))?,
+                    parse_named(&Value::String(to))?,
+                    transition,
+                ),
+            }
+        }
+        other => Ok(ProjectionType::Expression(ProjectionExpression::dynamic(
+            value.clone(),
+            other,
+        ))),
     }
 }
 
@@ -104,15 +144,25 @@ fn parse_interpolate(values: &[Value]) -> Result<ProjectionType, ProjectionExpre
             .get(1)
             .ok_or_else(|| unsupported("missing interpolation curve"))?,
     )?;
-    ProjectionType::interpolate(curve, parse_stops(&values[3..])?)
+    let stops = values
+        .get(3..)
+        .ok_or_else(|| unsupported("invalid interpolate expression shape"))?;
+    ProjectionType::interpolate(curve, parse_stops(stops)?)
 }
 
 fn parse_step(values: &[Value]) -> Result<ProjectionType, ProjectionExpressionError> {
     if values.len() < 5 || values.len().is_multiple_of(2) || !is_zoom_input(values.get(1)) {
         return Err(unsupported("invalid step expression shape"));
     }
-    let default = parse_named(&values[2])?;
-    ProjectionType::step(default, parse_stops(&values[3..])?)
+    let default = parse_named(
+        values
+            .get(2)
+            .ok_or_else(|| unsupported("invalid step expression shape"))?,
+    )?;
+    let stops = values
+        .get(3..)
+        .ok_or_else(|| unsupported("invalid step expression shape"))?;
+    ProjectionType::step(default, parse_stops(stops)?)
 }
 
 fn parse_stops(values: &[Value]) -> Result<Vec<ProjectionStop>, ProjectionExpressionError> {
@@ -120,11 +170,11 @@ fn parse_stops(values: &[Value]) -> Result<Vec<ProjectionStop>, ProjectionExpres
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| {
-            let zoom = pair[0]
+        .map(|[zoom_val, proj_val]| {
+            let zoom = zoom_val
                 .as_f64()
                 .ok_or_else(|| invalid_number("zoom stop must be numeric"))?;
-            Ok(ProjectionStop::new(zoom, parse_named(&pair[1])?))
+            Ok(ProjectionStop::new(zoom, parse_named(proj_val)?))
         })
         .collect()
 }
@@ -135,8 +185,9 @@ fn parse_curve(value: &Value) -> Result<InterpolationCurve, ProjectionExpression
         .ok_or_else(|| unsupported("interpolation curve must be an array"))?;
     match parts.first().and_then(Value::as_str) {
         Some("linear") if parts.len() == 1 => Ok(InterpolationCurve::Linear),
-        Some("exponential") if parts.len() == 2 => parts[1]
-            .as_f64()
+        Some("exponential") if parts.len() == 2 => parts
+            .get(1)
+            .and_then(Value::as_f64)
             .map(InterpolationCurve::Exponential)
             .ok_or_else(|| invalid_number("exponential base must be numeric")),
         Some("cubic-bezier") if parts.len() == 5 => Ok(InterpolationCurve::CubicBezier(
@@ -212,6 +263,7 @@ fn expression_value(expression: &ProjectionExpression) -> Value {
             append_stops(&mut values, stops);
             Value::Array(values)
         }
+        ProjectionExpressionKind::Dynamic { source, .. } => source.clone(),
     }
 }
 

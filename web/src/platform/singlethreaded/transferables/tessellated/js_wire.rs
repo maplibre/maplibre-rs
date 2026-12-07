@@ -5,22 +5,26 @@
 
 #![deny(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use bytemuck::Zeroable;
 #[cfg(any(test, feature = "renderer"))]
 use js_sys::{ArrayBuffer, Uint8Array};
 #[cfg(any(test, feature = "renderer"))]
 use maplibre::vector::feature_paint::{wire::decode_feature_paint, BucketFeatureEntry};
 use maplibre::{
-    benchmarking::tessellation::{IndexDataType, OverAlignedVertexBuffer},
     coords::{WorldTileCoords, ZoomLevel},
     render::ShaderVertex,
     vector::AvailableVectorLayerBucket,
 };
 
-const LAYER_TESSELLATED_MAGIC: u32 = 0x4D4C_5654;
+pub(super) use super::prepacked_wire::TessellatedEncodeInput;
+use super::prepacked_wire::{
+    build_decoded_buffer, encode_prepacked_layer_tessellated, format_for_magic, WireFormat,
+    LAYER_TESSELLATED_RAW_MAGIC,
+};
+
 const HEADER_BYTES: usize = 60;
 
 struct WireHeader {
+    format: WireFormat,
     coords: WorldTileCoords,
     usable_indices: u32,
     layer_name_len: usize,
@@ -35,27 +39,25 @@ struct WireHeader {
 }
 
 fn read_u32_le(hdr: &[u8; HEADER_BYTES], offset: usize) -> u32 {
-    let mut buf = [0_u8; 4];
-    buf.copy_from_slice(&hdr[offset..offset + 4]);
-    u32::from_le_bytes(buf)
+    hdr.get(offset..offset + 4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 fn read_u64_le(hdr: &[u8; HEADER_BYTES], offset: usize) -> u64 {
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(&hdr[offset..offset + 8]);
-    u64::from_le_bytes(buf)
+    hdr.get(offset..offset + 8)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_le_bytes)
 }
 
 fn read_i32_le(hdr: &[u8; HEADER_BYTES], offset: usize) -> i32 {
-    let mut buf = [0_u8; 4];
-    buf.copy_from_slice(&hdr[offset..offset + 4]);
-    i32::from_le_bytes(buf)
+    hdr.get(offset..offset + 4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, i32::from_le_bytes)
 }
 
 fn parse_header(hdr: &[u8; HEADER_BYTES], total_len: usize) -> Option<WireHeader> {
-    if read_u32_le(hdr, 0) != LAYER_TESSELLATED_MAGIC {
-        return None;
-    }
+    let format = format_for_magic(read_u32_le(hdr, 0))?;
     let x = read_i32_le(hdr, 4);
     let y = read_i32_le(hdr, 8);
     let z = u8::try_from(read_u32_le(hdr, 12)).ok()?;
@@ -72,8 +74,8 @@ fn parse_header(hdr: &[u8; HEADER_BYTES], total_len: usize) -> Option<WireHeader
 
     let body_bytes = layer_name_len
         .checked_add(style_layer_id_len)?
-        .checked_add(vertex_count.checked_mul(std::mem::size_of::<ShaderVertex>())?)?
-        .checked_add(index_count.checked_mul(4)?)?
+        .checked_add(vertex_count.checked_mul(format.vertex_stride())?)?
+        .checked_add(index_count.checked_mul(format.index_stride())?)?
         .checked_add(feature_index_count.checked_mul(4)?)?
         .checked_add(feature_color_count.checked_mul(16)?)?
         .checked_add(feature_sort_key_count.checked_mul(4)?)?
@@ -83,6 +85,7 @@ fn parse_header(hdr: &[u8; HEADER_BYTES], total_len: usize) -> Option<WireHeader
     }
 
     Some(WireHeader {
+        format,
         coords: WorldTileCoords {
             x,
             y,
@@ -101,61 +104,58 @@ fn parse_header(hdr: &[u8; HEADER_BYTES], total_len: usize) -> Option<WireHeader
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn encode_layer_tessellated(
-    coords: WorldTileCoords,
-    buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
-    feature_indices: Vec<u32>,
-    feature_colors: Vec<[f32; 4]>,
-    feature_sort_keys: Vec<f32>,
-    layer_name_str: &str,
-    style_layer_id: &str,
-    paint_bytes: Option<&[u8]>,
-) -> Vec<u8> {
-    let shared_key = buffer.shared_geometry_key().unwrap_or(0);
-    let usable_indices = buffer.usable_indices;
-    let raw_vertices = buffer.buffer.vertices;
-    let raw_indices = buffer.buffer.indices;
-    let paint_slice = paint_bytes.unwrap_or_default();
+pub(super) fn encode_layer_tessellated(input: TessellatedEncodeInput<'_>) -> Vec<u8> {
+    if (input.allow_prepack
+        && !input.style_type.is_empty()
+        && !input.buffer.buffer.vertices.is_empty())
+        || input.buffer.prepacked_gpu().is_some()
+    {
+        return encode_prepacked_layer_tessellated(HEADER_BYTES, input);
+    }
+    let shared_key = input.buffer.shared_geometry_key().unwrap_or(0);
+    let usable_indices = input.buffer.usable_indices;
+    let raw_vertices = input.buffer.buffer.vertices;
+    let raw_indices = input.buffer.buffer.indices;
+    let paint_slice = input.paint_bytes.unwrap_or_default();
 
     let total_len = HEADER_BYTES
-        + layer_name_str.len()
-        + style_layer_id.len()
+        + input.source_layer.len()
+        + input.style_layer_id.len()
         + raw_vertices.len() * std::mem::size_of::<ShaderVertex>()
         + raw_indices.len() * 4
-        + feature_indices.len() * 4
-        + feature_colors.len() * 16
-        + feature_sort_keys.len() * 4
+        + input.feature_indices.len() * 4
+        + input.feature_colors.len() * 16
+        + input.feature_sort_keys.len() * 4
         + paint_slice.len();
 
     let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&LAYER_TESSELLATED_MAGIC.to_le_bytes());
-    out.extend_from_slice(&coords.x.to_le_bytes());
-    out.extend_from_slice(&coords.y.to_le_bytes());
-    out.extend_from_slice(&u32::from(u8::from(coords.z)).to_le_bytes());
+    out.extend_from_slice(&LAYER_TESSELLATED_RAW_MAGIC.to_le_bytes());
+    out.extend_from_slice(&input.coords.x.to_le_bytes());
+    out.extend_from_slice(&input.coords.y.to_le_bytes());
+    out.extend_from_slice(&u32::from(u8::from(input.coords.z)).to_le_bytes());
     out.extend_from_slice(&usable_indices.to_le_bytes());
-    out.extend_from_slice(&(layer_name_str.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(style_layer_id.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(input.source_layer.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(input.style_layer_id.len() as u32).to_le_bytes());
     out.extend_from_slice(&(raw_vertices.len() as u32).to_le_bytes());
     out.extend_from_slice(&(raw_indices.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(feature_indices.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(feature_colors.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(feature_sort_keys.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(input.feature_indices.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(input.feature_colors.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(input.feature_sort_keys.len() as u32).to_le_bytes());
     out.extend_from_slice(&(paint_slice.len() as u32).to_le_bytes());
     out.extend_from_slice(&shared_key.to_le_bytes());
 
-    out.extend_from_slice(layer_name_str.as_bytes());
-    out.extend_from_slice(style_layer_id.as_bytes());
+    out.extend_from_slice(input.source_layer.as_bytes());
+    out.extend_from_slice(input.style_layer_id.as_bytes());
     out.extend_from_slice(bytemuck::cast_slice(&raw_vertices));
     drop(raw_vertices);
     out.extend_from_slice(bytemuck::cast_slice(&raw_indices));
     drop(raw_indices);
-    out.extend_from_slice(bytemuck::cast_slice(&feature_indices));
-    drop(feature_indices);
-    out.extend_from_slice(bytemuck::cast_slice(&feature_colors));
-    drop(feature_colors);
-    out.extend_from_slice(bytemuck::cast_slice(&feature_sort_keys));
-    drop(feature_sort_keys);
+    out.extend_from_slice(bytemuck::cast_slice(&input.feature_indices));
+    drop(input.feature_indices);
+    out.extend_from_slice(bytemuck::cast_slice(&input.feature_colors));
+    drop(input.feature_colors);
+    out.extend_from_slice(bytemuck::cast_slice(&input.feature_sort_keys));
+    drop(input.feature_sort_keys);
     out.extend_from_slice(paint_slice);
     out
 }
@@ -192,15 +192,17 @@ pub(super) fn peek_paint_bytes(bytes: &[u8]) -> Option<&[u8]> {
     let paint_start = HEADER_BYTES
         + parsed.layer_name_len
         + parsed.style_layer_id_len
-        + parsed.vertex_count * std::mem::size_of::<ShaderVertex>()
-        + parsed.index_count * 4
+        + parsed.vertex_count * parsed.format.vertex_stride()
+        + parsed.index_count * parsed.format.index_stride()
         + parsed.feature_index_count * 4
         + parsed.feature_color_count * 16
         + parsed.feature_sort_key_count * 4;
     bytes.get(paint_start..paint_start + parsed.paint_bytes_len)
 }
 
-pub(super) fn decode_bucket_from_bytes(bytes: &[u8]) -> Option<AvailableVectorLayerBucket> {
+fn decode_bucket_with_paint_from_bytes(
+    bytes: &[u8],
+) -> Option<(AvailableVectorLayerBucket, Option<&[u8]>)> {
     let hdr = bytes.first_chunk::<HEADER_BYTES>()?;
     let h = parse_header(hdr, bytes.len())?;
     let mut cur = HEADER_BYTES;
@@ -220,13 +222,18 @@ pub(super) fn decode_bucket_from_bytes(bytes: &[u8]) -> Option<AvailableVectorLa
         style_raw.to_owned()
     };
 
-    let mut vertices = vec![ShaderVertex::zeroed(); h.vertex_count];
-    bytemuck::cast_slice_mut(&mut vertices).copy_from_slice(take(
-        &mut cur,
-        h.vertex_count * std::mem::size_of::<ShaderVertex>(),
-    )?);
-    let mut indices = vec![0_u32; h.index_count];
-    bytemuck::cast_slice_mut(&mut indices).copy_from_slice(take(&mut cur, h.index_count * 4)?);
+    let buffer = build_decoded_buffer(
+        h.format,
+        h.usable_indices,
+        h.shared_geometry_key,
+        h.vertex_count,
+        h.index_count,
+        |v_dst, i_dst| {
+            v_dst.copy_from_slice(take(&mut cur, v_dst.len())?);
+            i_dst.copy_from_slice(take(&mut cur, i_dst.len())?);
+            Some(())
+        },
+    )?;
     let mut feature_indices = vec![0_u32; h.feature_index_count];
     bytemuck::cast_slice_mut(&mut feature_indices)
         .copy_from_slice(take(&mut cur, h.feature_index_count * 4)?);
@@ -236,17 +243,38 @@ pub(super) fn decode_bucket_from_bytes(bytes: &[u8]) -> Option<AvailableVectorLa
     let mut feature_sort_keys = vec![0.0_f32; h.feature_sort_key_count];
     bytemuck::cast_slice_mut(&mut feature_sort_keys)
         .copy_from_slice(take(&mut cur, h.feature_sort_key_count * 4)?);
+    let paint_slice = (h.paint_bytes_len > 0)
+        .then(|| take(&mut cur, h.paint_bytes_len))
+        .flatten();
 
-    Some(AvailableVectorLayerBucket {
-        coords: h.coords,
-        source_layer,
-        style_layer_id,
-        buffer: OverAlignedVertexBuffer::from_vecs(vertices, indices, h.usable_indices)
-            .with_shared_geometry_key(h.shared_geometry_key),
-        feature_indices,
-        feature_colors,
-        feature_sort_keys,
-    })
+    Some((
+        AvailableVectorLayerBucket {
+            coords: h.coords,
+            source_layer,
+            style_layer_id,
+            buffer,
+            feature_indices,
+            feature_colors,
+            feature_sort_keys,
+        },
+        paint_slice,
+    ))
+}
+
+pub(super) fn decode_bucket_from_bytes(bytes: &[u8]) -> Option<AvailableVectorLayerBucket> {
+    decode_bucket_with_paint_from_bytes(bytes).map(|(bucket, _)| bucket)
+}
+
+#[cfg(any(test, feature = "renderer"))]
+pub(crate) fn decode_from_bytes(
+    bytes: &[u8],
+) -> Option<(
+    Box<AvailableVectorLayerBucket>,
+    Option<Vec<BucketFeatureEntry>>,
+)> {
+    let (bucket, paint_slice) = decode_bucket_with_paint_from_bytes(bytes)?;
+    let paint = paint_slice.and_then(decode_feature_paint);
+    Some((Box::new(bucket), paint))
 }
 
 #[cfg(any(test, feature = "renderer"))]
@@ -288,10 +316,18 @@ pub(crate) fn decode_from_js_slice(
         style_raw
     };
 
-    let mut vertices = vec![ShaderVertex::zeroed(); h.vertex_count];
-    copy_js(&mut cur, bytemuck::cast_slice_mut(&mut vertices));
-    let mut indices = vec![0_u32; h.index_count];
-    copy_js(&mut cur, bytemuck::cast_slice_mut(&mut indices));
+    let buffer = build_decoded_buffer(
+        h.format,
+        h.usable_indices,
+        h.shared_geometry_key,
+        h.vertex_count,
+        h.index_count,
+        |v_dst, i_dst| {
+            copy_js(&mut cur, v_dst);
+            copy_js(&mut cur, i_dst);
+            Some(())
+        },
+    )?;
     let mut feature_indices = vec![0_u32; h.feature_index_count];
     copy_js(&mut cur, bytemuck::cast_slice_mut(&mut feature_indices));
     let mut feature_colors = vec![[0.0_f32; 4]; h.feature_color_count];
@@ -312,8 +348,7 @@ pub(crate) fn decode_from_js_slice(
             coords: h.coords,
             source_layer,
             style_layer_id,
-            buffer: OverAlignedVertexBuffer::from_vecs(vertices, indices, h.usable_indices)
-                .with_shared_geometry_key(h.shared_geometry_key),
+            buffer,
             feature_indices,
             feature_colors,
             feature_sort_keys,

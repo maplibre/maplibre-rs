@@ -27,9 +27,12 @@ use crate::{
     style::Style,
 };
 mod covering;
-pub(crate) use covering::style_elevated_headroom_meters;
 #[cfg(test)]
 pub(crate) use covering::tests::sea_eye;
+pub(crate) use covering::{
+    compute_globe_anchor, eligible_globe_anchor_key, needs_vector_stencil_borders,
+    style_elevated_headroom_meters, GlobeCoveringAnchor,
+};
 pub use covering::{
     covering_region, raster_source_regions, terrain_region, view_region_for_projection,
     CoveringRequest,
@@ -111,6 +114,7 @@ pub struct ProjectionGpuResources {
     flat_bind_group: wgpu::BindGroup,
     /// Latest uploaded `ShaderProjectionData::transition` (`f32::to_bits`) for pipeline selection.
     transition_bits: std::sync::atomic::AtomicU32,
+    last_uploaded: Option<[u8; std::mem::size_of::<ShaderProjectionData>()]>,
 }
 
 impl Drop for ProjectionGpuResources {
@@ -179,6 +183,7 @@ impl ProjectionGpuResources {
             flat_buffer,
             flat_bind_group,
             transition_bits: std::sync::atomic::AtomicU32::new(initial_data.transition.to_bits()),
+            last_uploaded: None,
         }
     }
 
@@ -209,17 +214,28 @@ impl ProjectionGpuResources {
         &self.bind_group
     }
 
-    /// Uploads projection state for the current frame.
+    /// Uploads projection state for the current frame when its GPU bytes changed.
     pub fn upload(
-        &self,
+        &mut self,
         queue: &crate::render::upload_queue::UploadQueue,
         data: ShaderProjectionData,
     ) {
+        let bytes = bytemuck::bytes_of(&data);
+        if self
+            .last_uploaded
+            .as_ref()
+            .is_some_and(|prev| prev.as_slice() == bytes)
+        {
+            return;
+        }
         self.transition_bits.store(
             data.transition.to_bits(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&data));
+        queue.write_buffer(&self.buffer, 0, bytes);
+        if let Ok(arr) = bytes.try_into() {
+            self.last_uploaded = Some(arr);
+        }
     }
 }
 
@@ -347,7 +363,7 @@ pub fn projection_data_for_view(
 
 /// The zoom from which the shaders project globe positions relative to the view's centre: a
 /// pixel is about 20 m there, and the metres global f32 coordinates round to start to show.
-const PRECISE_GLOBE_ZOOM: f64 = 12.0;
+pub(crate) const PRECISE_GLOBE_ZOOM: f64 = 12.0;
 
 /// The centre the shaders project globe positions relative to: the f32 Mercator position
 /// nearest the globe camera's centre on the ground, with its clip position and body-centre

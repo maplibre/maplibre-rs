@@ -1,6 +1,9 @@
 //! Frame rendering, redraw polling, and rendered-feature query C ABI exports.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "C ABI render exports validate raw pointers and copy RGBA8 output slices"
+)]
 
 use std::ffi::{c_char, CString};
 
@@ -47,6 +50,7 @@ pub unsafe extern "C" fn maplibre_map_render_rgba8(
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
+            .filter(|&n| n <= isize::MAX as usize)
             .ok_or(FfiError::InvalidSize { width, height })?;
         if out_rgba_len < expected {
             return Err(FfiError::InvalidBufferLength {

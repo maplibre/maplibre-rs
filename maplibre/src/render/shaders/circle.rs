@@ -23,6 +23,17 @@ pub fn pack_dynamic_circle_radii(radius: f32, radius_next: f32) -> FillShaderFea
     }
 }
 
+/// Packs identical `[radius, radius]` screen-pixel radii with a single f16 conversion.
+#[inline]
+pub fn pack_dynamic_circle_radius_uniform(radius: f32) -> FillShaderFeatureMetadata {
+    let half = u32::from(f32_to_f16_bits(radius.max(0.0)));
+    let packed = half | (half << 16);
+    let non_zero = if packed == 0 { 0x8000_0000 } else { packed };
+    FillShaderFeatureMetadata {
+        color: non_zero.to_le_bytes(),
+    }
+}
+
 /// The circle layer shader pair; the fragment output matches `format`.
 pub struct CircleShader {
     /// Colour format of the render target the circles draw into.
@@ -33,8 +44,14 @@ impl Shader for CircleShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
             source: concat!(
-                include_str!("projection.vertex.wgsl"),
-                include_str!("circle.vertex.wgsl")
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/projection.vertex.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/circle.vertex.wgsl"
+                ))
             ),
             entry_point: "main",
             buffers: vec![
@@ -86,7 +103,10 @@ impl Shader for CircleShader {
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("circle.fragment.wgsl"),
+            source: include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/circle.fragment.wgsl"
+            )),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,
@@ -121,12 +141,16 @@ impl Shader for CircleFeatureStrokeShader {
             format: self.format,
         }
         .describe_vertex();
-        base.buffers[2] = circle_layer_layout(false, true);
-        base.buffers[3] = VertexBufferLayout {
-            array_stride: 2 * std::mem::size_of::<FillShaderFeatureMetadata>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: wgpu::vertex_attr_array![8 => Unorm8x4, 3 => Unorm8x4].to_vec(),
-        };
+        if let Some(slot) = base.buffers.get_mut(2) {
+            *slot = circle_layer_layout(false, true);
+        }
+        if let Some(slot) = base.buffers.get_mut(3) {
+            *slot = VertexBufferLayout {
+                array_stride: 2 * std::mem::size_of::<FillShaderFeatureMetadata>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: wgpu::vertex_attr_array![8 => Unorm8x4, 3 => Unorm8x4].to_vec(),
+            };
+        }
         base
     }
 
@@ -151,12 +175,16 @@ impl Shader for CircleDynamicRadiusShader {
             format: self.format,
         }
         .describe_vertex();
-        base.buffers[2] = circle_layer_layout(true, false);
-        base.buffers[3] = VertexBufferLayout {
-            array_stride: 2 * std::mem::size_of::<FillShaderFeatureMetadata>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: wgpu::vertex_attr_array![8 => Unorm8x4, 15 => Uint32].to_vec(),
-        };
+        if let Some(slot) = base.buffers.get_mut(2) {
+            *slot = circle_layer_layout(true, false);
+        }
+        if let Some(slot) = base.buffers.get_mut(3) {
+            *slot = VertexBufferLayout {
+                array_stride: 2 * std::mem::size_of::<FillShaderFeatureMetadata>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: wgpu::vertex_attr_array![8 => Unorm8x4, 15 => Uint32].to_vec(),
+            };
+        }
         base
     }
 
@@ -197,7 +225,7 @@ fn circle_layer_layout(include_stroke: bool, include_zero_dyn_radius: bool) -> V
         },
     ]);
     VertexBufferLayout {
-        array_stride: 0,
+        array_stride: std::mem::size_of::<ShaderLayerMetadata>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes,
     }

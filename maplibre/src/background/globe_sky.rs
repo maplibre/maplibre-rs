@@ -8,6 +8,7 @@
 use cgmath::{InnerSpace, Vector3};
 
 use crate::{
+    projection::globe::camera::GlobeCameraState,
     render::{projection::globe_camera_for_view, shaders::SkyLayerMetadata, view_state::ViewState},
     style::sky::SkySpecification,
 };
@@ -40,6 +41,15 @@ pub fn globe_sky_metadata(
     view_state: &ViewState,
 ) -> Option<SkyLayerMetadata> {
     let camera = globe_camera_for_view(view_state).ok()?;
+    globe_sky_metadata_with_camera(sky, view_state, &camera)
+}
+
+/// Same as [`globe_sky_metadata`], reusing an already-resolved [`GlobeCameraState`].
+pub(crate) fn globe_sky_metadata_with_camera(
+    sky: &SkySpecification,
+    view_state: &ViewState,
+    camera: &GlobeCameraState,
+) -> Option<SkyLayerMetadata> {
     let colors = sky.colors_at(view_state.zoom().value());
     let inverse_projection = camera.inverse_projection().cast::<f32>()?;
     let eye = camera.camera_position();
@@ -62,7 +72,7 @@ pub fn globe_sky_metadata(
     Some(SkyLayerMetadata {
         sky_color: colors.sky,
         horizon_color: colors.horizon,
-        horizon: view_state.horizon_line().to_shader(),
+        horizon: [0.0; 4],
         blend: [blend_angle, 0.0, -1.0, 0.0],
         inverse_projection: inverse_projection.into(),
         up_and_horizon: [up_view.x, up_view.y, up_view.z, horizon_elevation],

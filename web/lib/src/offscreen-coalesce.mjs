@@ -29,10 +29,10 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
     let inputMicrotaskQueued = false;
 
     let queuedJump = null;
-    let jumpInFlight = false;
+    let jumpInFlight = null;
     let jumpFlushScheduled = false;
     const queuedGeoJson = new Map();
-    const geoJsonInFlight = new Set();
+    const geoJsonInFlight = new Map();
     let geoJsonFlushScheduled = false;
     let geoJsonChannel = null;
 
@@ -123,22 +123,26 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
 
     const dispatchQueuedJump = () => {
         jumpFlushScheduled = false;
-        if (isClosed() || jumpInFlight || !queuedJump) return;
+        if (isClosed() || jumpInFlight !== null || !queuedJump) return;
         const batch = queuedJump;
         queuedJump = null;
-        jumpInFlight = true;
-        rawRpc("jumpTo", [batch.options]).then(
+        const tracked = rawRpc("jumpTo", [batch.options]).then(
             res => {
-                jumpInFlight = false;
+                if (jumpInFlight === tracked) {
+                    jumpInFlight = null;
+                }
                 for (const w of batch.waiters) w.resolve(res);
                 if (queuedJump) dispatchQueuedJump();
             },
             err => {
-                jumpInFlight = false;
+                if (jumpInFlight === tracked) {
+                    jumpInFlight = null;
+                }
                 for (const w of batch.waiters) w.reject(err);
                 if (queuedJump) dispatchQueuedJump();
             },
         );
+        jumpInFlight = tracked;
     };
 
     const jumpTo = options => {
@@ -150,7 +154,7 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
             } else {
                 queuedJump = {options, waiters: [{resolve, reject}]};
             }
-            if (!jumpInFlight && !jumpFlushScheduled) {
+            if (jumpInFlight === null && !jumpFlushScheduled) {
                 jumpFlushScheduled = true;
                 queueMicrotask(dispatchQueuedJump);
             }
@@ -162,7 +166,6 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
         const batch = queuedGeoJson.get(source);
         if (!batch) return;
         queuedGeoJson.delete(source);
-        geoJsonInFlight.add(source);
         let rpcPromise;
         if (utf8Encoder) {
             try {
@@ -174,7 +177,6 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
                 const bytes = utf8Encoder.encode(text);
                 rpcPromise = rawRpc("setGeoJsonBytes", [source, bytes, wasString], [bytes.buffer]);
             } catch (err) {
-                geoJsonInFlight.delete(source);
                 for (const w of batch.waiters) w.reject(err);
                 if (queuedGeoJson.has(source)) dispatchQueuedGeoJson(source);
                 return;
@@ -182,7 +184,7 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
         } else {
             rpcPromise = rawRpc("setGeoJsonData", [source, batch.data]);
         }
-        rpcPromise.then(
+        const tracked = rpcPromise.then(
             res => {
                 geoJsonInFlight.delete(source);
                 for (const w of batch.waiters) w.resolve(res);
@@ -194,6 +196,7 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
                 if (queuedGeoJson.has(source)) dispatchQueuedGeoJson(source);
             },
         );
+        geoJsonInFlight.set(source, tracked);
     };
 
     const flushQueuedGeoJson = () => {
@@ -216,7 +219,7 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
             geoJsonChannel.port1.ref?.();
             geoJsonChannel.port2.postMessage(0);
         } else {
-            setTimeout(flushQueuedGeoJson, 0);
+            queueMicrotask(flushQueuedGeoJson);
         }
     };
 
@@ -236,11 +239,46 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
 
     const flushBeforeOrderedRpc = () => {
         flushInput();
-        if (queuedJump && !jumpInFlight) {
+        if (queuedJump && jumpInFlight === null) {
             dispatchQueuedJump();
         }
         if (queuedGeoJson.size > 0) {
             flushQueuedGeoJson();
+        }
+    };
+
+    const waitGeoJsonSettled = async () => {
+        while (!isClosed()) {
+            if (queuedGeoJson.size > 0) {
+                flushQueuedGeoJson();
+            }
+            if (geoJsonInFlight.size === 0 && queuedGeoJson.size === 0) {
+                return;
+            }
+            await Promise.allSettled(Array.from(geoJsonInFlight.values()));
+        }
+    };
+
+    const waitPendingSettled = async () => {
+        while (!isClosed()) {
+            flushInput();
+            if (queuedJump && jumpInFlight === null) {
+                dispatchQueuedJump();
+            }
+            if (queuedGeoJson.size > 0) {
+                flushQueuedGeoJson();
+            }
+            const pending = [];
+            if (jumpInFlight !== null) {
+                pending.push(jumpInFlight);
+            }
+            for (const p of geoJsonInFlight.values()) {
+                pending.push(p);
+            }
+            if (pending.length === 0 && !queuedJump && queuedGeoJson.size === 0) {
+                return;
+            }
+            await Promise.allSettled(pending);
         }
     };
 
@@ -250,6 +288,7 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
         }
         inputRafId = null;
         inputMicrotaskQueued = false;
+        jumpFlushScheduled = false;
         geoJsonFlushScheduled = false;
         if (geoJsonChannel) {
             geoJsonChannel.port1.onmessage = null;
@@ -278,6 +317,8 @@ export const createOffscreenCoalescer = (post, rawRpc, isClosed) => {
         queueTouchMove,
         jumpTo,
         setGeoJsonData,
+        waitGeoJsonSettled,
+        waitPendingSettled,
         flushBeforeOrderedRpc,
         rejectQueued,
     };

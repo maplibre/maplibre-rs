@@ -40,6 +40,38 @@ async fn sixteen_samples_are_supported_when_advertised() {
 }
 
 #[tokio::test]
+async fn the_multisampled_color_target_is_transient_only_alongside_transient_depth() {
+    let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let transient = wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+    let mut surface = surface_with_flags(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4).await;
+    let allow = |surface: &mut Surface, usages| {
+        let Head::Headless(texture) = surface.head_mut() else {
+            panic!("offscreen surface");
+        };
+        Arc::get_mut(texture)
+            .expect("unique texture")
+            .texture_format_features
+            .allowed_usages = usages;
+    };
+
+    allow(&mut surface, attachment | transient);
+    assert_eq!(
+        surface.multisampling_usage(attachment | transient),
+        attachment | transient
+    );
+    assert_eq!(
+        surface.multisampling_usage(attachment | wgpu::TextureUsages::TEXTURE_BINDING),
+        attachment
+    );
+
+    allow(&mut surface, attachment);
+    assert_eq!(
+        surface.multisampling_usage(attachment | transient),
+        attachment
+    );
+}
+
+#[tokio::test]
 async fn an_invalid_sample_count_falls_back_to_a_valid_frame() {
     use crate::{
         headless::{create_headless_renderer_with_settings, map::HeadlessMap},
@@ -156,5 +188,34 @@ async fn oversized_surface_dimensions_clamp_to_device_max_texture_dimension_2d()
     assert!(
         scope.pop().await.is_none(),
         "clamped resize must not fail validation"
+    );
+}
+
+#[test]
+fn wasm32_prefers_premultiplied_alpha_when_supported() {
+    use wgpu::CompositeAlphaMode;
+    assert_eq!(
+        window::select_alpha_mode(
+            true,
+            &[
+                CompositeAlphaMode::Opaque,
+                CompositeAlphaMode::PreMultiplied
+            ]
+        ),
+        CompositeAlphaMode::PreMultiplied
+    );
+    assert_eq!(
+        window::select_alpha_mode(true, &[CompositeAlphaMode::Opaque]),
+        CompositeAlphaMode::Auto
+    );
+    assert_eq!(
+        window::select_alpha_mode(
+            false,
+            &[
+                CompositeAlphaMode::Opaque,
+                CompositeAlphaMode::PreMultiplied
+            ]
+        ),
+        CompositeAlphaMode::Auto
     );
 }

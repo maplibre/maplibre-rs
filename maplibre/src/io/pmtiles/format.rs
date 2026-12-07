@@ -1,6 +1,12 @@
 //! The PMTiles v3 layout: a fixed header, varint-encoded directories, and tile IDs that
 //! number tiles zoom by zoom along a Hilbert curve.
 
+#[cfg(any(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "font-shaping",
+    feature = "thread-safe-futures"
+))]
 use std::io::Read;
 
 use thiserror::Error;
@@ -72,16 +78,29 @@ pub struct Header {
     pub center: (f64, f64, u8),
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64, PmtilesFormatError> {
+    let slice = bytes
+        .get(at..at + 8)
+        .ok_or(PmtilesFormatError::Truncated("header"))?;
     let mut word = [0; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(word)
+    word.copy_from_slice(slice);
+    Ok(u64::from_le_bytes(word))
 }
 
-fn degrees_at(bytes: &[u8], at: usize) -> f64 {
+fn degrees_at(bytes: &[u8], at: usize) -> Result<f64, PmtilesFormatError> {
+    let slice = bytes
+        .get(at..at + 4)
+        .ok_or(PmtilesFormatError::Truncated("header"))?;
     let mut word = [0; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    f64::from(i32::from_le_bytes(word)) / 1e7
+    word.copy_from_slice(slice);
+    Ok(f64::from(i32::from_le_bytes(word)) / 1e7)
+}
+
+fn byte_at(bytes: &[u8], at: usize) -> Result<u8, PmtilesFormatError> {
+    bytes
+        .get(at)
+        .copied()
+        .ok_or(PmtilesFormatError::Truncated("header"))
 }
 
 impl Header {
@@ -90,30 +109,40 @@ impl Header {
         if bytes.len() < HEADER_BYTES as usize {
             return Err(PmtilesFormatError::Truncated("header"));
         }
-        if &bytes[..7] != b"PMTiles" || bytes[7] != 3 {
+        if bytes.get(..7) != Some(b"PMTiles".as_slice()) || byte_at(bytes, 7)? != 3 {
             return Err(PmtilesFormatError::NotPmtiles);
         }
         Ok(Self {
-            root: (u64_at(bytes, 8), u64_at(bytes, 16)),
-            metadata: (u64_at(bytes, 24), u64_at(bytes, 32)),
-            leaves_offset: u64_at(bytes, 40),
-            tiles_offset: u64_at(bytes, 56),
-            internal_compression: bytes[97],
-            tile_compression: bytes[98],
-            tile_type: bytes[99],
-            zooms: (bytes[100], bytes[101]),
+            root: (u64_at(bytes, 8)?, u64_at(bytes, 16)?),
+            metadata: (u64_at(bytes, 24)?, u64_at(bytes, 32)?),
+            leaves_offset: u64_at(bytes, 40)?,
+            tiles_offset: u64_at(bytes, 56)?,
+            internal_compression: byte_at(bytes, 97)?,
+            tile_compression: byte_at(bytes, 98)?,
+            tile_type: byte_at(bytes, 99)?,
+            zooms: (byte_at(bytes, 100)?, byte_at(bytes, 101)?),
             bounds: [
-                degrees_at(bytes, 102),
-                degrees_at(bytes, 106),
-                degrees_at(bytes, 110),
-                degrees_at(bytes, 114),
+                degrees_at(bytes, 102)?,
+                degrees_at(bytes, 106)?,
+                degrees_at(bytes, 110)?,
+                degrees_at(bytes, 114)?,
             ],
-            center: (degrees_at(bytes, 119), degrees_at(bytes, 123), bytes[118]),
+            center: (
+                degrees_at(bytes, 119)?,
+                degrees_at(bytes, 123)?,
+                byte_at(bytes, 118)?,
+            ),
         })
     }
 }
 
-/// Undoes `compression` (1 none, 2 gzip).
+/// Undoes `compression` (1 none, 2 gzip) synchronously when `flate2` is available.
+#[cfg(any(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "font-shaping",
+    feature = "thread-safe-futures"
+))]
 pub fn decompress(
     compression: u8,
     bytes: Vec<u8>,
@@ -131,6 +160,93 @@ pub fn decompress(
         }
         other => Err(PmtilesFormatError::Compression(other)),
     }
+}
+
+/// Undoes `compression` (1 none, 2 gzip) asynchronously using `DecompressionStream("gzip")` on
+/// render-free web builds without `flate2`, or sync `flate2` elsewhere.
+pub(super) async fn decompress_async(
+    compression: u8,
+    bytes: Vec<u8>,
+    what: &'static str,
+) -> Result<Vec<u8>, PmtilesFormatError> {
+    #[cfg(any(
+        test,
+        not(target_arch = "wasm32"),
+        feature = "font-shaping",
+        feature = "thread-safe-futures"
+    ))]
+    {
+        decompress(compression, bytes, what)
+    }
+    #[cfg(not(any(
+        test,
+        not(target_arch = "wasm32"),
+        feature = "font-shaping",
+        feature = "thread-safe-futures"
+    )))]
+    match compression {
+        0 | 1 => Ok(bytes),
+        2 => decompress_gzip_web(bytes, what).await,
+        other => Err(PmtilesFormatError::Compression(other)),
+    }
+}
+
+#[cfg(not(any(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "font-shaping",
+    feature = "thread-safe-futures"
+)))]
+async fn decompress_gzip_web(
+    bytes: Vec<u8>,
+    what: &'static str,
+) -> Result<Vec<u8>, PmtilesFormatError> {
+    use wasm_bindgen::JsCast;
+    let err = |msg: wasm_bindgen::JsValue| PmtilesFormatError::Decompress {
+        what,
+        source: std::io::Error::other(msg.as_string().unwrap_or_else(|| "js error".to_owned())),
+    };
+    let global = js_sys::global();
+    let ds_ctor: js_sys::Function = js_sys::Reflect::get(
+        &global,
+        &wasm_bindgen::JsValue::from_str("DecompressionStream"),
+    )
+    .map_err(err)?
+    .dyn_into()
+    .map_err(err)?;
+    let ds = js_sys::Reflect::construct(
+        &ds_ctor,
+        &js_sys::Array::of1(&wasm_bindgen::JsValue::from_str("gzip")),
+    )
+    .map_err(err)?;
+    let u8_arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let parts = js_sys::Array::of1(&u8_arr);
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(err)?;
+    let stream_fn: js_sys::Function =
+        js_sys::Reflect::get(&blob, &wasm_bindgen::JsValue::from_str("stream"))
+            .map_err(err)?
+            .dyn_into()
+            .map_err(err)?;
+    let readable = stream_fn.call0(&blob).map_err(err)?;
+    let pipe_fn: js_sys::Function =
+        js_sys::Reflect::get(&readable, &wasm_bindgen::JsValue::from_str("pipeThrough"))
+            .map_err(err)?
+            .dyn_into()
+            .map_err(err)?;
+    let decompressed = pipe_fn.call1(&readable, &ds).map_err(err)?;
+    let resp_ctor: js_sys::Function =
+        js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("Response"))
+            .map_err(err)?
+            .dyn_into()
+            .map_err(err)?;
+    let resp_val =
+        js_sys::Reflect::construct(&resp_ctor, &js_sys::Array::of1(&decompressed)).map_err(err)?;
+    let resp: web_sys::Response = resp_val.dyn_into().map_err(err)?;
+    let ab_promise = resp.array_buffer().map_err(err)?;
+    let ab = wasm_bindgen_futures::JsFuture::from(ab_promise)
+        .await
+        .map_err(err)?;
+    Ok(js_sys::Uint8Array::new(&ab).to_vec())
 }
 
 /// One directory entry: a run of tiles stored at one place, or with no run a leaf directory.
@@ -190,13 +306,16 @@ pub fn parse_directory(bytes: &[u8]) -> Result<Vec<Entry>, PmtilesFormatError> {
     for entry in &mut entries {
         entry.length = varint(bytes, &mut at)?;
     }
-    for index in 0..count {
+    let mut prev_end = None;
+    for entry in &mut entries {
         let value = varint(bytes, &mut at)?;
-        entries[index].offset = match (value, index.checked_sub(1)) {
+        let offset = match (value, prev_end) {
             // Zero continues right after the previous entry's bytes.
-            (0, Some(previous)) => entries[previous].offset + entries[previous].length,
+            (0, Some(end)) => end,
             (value, _) => value.saturating_sub(1),
         };
+        entry.offset = offset;
+        prev_end = Some(offset + entry.length);
     }
     Ok(entries)
 }
@@ -215,7 +334,7 @@ pub fn find(entries: &[Entry], tile_id: u64) -> Option<Found> {
     let index = entries
         .partition_point(|entry| entry.tile_id <= tile_id)
         .checked_sub(1)?;
-    let entry = entries[index];
+    let entry = *entries.get(index)?;
     if entry.run_length == 0 {
         return Some(Found::Leaf(entry));
     }

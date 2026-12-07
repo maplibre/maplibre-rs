@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod clip;
+mod emit;
 mod round;
 pub(super) use clip::clipped;
 use clip::{is_hole, normalized_rings, on_clipped_edge, rings, signed_area};
@@ -59,6 +60,8 @@ pub struct ExtrusionOptions {
     /// Tile units past the tile's edge to which the polygons are clipped, for geometry that is
     /// not clipped already; translucent volumes default to `0.0` so tiles partition cleanly.
     pub clip_buffer: Option<f32>,
+    /// Whether this layer samples `fill-extrusion-pattern` and needs wall `edge_distance` encoded.
+    pub has_pattern: bool,
     /// Zoom levels the tile is drawn past its own: the zoom the heights are evaluated at less
     /// the zoom of the tile's coordinates.
     pub overscale: u8,
@@ -78,6 +81,7 @@ impl ExtrusionOptions {
             rounded_corner_distance: paint.fill_extrusion_rounded_corner_distance.clone(),
             translucent,
             clip_buffer: translucent.then_some(0.0),
+            has_pattern: paint.fill_extrusion_pattern.is_some(),
             overscale: overscaling.log2().round().clamp(0.0, f64::from(u8::MAX)) as u8,
         }
     }
@@ -108,6 +112,8 @@ pub struct ExtrusionHeights {
     pub translucent: bool,
     /// Whether walls lying along `0` or `4096` are suppressed as tile-partition seams.
     pub suppress_tile_boundary_walls: bool,
+    /// Whether wall vertices should preserve non-zero `edge_distance` for textured patterns.
+    pub has_pattern: bool,
 }
 
 impl ExtrusionHeights {
@@ -162,6 +168,7 @@ impl ExtrusionHeights {
             rounded_corner_distance: evaluate(&options.rounded_corner_distance, zoom),
             translucent: options.translucent,
             suppress_tile_boundary_walls: options.clip_buffer == Some(0.0),
+            has_pattern: options.has_pattern,
         }
     }
 
@@ -180,6 +187,7 @@ impl ExtrusionHeights {
             rounded_corner_distance: 0.0,
             translucent: false,
             suppress_tile_boundary_walls: false,
+            has_pattern: false,
         }
     }
 
@@ -252,7 +260,7 @@ fn push_wall<I: From<VertexId>>(
         let scale = if top { 2.0 } else { 1.0 };
         let mut vertex = ShaderVertex::new(point, [normal[0] * scale, normal[1] * scale]);
         heights.apply(&mut vertex, top);
-        vertex.edge_distance = distance;
+        vertex.edge_distance = if heights.has_pattern { distance } else { 0.0 };
         buffer.vertices.push(vertex);
     }
     buffer.indices.extend([0, 1, 2, 0, 2, 3].map(index));
@@ -284,7 +292,7 @@ where
 }
 
 pub(super) fn extrude_with_tessellator<I>(
-    (tessellator, earcut): (&mut FillTessellator, &mut super::earcut_fill::PolygonEarcut),
+    tessellators: (&mut FillTessellator, &mut super::earcut_fill::PolygonEarcut),
     path: &Path,
     heights: ExtrusionHeights,
     buffer: &mut VertexBuffers<ShaderVertex, I>,
@@ -299,171 +307,44 @@ where
     let rounded = round::build_rounded_extrusion(path, heights);
     let active_path = rounded.as_ref().map_or(path, |(p, _)| p);
 
-    if heights.part != ExtrusionPart::Walls {
-        let cap_vertex_start = buffer.vertices.len();
-        let cap_index_start = buffer.indices.len();
-        if !earcut.try_triangulate(active_path, true, buffer, |pos| {
-            let mut output = ShaderVertex::new(pos, [0.0, 0.0]);
-            heights.apply(&mut output, true);
-            output
-        }) {
-            tessellator
-                .tessellate_path(
-                    active_path,
-                    &FillOptions::tolerance(tolerance).with_fill_rule(FillRule::EvenOdd),
-                    &mut BuffersBuilder::new(buffer, RoofVertex { heights }),
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        let after_cap_vertices = buffer.vertices.len();
-        refine_roof(buffer, cap_index_start)?;
-        if heights.part == ExtrusionPart::Floor {
-            for vertex in &mut buffer.vertices[cap_vertex_start..] {
-                vertex.normal = FLOOR_NORMAL;
-                heights.apply(vertex, false);
-            }
-            orient_cap_triangles(buffer, cap_index_start..buffer.indices.len(), false);
+    let earcut_used = if heights.part != ExtrusionPart::Walls {
+        let (earcut_used, finished) = emit::extrude_caps(
+            (tessellators.0, &mut *tessellators.1),
+            active_path,
+            heights,
+            buffer,
+            (tolerance, refine_roof),
+        )?;
+        if finished {
             return Ok(());
         }
-        for vertex in &mut buffer.vertices[after_cap_vertices..] {
-            heights.apply(vertex, true);
-        }
-        orient_cap_triangles(buffer, cap_index_start..buffer.indices.len(), true);
-        if heights.part == ExtrusionPart::Roof {
-            return Ok(());
-        }
-        if heights.has_floor() {
-            append_floor_from_roof(
-                buffer,
-                cap_vertex_start..buffer.vertices.len(),
-                cap_index_start..buffer.indices.len(),
-                heights,
-            );
-        }
-    }
+        earcut_used
+    } else {
+        false
+    };
 
     if let Some((_, rounded_rings)) = &rounded {
         round::emit_rounded_walls(buffer, rounded_rings, heights);
         return Ok(());
     }
 
-    let raw_rings = rings(path);
-    let wound_rings;
-    let active_rings = if heights.translucent {
-        wound_rings = normalized_rings(&raw_rings);
-        &wound_rings
-    } else {
-        &raw_rings
-    };
-    for (index, ring) in active_rings.iter().enumerate() {
-        let area = signed_area(ring);
-        if area == 0.0 {
-            continue;
-        }
-        let facing = if is_hole(index, active_rings) {
-            area
+    let owned_rings;
+    let active_rings: &[Vec<[f32; 2]>] = if heights.translucent {
+        if earcut_used {
+            owned_rings = normalized_rings(tessellators.1.last_rings());
         } else {
-            -area
+            let raw_rings = rings(path);
+            owned_rings = normalized_rings(&raw_rings);
         }
-        .signum();
-        let subdivide_agl_wall = heights.base_datum == ElevationDatum::VertexAgl
-            || heights.height_datum == ElevationDatum::VertexAgl;
-        let mut travelled = 0.0;
-        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-            let length = dx.hypot(dy);
-            if on_clipped_edge(*a, *b, heights.suppress_tile_boundary_walls) || length == 0.0 {
-                continue;
-            }
-            if travelled + length > MAX_EDGE_DISTANCE {
-                travelled = 0.0;
-            }
-            let start = travelled;
-            travelled += length;
-            let normal = [facing * dy / length, -facing * dx / length];
-            let steps = if subdivide_agl_wall {
-                (length / 128.0).ceil().max(1.0) as u32
-            } else {
-                1
-            };
-            for step in 0..steps {
-                let t0 = (step as f32) / (steps as f32);
-                let t1 = ((step + 1) as f32) / (steps as f32);
-                let p0 = [a[0] + dx * t0, a[1] + dy * t0];
-                let p1 = if step + 1 == steps {
-                    *b
-                } else {
-                    [a[0] + dx * t1, a[1] + dy * t1]
-                };
-                let d0 = start + length * (1.0 - t0);
-                let d1 = if step + 1 == steps {
-                    start
-                } else {
-                    start + length * (1.0 - t1)
-                };
-                push_wall(buffer, [p0, p1], normal, heights, [d0, d1]);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Ensures every triangle in `range` winds counterclockwise when viewed from outside (`+Up` for
-/// the roof where `east × north` corresponds to `cross_xy < 0`, `-Up` for the floor).
-fn orient_cap_triangles<I>(
-    buffer: &mut VertexBuffers<ShaderVertex, I>,
-    range: std::ops::Range<usize>,
-    upward: bool,
-) where
-    I: Copy + Into<u32>,
-{
-    for tri in range.step_by(3) {
-        if tri + 2 >= buffer.indices.len() {
-            break;
-        }
-        let p0 = buffer.vertices[buffer.indices[tri].into() as usize].position;
-        let p1 = buffer.vertices[buffer.indices[tri + 1].into() as usize].position;
-        let p2 = buffer.vertices[buffer.indices[tri + 2].into() as usize].position;
-        let cross_xy = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-        if (upward && cross_xy > 0.0) || (!upward && cross_xy < 0.0) {
-            buffer.indices.swap(tri + 1, tri + 2);
-        }
-    }
-}
-
-fn append_floor_from_roof<I>(
-    buffer: &mut VertexBuffers<ShaderVertex, I>,
-    roof_vertices: std::ops::Range<usize>,
-    roof_indices: std::ops::Range<usize>,
-    heights: ExtrusionHeights,
-) where
-    I: From<VertexId> + Copy + Into<u32>,
-{
-    let floor_vertex_base = buffer.vertices.len();
-    buffer.vertices.reserve(roof_vertices.len());
-    for index in roof_vertices.clone() {
-        let mut vertex = buffer.vertices[index];
-        vertex.normal = FLOOR_NORMAL;
-        heights.apply(&mut vertex, false);
-        buffer.vertices.push(vertex);
-    }
-    buffer.indices.reserve(roof_indices.len());
-    let remap = |idx: I| -> I {
-        let orig = idx.into() as usize;
-        I::from(VertexId::from_usize(
-            floor_vertex_base + (orig - roof_vertices.start),
-        ))
+        &owned_rings
+    } else if earcut_used {
+        tessellators.1.last_rings()
+    } else {
+        owned_rings = rings(path);
+        &owned_rings
     };
-    for tri in roof_indices.step_by(3) {
-        if tri + 2 >= buffer.indices.len() {
-            break;
-        }
-        let i0 = remap(buffer.indices[tri]);
-        let i1 = remap(buffer.indices[tri + 1]);
-        let i2 = remap(buffer.indices[tri + 2]);
-        // Roof triangles wind +Up (`cross_xy < 0`); swapping `i1` and `i2` winds the floor -Up.
-        buffer.indices.extend([i0, i2, i1]);
-    }
+    emit::extrude_walls(active_rings, heights, buffer);
+    Ok(())
 }
 
 #[cfg(test)]

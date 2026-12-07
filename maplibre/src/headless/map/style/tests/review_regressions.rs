@@ -208,11 +208,11 @@ fn editing_one_style_layer_leaves_other_vector_entries_revisions_untouched() {
     .await;
 
         let entry_rev = |map: &HeadlessMap, id: &str| -> u64 {
-            let Some(Eventually::Initialized(pool)) =
-                map.world().resources.get::<Eventually<VectorBufferPool>>()
-            else {
-                panic!("initialized vector pool");
-            };
+            let pool = match map.world().resources.get::<Eventually<VectorBufferPool>>() {
+                Some(Eventually::Initialized(pool)) => Some(pool),
+                _ => None,
+            }
+            .expect("initialized vector pool");
             pool.index()
                 .get_layers(tile())
                 .expect("tile entries")
@@ -282,5 +282,179 @@ fn recolouring_a_constant_fill_beside_its_outline_keeps_the_tile() {
             "the fill and its outline are told apart without asking a worker for the tile again"
         );
         assert_eq!(center_rgba(&map), [0, 255, 0, 255]);
+    })
+}
+
+#[test]
+fn fill_extrusion_pitched_acute_linestring_renders_transparent() {
+    use crate::headless::map::readback::{FrameReadback, PixelLayout};
+
+    crate::headless::map::test_async::run_async(async {
+        let map = vector_map(json!({
+            "version": 8,
+            "center": [0.0, 0.0],
+            "zoom": 0.0,
+            "pitch": 60.0,
+            "sources": {
+                "parks": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [{
+                            "type": "Feature",
+                            "geometry": {
+                                "type": "LineString",
+                                "coordinates": [[-20.0, -20.0], [20.0, 20.0], [-18.0, -20.0]]
+                            }
+                        }]
+                    }
+                }
+            },
+            "layers": [{
+                "id": "extrusion",
+                "type": "fill-extrusion",
+                "source": "parks",
+                "paint": {
+                    "fill-extrusion-color": "#ff0000",
+                    "fill-extrusion-height": 50000
+                }
+            }]
+        }))
+        .await;
+
+        let mut readback = FrameReadback::new(&map, 64, 64);
+        let mut pixels = vec![0_u8; readback.frame_len(PixelLayout::Rgba8)];
+        readback
+            .read_into_blocking(
+                &map,
+                map.head_texture().expect("head texture"),
+                PixelLayout::Rgba8,
+                &mut pixels,
+            )
+            .expect("readback");
+
+        assert!(
+            pixels.iter().all(|&channel| channel == 0),
+            "pitched acute LineString on fill-extrusion must render completely transparent"
+        );
+    })
+}
+
+#[test]
+fn projection_global_state_switches_projection_live() {
+    crate::headless::map::test_async::run_async(async {
+        let mut map = vector_map(json!({
+            "version": 8,
+            "center": [0.0, 0.0],
+            "zoom": 0.0,
+            "state": { "proj": { "default": "mercator" } },
+            "projection": { "type": ["global-state", "proj"] },
+            "sources": {
+                "parks": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [world_box_feature(json!({"kind": "park"}))]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
+                {"id": "park-fill", "type": "fill", "source": "parks",
+                 "paint": {"fill-color": "#00ff00"}}
+            ]
+        }))
+        .await;
+
+        assert_eq!(
+            map.map_context
+                .style
+                .projection
+                .as_ref()
+                .map(|p| &p.projection_type),
+            Some(&ProjectionType::Mercator)
+        );
+        map.map_context.set_global_state("proj", json!("globe"));
+        map.run_frame().expect("frame after projection switch");
+        assert_eq!(
+            map.map_context
+                .style
+                .projection
+                .as_ref()
+                .map(|p| &p.projection_type),
+            Some(&ProjectionType::Globe)
+        );
+    })
+}
+
+#[test]
+fn line_offset_sharp_corners_render_across_joins_and_signs() {
+    use crate::headless::map::readback::{FrameReadback, PixelLayout};
+
+    crate::headless::map::test_async::run_async(async {
+        for (join, offset) in [
+            ("miter", 6.0),
+            ("miter", -6.0),
+            ("bevel", 6.0),
+            ("round", -6.0),
+        ] {
+            let map = vector_map(json!({
+                "version": 8,
+                "center": [0.0, 0.0],
+                "zoom": 0.0,
+                "sources": {
+                    "parks": {
+                        "type": "geojson",
+                        "data": {
+                            "type": "FeatureCollection",
+                            "features": [{
+                                "type": "Feature",
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[-40.0, -20.0], [0.0, 20.0], [20.0, -20.0]]
+                                }
+                            }]
+                        }
+                    }
+                },
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
+                    {
+                        "id": "road",
+                        "type": "line",
+                        "source": "parks",
+                        "layout": { "line-join": join },
+                        "paint": {
+                            "line-color": "#ff0000",
+                            "line-width": 4.0,
+                            "line-offset": offset
+                        }
+                    }
+                ]
+            }))
+            .await;
+
+            let mut readback = FrameReadback::new(&map, 64, 64);
+            let mut pixels = vec![0_u8; readback.frame_len(PixelLayout::Rgba8)];
+            readback
+                .read_into_blocking(
+                    &map,
+                    map.head_texture().expect("head texture"),
+                    PixelLayout::Rgba8,
+                    &mut pixels,
+                )
+                .expect("readback");
+
+            let red_pixels = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 180 && px[1] < 40 && px[2] < 40)
+                .count();
+            assert!(
+                red_pixels > 20 && red_pixels < 1500,
+                "join={join} offset={offset} produced unexpected red pixel count {red_pixels}"
+            );
+        }
     })
 }

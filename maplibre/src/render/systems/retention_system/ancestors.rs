@@ -8,31 +8,133 @@ use crate::{
         tile_backpressure::is_settled,
         tile_sources::{RasterSourceId, TileKind},
     },
-    render::eventually::{Eventually, Eventually::Initialized},
+    render::{
+        eventually::{Eventually, Eventually::Initialized},
+        eye_covering::FrameLooseCovering,
+        projection::view_region_for_projection,
+        view_state::{ViewState, ViewStatePadding},
+    },
     style::Style,
     tcs::{tiles::Tiles, world::World},
     terrain::{dem_tile_coords, resources::TerrainResources, source::dem_source},
 };
 
-/// Appends active drape requests, drape prefetch requests, non-terrain vector fallback tiles,
-/// and only the raster/DEM fallback ancestors actually needed by tiles whose own source data
-/// (and GPU DEM upload) has not yet settled.
+pub(super) fn bump_arrival_epochs(world: &mut World) {
+    crate::vector::bump_arrival_epoch(world);
+    crate::terrain::bump_dem_arrival_epoch(world);
+    #[cfg(feature = "raster")]
+    crate::raster::bump_raster_arrival_epoch(world);
+}
+
+pub(super) fn retain_requested_vector_tiles(
+    world: &World,
+    style: &Style,
+    view_state: &ViewState,
+    (loose_cache, request_padding, max_zoom, visible_level): (
+        Option<&FrameLooseCovering>,
+        ViewStatePadding,
+        Option<u8>,
+        crate::coords::ZoomLevel,
+    ),
+    in_use: &mut FxHashSet<WorldTileCoords>,
+) {
+    if let Some((cached_view, _, _)) = loose_cache
+        .and_then(|c| c.view_tiles.as_ref())
+        .filter(|(_, padding, _)| *padding == request_padding)
+    {
+        for &coords in cached_view.as_deref().into_iter().flatten() {
+            super::retain_loose_vector_tile(in_use, coords, max_zoom);
+        }
+        return;
+    }
+    if let Some(shared_tiles) = (request_padding == ViewStatePadding::Tight)
+        .then(|| {
+            crate::render::eye_covering::matching_tight_tiles(
+                world,
+                style,
+                view_state,
+                visible_level,
+            )
+        })
+        .flatten()
+    {
+        for &coords in shared_tiles {
+            super::retain_loose_vector_tile(in_use, coords, max_zoom);
+        }
+        return;
+    }
+    match view_region_for_projection(style, view_state, world, visible_level, request_padding) {
+        Ok(Some(requested)) => {
+            for coords in requested.iter() {
+                super::retain_loose_vector_tile(in_use, coords, max_zoom);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "cannot select the requested tiles to keep"),
+    }
+}
+
+pub(super) fn retain_requested_raster_tiles(
+    world: &World,
+    style: &Style,
+    view_state: &ViewState,
+    (loose_cache, request_padding): (Option<&FrameLooseCovering>, ViewStatePadding),
+    in_use: &mut FxHashSet<WorldTileCoords>,
+) {
+    if let Some((cached_raster, _, _)) = loose_cache
+        .and_then(|c| c.raster_regions.as_ref())
+        .filter(|(_, padding, _)| *padding == request_padding)
+    {
+        for (_, tiles) in cached_raster {
+            in_use.extend(tiles.iter().copied());
+        }
+    } else if let Ok(regions) =
+        crate::render::projection::raster_source_regions(style, view_state, world, request_padding)
+    {
+        for (_, tiles) in regions {
+            in_use.extend(tiles);
+        }
+    }
+}
+
+/// Appends active drape requests, drape prefetch requests, terrain overview + wanted DEMs,
+/// non-terrain vector fallback tiles, and only the raster/DEM fallback ancestors actually needed
+/// by tiles whose own source data (and GPU DEM upload) has not yet settled.
 pub(crate) fn finish_tiles_in_use(
     world: &World,
     style: &Style,
     mut in_use: FxHashSet<WorldTileCoords>,
 ) -> FxHashSet<WorldTileCoords> {
+    let dem = dem_source(style);
+    let max_zoom = crate::io::tile_sources::source_max_zoom(style, TileKind::Vector);
+    if style.terrain.is_some()
+        && style.cached_has_vector_source_layers()
+        && crate::io::tile_sources::source_min_zoom(style, TileKind::Vector)
+            .is_none_or(|min| min == 0)
+    {
+        in_use.insert(WorldTileCoords::default());
+    }
     if let Some(requests) = world
         .resources
         .get::<crate::terrain::request_system::DrapeRequests>()
     {
-        in_use.extend(requests.0.iter().copied());
+        for &coords in &requests.0 {
+            retain_drape_tile(&mut in_use, coords, max_zoom, dem.as_ref());
+        }
     }
     if let Some(prefetch) = world
         .resources
         .get::<crate::terrain::request_system::DrapePrefetchRequests>()
     {
-        in_use.extend(prefetch.0.iter().copied());
+        for &coords in &prefetch.0 {
+            retain_drape_tile(&mut in_use, coords, max_zoom, dem.as_ref());
+        }
+    }
+    if let Some(wanted_dems) = world
+        .resources
+        .get::<crate::terrain::request_system::TerrainWantedDems>()
+    {
+        in_use.extend(wanted_dems.0.iter().copied());
     }
     if let Some(fallbacks) = world
         .resources
@@ -40,7 +142,6 @@ pub(crate) fn finish_tiles_in_use(
     {
         in_use.extend(fallbacks.0.iter().copied());
     }
-    let dem = dem_source(style);
     let raster_sources = active_raster_sources(style);
     if dem.is_none() && raster_sources.is_empty() {
         return in_use;
@@ -68,7 +169,62 @@ pub(crate) fn finish_tiles_in_use(
     in_use
 }
 
+fn retain_drape_tile(
+    in_use: &mut FxHashSet<WorldTileCoords>,
+    coords: WorldTileCoords,
+    max_zoom: Option<u8>,
+    dem: Option<&crate::terrain::source::DemSource>,
+) {
+    if let Some((canonical, _)) = coords.wrapped() {
+        in_use.insert(canonical);
+    } else {
+        in_use.insert(coords);
+    }
+    if let Some(target) =
+        crate::coords::OverscaledTileId::for_source(coords, u8::from(coords.z), max_zoom, false)
+    {
+        in_use.insert(target.canonical);
+    }
+    if let Some(dem) = dem {
+        if let Some(dem_coords) = dem_tile_coords(coords, dem.minzoom, dem.maxzoom) {
+            in_use.insert(dem_coords);
+        }
+    }
+}
+
+pub(super) fn retain_terrain_region_if_needed(
+    world: &World,
+    style: &Style,
+    view_state: &crate::render::view_state::ViewState,
+    padding: crate::render::view_state::ViewStatePadding,
+    in_use: &mut FxHashSet<WorldTileCoords>,
+) {
+    if world
+        .resources
+        .get::<crate::terrain::request_system::TerrainWantedDems>()
+        .is_some()
+    {
+        return;
+    }
+    let Some(dem) = dem_source(style) else {
+        return;
+    };
+    let Ok(Some(region)) =
+        crate::render::projection::terrain_region(style, view_state, world, dem.tile_size, padding)
+    else {
+        return;
+    };
+    for coords in region.iter() {
+        if let Some(dem_coords) = dem_tile_coords(coords, dem.minzoom, dem.maxzoom) {
+            in_use.insert(dem_coords);
+        }
+    }
+}
+
 fn active_raster_sources(style: &Style) -> Vec<(RasterSourceId, u8)> {
+    if !style.cached_has_any_raster_type(&crate::io::tile_sources::RASTER_LAYER_TYPES) {
+        return Vec::new();
+    }
     let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     for group in crate::io::tile_sources::source_layer_groups(style, TileKind::Raster) {
@@ -98,6 +254,9 @@ fn tile_has_raster_data(tiles: &Tiles, source: &RasterSourceId, coords: WorldTil
                 matches!(
                     layer,
                     crate::raster::RasterLayerData::Available(avail) if &avail.source == source
+                ) || matches!(
+                    layer,
+                    crate::raster::RasterLayerData::Empty(empty) if &empty.source == source
                 )
             })
         });

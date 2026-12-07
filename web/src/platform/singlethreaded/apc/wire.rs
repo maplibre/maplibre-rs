@@ -9,14 +9,15 @@ use std::{
 
 use js_sys::{ArrayBuffer, Uint8Array};
 #[cfg(any(test, feature = "renderer"))]
+use maplibre::coords::{WorldTileCoords, ZoomLevel};
+#[cfg(any(test, feature = "renderer"))]
 use maplibre::io::apc::CallError;
 use maplibre::{
     io::{
         apc::{Context, IntoMessage, Message, SendError},
-        source_client::SourceClient,
-        tile_retry::{RequestKind, TileRequestOutcome},
+        tile_retry::{RequestDisposition, RequestKind, TileRequestOutcome},
     },
-    sdf::provided::ProvidedImagesReport,
+    sdf::provided::{ProvidedImagesReport, ProvidedImagesState},
 };
 #[cfg(any(test, feature = "renderer"))]
 use thiserror::Error;
@@ -24,10 +25,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DedicatedWorkerGlobalScope, MessagePort};
 
 use super::WebMessageTag;
-use crate::{
-    error::WebError,
-    platform::singlethreaded::{transferables::FlatBufferTransferable, UsedHttpClient},
-};
+use crate::{error::WebError, platform::singlethreaded::transferables::FlatBufferTransferable};
 
 pub(crate) const BATCH_ITEM_HEADER_BYTES: usize = 20;
 
@@ -49,19 +47,14 @@ struct BufferedItem {
     payload: PayloadBytes,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct PassingContext {
-    #[allow(dead_code)]
-    pub source_client: SourceClient<UsedHttpClient>,
     pending: Arc<Mutex<Vec<BufferedItem>>>,
 }
 
 impl PassingContext {
-    pub fn new(source_client: SourceClient<UsedHttpClient>) -> Self {
-        Self {
-            source_client,
-            pending: Arc::new(Mutex::new(Vec::new())),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub(crate) fn flush(&self) -> Result<(), SendError> {
@@ -127,7 +120,11 @@ impl Context for PassingContext {
         let message = message.into();
         let attempt = message.attempt();
         let (tag, payload) = prepare_payload_bytes(message)?;
-        if tag.is_intermediate_layer() {
+        if tag.is_intermediate_layer()
+            || tag == WebMessageTag::ProvidedImages
+            || (tag == WebMessageTag::TileTessellated
+                && payload.as_slice().get(9).is_none_or(|&b| b == 0))
+        {
             lock_pending(&self.pending).push(BufferedItem {
                 tag,
                 attempt,
@@ -228,19 +225,17 @@ fn prepare_payload_bytes(message: Message) -> Result<(WebMessageTag, PayloadByte
         || message.has_tag(RequestKind::Vector.message_tag())
     {
         let outcome = message.into_transferable::<TileRequestOutcome>()?;
-        let data = serde_json::to_vec(&*outcome).map_err(|source| SendError::Transmission {
-            operation: "encoding a tile request outcome",
-            source: Box::new(source),
-        })?;
-        return Ok((WebMessageTag::TileRequestOutcome, PayloadBytes::Vec(data)));
+        return Ok((
+            WebMessageTag::TileRequestOutcome,
+            PayloadBytes::Vec(encode_outcome(&outcome)),
+        ));
     }
     if message.has_tag(ProvidedImagesReport::message_tag()) {
         let report = message.into_transferable::<ProvidedImagesReport>()?;
-        let data = serde_json::to_vec(&*report).map_err(|source| SendError::Transmission {
-            operation: "encoding a provided images report",
-            source: Box::new(source),
-        })?;
-        return Ok((WebMessageTag::ProvidedImages, PayloadBytes::Vec(data)));
+        return Ok((
+            WebMessageTag::ProvidedImages,
+            PayloadBytes::Vec(encode_provided_report(&report)),
+        ));
     }
     let tag = message
         .tag()
@@ -264,6 +259,23 @@ pub(crate) fn decode_message(
 ) -> Result<Message, CallError> {
     let bytes = Uint8Array::new(&buffer).to_vec();
     decode_message_bytes(tag, bytes, 0)
+}
+
+#[cfg(any(test, feature = "renderer"))]
+pub(crate) fn decode_outcome_slice(tag: WebMessageTag, slice: &[u8]) -> Result<Message, CallError> {
+    if tag == WebMessageTag::TileRequestOutcome {
+        let outcome = decode_outcome(slice)
+            .ok_or_else(|| CallError::Deserialize(Box::new(TrackedPayloadError::WirePayload)))?;
+        return Ok(IntoMessage::into(outcome));
+    }
+    if tag == WebMessageTag::ProvidedImages {
+        let report = decode_provided_report(slice)
+            .ok_or_else(|| CallError::Deserialize(Box::new(TrackedPayloadError::WirePayload)))?;
+        return Ok(IntoMessage::into(report));
+    }
+    Err(CallError::Deserialize(Box::new(
+        TrackedPayloadError::WirePayload,
+    )))
 }
 
 #[cfg(any(test, feature = "renderer"))]
@@ -296,15 +308,11 @@ pub(crate) fn decode_message_bytes(
         return decode_message_bytes(inner_tag, bytes, offset + 12)
             .map(|message| message.with_attempt(attempt));
     }
-    if tag == WebMessageTag::TileRequestOutcome {
-        let outcome: TileRequestOutcome = serde_json::from_slice(slice)
-            .map_err(|source| CallError::Deserialize(Box::new(source)))?;
-        return Ok(IntoMessage::into(outcome));
-    }
-    if tag == WebMessageTag::ProvidedImages {
-        let report: ProvidedImagesReport = serde_json::from_slice(slice)
-            .map_err(|source| CallError::Deserialize(Box::new(source)))?;
-        return Ok(IntoMessage::into(report));
+    if matches!(
+        tag,
+        WebMessageTag::TileRequestOutcome | WebMessageTag::ProvidedImages
+    ) {
+        return decode_outcome_slice(tag, slice);
     }
     Ok(Message::new(
         tag.to_static(),
@@ -320,13 +328,15 @@ pub(crate) fn encode_call_finished(attempt: u64) -> ArrayBuffer {
 /// Reads the attempt from the payload of a [`WebMessageTag::CallFinished`] message.
 #[cfg(any(test, feature = "renderer"))]
 pub(crate) fn decode_call_finished(buffer: &ArrayBuffer) -> Result<u64, CallError> {
-    let bytes = Uint8Array::new(buffer).to_vec();
-    let attempt = <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| {
-        CallError::Deserialize(Box::new(TrackedPayloadError::Finished {
-            bytes: bytes.len(),
-        }))
-    })?;
-    Ok(u64::from_le_bytes(attempt))
+    let len = buffer.byte_length() as usize;
+    if len != 8 {
+        return Err(CallError::Deserialize(Box::new(
+            TrackedPayloadError::Finished { bytes: len },
+        )));
+    }
+    let mut bytes = [0_u8; 8];
+    Uint8Array::new(buffer).copy_to(&mut bytes);
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// Tells the main thread this worker stopped running the call for `attempt`.
@@ -346,4 +356,122 @@ pub(crate) enum TrackedPayloadError {
     Nested,
     #[error("finished call payload has {bytes} bytes; its attempt requires 8")]
     Finished { bytes: usize },
+    #[error("worker status payload could not be decoded")]
+    WirePayload,
+}
+
+fn encode_outcome(outcome: &TileRequestOutcome) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    out.extend_from_slice(&outcome.coords.x.to_le_bytes());
+    out.extend_from_slice(&outcome.coords.y.to_le_bytes());
+    out.push(u8::from(outcome.coords.z));
+    out.push(match outcome.kind {
+        RequestKind::Raster => 0,
+        RequestKind::Dem => 1,
+        RequestKind::Vector => 2,
+    });
+    out.push(match outcome.disposition {
+        RequestDisposition::Complete => 0,
+        RequestDisposition::Retry => 1,
+    });
+    out.push(u8::from(outcome.attempt.is_some()));
+    out.extend_from_slice(&outcome.attempt.unwrap_or(0).to_le_bytes());
+    out
+}
+
+#[cfg(any(test, feature = "renderer"))]
+fn decode_outcome(slice: &[u8]) -> Option<TileRequestOutcome> {
+    let bytes = <[u8; 20]>::try_from(slice).ok()?;
+    let coords = WorldTileCoords {
+        x: i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        y: i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        z: ZoomLevel::new(bytes[8]),
+    };
+    let kind = match bytes[9] {
+        0 => RequestKind::Raster,
+        1 => RequestKind::Dem,
+        2 => RequestKind::Vector,
+        _ => return None,
+    };
+    let disposition = match bytes[10] {
+        0 => RequestDisposition::Complete,
+        1 => RequestDisposition::Retry,
+        _ => return None,
+    };
+    let attempt = match bytes[11] {
+        0 => None,
+        1 => Some(u64::from_le_bytes([
+            bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+        ])),
+        _ => return None,
+    };
+    Some(TileRequestOutcome {
+        coords,
+        kind,
+        attempt,
+        disposition,
+    })
+}
+
+fn encode_provided_report(report: &ProvidedImagesReport) -> Vec<u8> {
+    let extra: usize = report.names.iter().map(|s| 4 + s.len()).sum();
+    let mut out = Vec::with_capacity(27 + extra);
+    out.extend_from_slice(&report.coords.x.to_le_bytes());
+    out.extend_from_slice(&report.coords.y.to_le_bytes());
+    out.push(u8::from(report.coords.z));
+    out.push(match report.state {
+        ProvidedImagesState::Awaiting => 0,
+        ProvidedImagesState::Settled => 1,
+        ProvidedImagesState::Retry => 2,
+    });
+    out.push(u8::from(report.attempt.is_some()));
+    out.extend_from_slice(&report.attempt.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&report.pixel_ratio.to_le_bytes());
+    out.extend_from_slice(&(report.names.len() as u32).to_le_bytes());
+    for name in &report.names {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    out
+}
+
+#[cfg(any(test, feature = "renderer"))]
+fn decode_provided_report(slice: &[u8]) -> Option<ProvidedImagesReport> {
+    let (hdr, mut rest) = slice.split_first_chunk::<27>()?;
+    let coords = WorldTileCoords {
+        x: i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
+        y: i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+        z: ZoomLevel::new(hdr[8]),
+    };
+    let state = match hdr[9] {
+        0 => ProvidedImagesState::Awaiting,
+        1 => ProvidedImagesState::Settled,
+        2 => ProvidedImagesState::Retry,
+        _ => return None,
+    };
+    let attempt = match hdr[10] {
+        0 => None,
+        1 => Some(u64::from_le_bytes([
+            hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18],
+        ])),
+        _ => return None,
+    };
+    let pixel_ratio = f32::from_le_bytes([hdr[19], hdr[20], hdr[21], hdr[22]]);
+    let count = u32::from_le_bytes([hdr[23], hdr[24], hdr[25], hdr[26]]) as usize;
+    let mut names = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let (len_bytes, after_len) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len_bytes) as usize;
+        let (name_bytes, after_name) = after_len.split_at_checked(len)?;
+        let name = std::str::from_utf8(name_bytes).ok()?;
+        names.push(name.to_owned());
+        rest = after_name;
+    }
+    rest.is_empty().then_some(ProvidedImagesReport {
+        coords,
+        attempt,
+        names,
+        pixel_ratio,
+        state,
+    })
 }

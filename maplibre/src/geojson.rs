@@ -5,28 +5,26 @@
 
 use std::{borrow::Cow, f64::consts::PI};
 
-use geozero::{FeatureProcessor, GeomProcessor, GeozeroDatasource, PropertyProcessor};
+use geozero::{FeatureProcessor, GeomProcessor, PropertyProcessor};
 use thiserror::Error;
 
 use crate::{
     coords::{WorldTileCoords, EXTENT},
     io::apc::{Context, SendError},
     projection::ProjectionType,
-    sdf::tessellation::TextTessellator,
     style::{
         expression::Value,
         filter::{properties_from_json, FeatureContext, Filter, GeometryType},
-        layer::{LayerPaint, StyleLayer},
+        layer::StyleLayer,
     },
-    vector::transferables::{
-        LayerMissing, LayerTessellated, SymbolLayerTessellated, TileTessellated,
-        VectorTransferables,
-    },
+    vector::transferables::VectorTransferables,
 };
 
 mod cluster;
 mod geometry_property;
+mod process;
 mod tessellator;
+mod value_reader;
 
 /// Failure reported while preparing or delivering GeoJSON tile geometry.
 #[derive(Error, Debug)]
@@ -150,6 +148,14 @@ impl<T: GeomProcessor> GeomProcessor for ProjectingTessellator<T> {
     fn multipolygon_end(&mut self, idx: usize) -> geozero::error::Result<()> {
         self.inner.multipolygon_end(idx)
     }
+
+    fn geometrycollection_begin(&mut self, size: usize, idx: usize) -> geozero::error::Result<()> {
+        self.inner.geometrycollection_begin(size, idx)
+    }
+
+    fn geometrycollection_end(&mut self, idx: usize) -> geozero::error::Result<()> {
+        self.inner.geometrycollection_end(idx)
+    }
 }
 
 impl<T: PropertyProcessor> PropertyProcessor for ProjectingTessellator<T> {
@@ -208,6 +214,10 @@ pub struct GeoJsonTileRequest {
     /// Pixels of a 512-pixel tile that the geometry extends past the tile's edge, when the source
     /// sets it; without it the polygons of an extrusion are not clipped to the tile.
     pub buffer: Option<u32>,
+    /// Whether the GeoJSON source assigns sequential feature ids (`generateId: true`).
+    pub generate_id: bool,
+    /// Optional feature property promoted to feature id (`promoteId`).
+    pub promote_id: Option<String>,
 }
 
 impl GeoJsonTileRequest {
@@ -290,185 +300,7 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
     request: GeoJsonTileRequest,
     context: &C,
 ) -> Result<(), ProcessGeoJsonError> {
-    let coords = request.coords;
-    let unfiltered = geojson_value.to_string();
-    let with_geometry = request
-        .layers
-        .iter()
-        .any(geometry_property::reads_feature_inputs)
-        .then(|| geometry_property::with_geometry_property(geojson_value));
-
-    for style_layer in &request.layers {
-        let matches_source = style_layer
-            .source
-            .as_deref()
-            .is_some_and(|source| source == request.source_name);
-        if !matches_source {
-            continue;
-        }
-
-        let Some(paint) = &style_layer.paint else {
-            log::warn!("GeoJSON style layer {} has no paint", style_layer.id);
-            continue;
-        };
-
-        let source_value = match &with_geometry {
-            Some(annotated) if geometry_property::reads_feature_inputs(style_layer) => annotated,
-            _ => geojson_value,
-        };
-        let json_str = match &style_layer.filter {
-            Some(filter) => match Filter::parse(filter) {
-                Ok(filter) => geometry_property::streamable_geojson(&filter_geojson(
-                    source_value,
-                    &filter,
-                    f64::from(u8::from(coords.z)),
-                )),
-                Err(error) => {
-                    tracing::error!(
-                        layer = %style_layer.id,
-                        %error,
-                        "unsupported filter; the layer renders nothing"
-                    );
-                    context
-                        .send_back(T::LayerMissing::build_from(coords, style_layer.id.clone()))
-                        .map_err(ProcessGeoJsonError::SendError)?;
-                    continue;
-                }
-            },
-            None => geometry_property::streamable_geojson(source_value),
-        };
-
-        match paint {
-            LayerPaint::Fill(_)
-            | LayerPaint::FillExtrusion(_)
-            | LayerPaint::Line(_)
-            | LayerPaint::Background(_)
-            | LayerPaint::Circle(_)
-            | LayerPaint::Heatmap(_) => {
-                let mut tessellator = tessellator::build_tessellator(
-                    paint,
-                    style_layer,
-                    coords,
-                    &request.projection,
-                    (request.style_zoom(), request.overscaling(), request.buffer),
-                );
-                tessellator.source_ids = serde_json::from_str(&json_str)
-                    .map(|filtered| index::feature_ids(&filtered))
-                    .unwrap_or_default();
-                let mut projecting = ProjectingTessellator::new(coords, tessellator);
-
-                let mut geojson_src = geozero::geojson::GeoJson(json_str.as_str());
-                if let Err(e) = geojson_src.process(&mut projecting) {
-                    log::warn!(
-                        "GeoJSON tessellation for layer {} failed: {e:?}",
-                        style_layer.id
-                    );
-                    context
-                        .send_back(T::LayerMissing::build_from(coords, style_layer.id.clone()))
-                        .map_err(ProcessGeoJsonError::SendError)?;
-                    continue;
-                }
-
-                let mut inner = projecting.into_inner();
-                // For bare GeoJSON geometries (Polygon, LineString, etc. — not a
-                // FeatureCollection), geozero never calls `feature_end`, so
-                // `feature_indices` stays empty while `buffer.indices` is not.
-                // Manually commit the remaining geometry as a single feature.
-                if inner.feature_indices.is_empty() && !inner.buffer.indices.is_empty() {
-                    let _ = inner.feature_end(0);
-                }
-                inner.apply_sort_keys();
-
-                let synthetic_layer = geozero::mvt::tile::Layer {
-                    version: 2,
-                    name: style_layer.id.clone(),
-                    ..Default::default()
-                };
-
-                let sort_keys = inner.sort_key_values();
-                context
-                    .send_back(T::LayerTessellated::build_from_with_paint(
-                        coords,
-                        inner.buffer.into(),
-                        inner.feature_indices,
-                        inner.feature_colors,
-                        sort_keys,
-                        synthetic_layer,
-                        style_layer.id.clone(),
-                        inner.feature_paint,
-                    ))
-                    .map_err(ProcessGeoJsonError::SendError)?;
-            }
-            LayerPaint::Symbol(symbol_paint) => {
-                let zoom = request.style_zoom();
-                let atlas = request
-                    .atlas
-                    .clone()
-                    .unwrap_or_else(crate::sdf::assets::fallback_atlas);
-                let mut tessellator =
-                    TextTessellator::with_assets(symbol_paint.clone(), zoom, atlas.clone());
-                tessellator.overscaling = request.overscaling();
-                tessellator.source_ids = serde_json::from_str(&json_str)
-                    .map(|filtered| index::feature_ids(&filtered))
-                    .unwrap_or_default();
-                let mut projecting = ProjectingTessellator::new(coords, tessellator);
-
-                let mut geojson_src = geozero::geojson::GeoJson(json_str.as_str());
-                if let Err(e) = geojson_src.process(&mut projecting) {
-                    log::warn!(
-                        "GeoJSON text tessellation for layer {} failed: {e:?}",
-                        style_layer.id
-                    );
-                    context
-                        .send_back(T::LayerMissing::build_from(coords, style_layer.id.clone()))
-                        .map_err(ProcessGeoJsonError::SendError)?;
-                    continue;
-                }
-
-                let mut inner = projecting.into_inner();
-                // A bare geometry never reaches feature_end, so its symbol is committed here.
-                if inner.features.is_empty() {
-                    let _ = inner.feature_end(0);
-                }
-                inner.finish();
-
-                let synthetic_layer = geozero::mvt::tile::Layer {
-                    version: 2,
-                    name: style_layer.id.clone(),
-                    ..Default::default()
-                };
-
-                context
-                    .send_back(T::SymbolLayerTessellated::build_from(
-                        coords,
-                        inner.quad_buffer.into(),
-                        inner.features,
-                        Some(atlas),
-                        synthetic_layer,
-                        style_layer.id.clone(),
-                    ))
-                    .map_err(ProcessGeoJsonError::SendError)?;
-            }
-            _ => {
-                log::trace!(
-                    "GeoJSON layer {} has unsupported paint type, skipping",
-                    style_layer.id
-                );
-            }
-        }
-    }
-
-    query_index::send::<T, C>(
-        geojson_value,
-        &unfiltered,
-        (coords, &request.source_name, request.buffer),
-        context,
-    )?;
-    context
-        .send_back(T::TileTessellated::build_from(coords))
-        .map_err(ProcessGeoJsonError::SendError)?;
-
-    Ok(())
+    process::process_geojson_features::<T, C>(geojson_value, request, context)
 }
 
 pub mod index;

@@ -7,6 +7,7 @@ import {spawnSync} from "child_process"
 import {existsSync, closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync} from "fs";
 import {dirname} from "path";
 import {fileURLToPath} from "url";
+import {wasmTargetConfig} from "./build-flags.mjs";
 
 let argv = yargs(process.argv.slice(2))
     .strict(true)
@@ -70,7 +71,9 @@ let baseConfig = {
     define: {
         WEBGL: `${webgl}`,
         MULTITHREADED: `${multithreaded}`,
-        ARENA_TELEMETRY: `${arenaTelemetry}`
+        ARENA_TELEMETRY: `${arenaTelemetry}`,
+        MT_INITIAL_MEMORY_PAGES: "32",
+        MT_MAX_MEMORY_PAGES: "16384",
     },
 }
 
@@ -149,33 +152,21 @@ const checkWasmBindgenVersion = () => {
 const wasmPack = () => {
     checkWasmBindgenVersion();
     let outDirectory = `${getLibDirectory()}/src/wasm`;
-    let profile = release ? "wasm-release" : "wasm-dev"
+    let profile = release ? (multithreaded ? "wasm-mt-release" : "wasm-release") : "wasm-dev"
 
     // language=toml
-    let singlethreaded_config = `target.wasm32-unknown-unknown.rustflags = [
-        "--cfg=web_sys_unstable_apis",
-        "-C", "link-arg=-zstack-size=262144",
-    ]`
-
+    let singlethreaded_config = wasmTargetConfig({release, webgl, multithreaded: false});
+    let worker_singlethreaded_config = wasmTargetConfig({release, webgl, multithreaded: false, worker: true});
     // language=toml
-    let multithreaded_config = `target.wasm32-unknown-unknown.rustflags = [
-        "--cfg=web_sys_unstable_apis",
-        # Enables features which are required for shared-memory
-        "-C", "target-feature=+atomics,+bulk-memory,+mutable-globals",
-        # Enables the possibility to import memory into wasm.
-        # Without --shared-memory it is not possible to use shared WebAssembly.Memory.
-        # Set maximum memory ceiling to 1 GiB (initial linear memory stays ~1.25 MiB and grows on demand)
-        "-C", "link-args=--shared-memory --import-memory --max-memory=1073741824 -zstack-size=262144",
-        # Exports are needed for "error: failed to prepare module for threading" / "failed to find" errors
-        "-C", "link-args=--export=__heap_base --export=__wasm_init_tls --export=__tls_size --export=__tls_align --export=__tls_base"
-    ]`
+    let multithreaded_config = wasmTargetConfig({release, webgl, multithreaded: true});
 
 
 
     spawnTool('cargo', ["--version"])
 
     const enabledFeatures = [
-        ...(webgl ? ["web-webgl"] : []),
+        "renderer",
+        webgl ? "web-webgl" : "webgpu",
         ...(arenaTelemetry ? ["arena-telemetry"] : []),
     ].join(",");
 
@@ -185,6 +176,7 @@ const wasmPack = () => {
         "-p", "web", "--lib",
         "--target", "wasm32-unknown-unknown",
         "--profile", profile,
+        "--no-default-features",
         "--features", enabledFeatures,
         ...(release || multithreaded
             ? ["-Z", "build-std=std,panic_abort", "-Z", "build-std-features=optimize_for_size"]
@@ -209,12 +201,13 @@ const wasmPack = () => {
     }
 
     if (!multithreaded) {
+        let workerProfile = release ? "wasm-worker-release" : profile;
         let workerCargo = spawnTool('cargo', [
-            "--config", singlethreaded_config,
+            "--config", worker_singlethreaded_config,
             "build",
             "-p", "web-tile-worker", "--lib",
             "--target", "wasm32-unknown-unknown",
-            "--profile", profile,
+            "--profile", workerProfile,
             ...(release
                 ? ["-Z", "build-std=std,panic_abort", "-Z", "build-std-features=optimize_for_size"]
                 : []),
@@ -224,7 +217,7 @@ const wasmPack = () => {
         }
 
         let workerBindgen = spawnTool('wasm-bindgen', [
-            `${getProjectDirectory()}/target/wasm32-unknown-unknown/${profile}/web_tile_worker.wasm`,
+            `${getProjectDirectory()}/target/wasm32-unknown-unknown/${workerProfile}/web_tile_worker.wasm`,
             "--out-name", "maplibre_tile_worker",
             "--out-dir", outDirectory,
             "--typescript",
@@ -243,17 +236,28 @@ const wasmPack = () => {
         if (mainJs.includes('TileWorkerCalls')) {
             throw new Error('Single-threaded main maplibre.js unexpectedly exports TileWorkerCalls');
         }
-    } else if (!existsSync(`${outDirectory}/maplibre_tile_worker.js`)) {
+    } else {
         writeFileSync(
             `${outDirectory}/maplibre_tile_worker.js`,
-            'export default async function init() { return {}; }\nexport function register_image_provider() {}\nexport function bind_worker_reply_port() {}\nexport function set_kernel_config() {}\nexport class TileWorkerCalls {}\n',
+            'export default async function init() { return {}; }\nexport function register_image_provider() {}\nexport function bind_worker_reply_port() {}\nexport function set_kernel_config() {}\nexport class TileWorkerCalls { set_style() {} async process() {} async process_tile() {} cancel() { return false; } cancel_batch() {} finish_failed() {} }\n',
         );
         writeFileSync(
             `${outDirectory}/maplibre_tile_worker.d.ts`,
-            'export type InitOutput = {};\nexport default function init(input?: unknown): Promise<InitOutput>;\nexport function register_image_provider(...args: unknown[]): void;\nexport function bind_worker_reply_port(...args: unknown[]): void;\nexport function set_kernel_config(...args: unknown[]): void;\nexport class TileWorkerCalls {}\n',
+            'export type InitOutput = {};\nexport default function init(input?: unknown): Promise<InitOutput>;\nexport function register_image_provider(...args: unknown[]): void;\nexport function bind_worker_reply_port(...args: unknown[]): void;\nexport function set_kernel_config(...args: unknown[]): void;\nexport class TileWorkerCalls { set_style(revision: bigint, style: string, prefetch?: boolean): void; process(procedure_tag: number, style_revision: bigint, input: string): Promise<void>; process_tile(attempt: bigint, style_revision: bigint, x: number, y: number, meta: number, pixel_ratio: number): Promise<void>; cancel(attempt: bigint): boolean; cancel_batch(attempts: ArrayLike<bigint>): void; finish_failed(attempt: bigint): void; }\n',
         );
-        if (!existsSync(`${outDirectory}/maplibre_tile_worker_bg.wasm`)) {
-            writeFileSync(`${outDirectory}/maplibre_tile_worker_bg.wasm`, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+        writeFileSync(`${outDirectory}/maplibre_tile_worker_bg.wasm`, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    }
+
+    if (multithreaded) {
+        const mainJs = readFileSync(`${outDirectory}/maplibre.js`, 'utf8');
+        const memMatch = mainJs.match(
+            /new WebAssembly\.Memory\(\{\s*initial:\s*(\d+)(?:\s*,\s*maximum:\s*(\d+))?/,
+        );
+        if (memMatch) {
+            baseConfig.define.MT_INITIAL_MEMORY_PAGES = memMatch[1];
+            if (memMatch[2]) {
+                baseConfig.define.MT_MAX_MEMORY_PAGES = memMatch[2];
+            }
         }
     }
 
@@ -263,6 +267,8 @@ const wasmPack = () => {
         'test/webgpu-compat.test.mjs',
         'test/offscreen-coalesce.test.mjs',
         'test/webgl-fallback.test.mjs',
+        'test/mt-lazy-pool.test.mjs',
+        'test/style-input.test.mjs',
     ]);
     if (memoryTests.status !== 0) {
         throw new Error('Wasm instance initialization tests failed');
@@ -270,23 +276,28 @@ const wasmPack = () => {
 
     if (release) {
         console.log("Running wasm-opt")
-        const optArgs = (inputPath, tmpPath) => [
+        const optArgs = (inputPath, tmpPath, optLevel = "-Oz") => [
             "exec",
             "wasm-opt", "--",
             inputPath,
             "-o", tmpPath,
-            "-Oz",
+            optLevel,
+            "--converge",
+            "--one-caller-inline-max-function-size=20",
             "--strip-debug",
             "--strip-producers",
             "--enable-bulk-memory",
             "--enable-mutable-globals",
             "--enable-nontrapping-float-to-int",
             "--enable-sign-ext",
-            ...(multithreaded ? ["--enable-threads"] : []),
+            ...(multithreaded ? ["--enable-threads"] : ["--low-memory-unused", "--zero-filled-memory"]),
         ];
 
         const tmpWasm = `${outDirectory}/maplibre_bg.wasm.${process.pid}.tmp`;
-        let wasmOpt = spawnTool('npm', optArgs(`${outDirectory}/maplibre_bg.wasm`, tmpWasm));
+        let wasmOpt = spawnTool(
+            'npm',
+            optArgs(`${outDirectory}/maplibre_bg.wasm`, tmpWasm, "-Oz"),
+        );
         if (wasmOpt.status !== 0) {
             rmSync(tmpWasm, {force: true});
             throw new Error("Failed to execute wasm-opt")
@@ -297,7 +308,7 @@ const wasmPack = () => {
             const tmpWorkerWasm = `${outDirectory}/maplibre_tile_worker_bg.wasm.${process.pid}.tmp`;
             let workerOpt = spawnTool(
                 'npm',
-                optArgs(`${outDirectory}/maplibre_tile_worker_bg.wasm`, tmpWorkerWasm),
+                optArgs(`${outDirectory}/maplibre_tile_worker_bg.wasm`, tmpWorkerWasm, "-O2"),
             );
             if (workerOpt.status !== 0) {
                 rmSync(tmpWorkerWasm, {force: true});
@@ -312,6 +323,9 @@ const wasmPack = () => {
             'test/webgpu-compat.test.mjs',
             'test/offscreen-coalesce.test.mjs',
             'test/webgl-fallback.test.mjs',
+            'test/mt-lazy-pool.test.mjs',
+            'test/style-input.test.mjs',
+            'test/st-call-batch.test.mjs',
         ]);
         if (postOptTests.status !== 0) {
             throw new Error('Post-wasm-opt initialization tests failed');

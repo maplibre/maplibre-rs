@@ -7,7 +7,7 @@ use std::{marker::PhantomData, ops::Deref, rc::Rc};
 pub use process_vector::*;
 pub use transferables::{
     DefaultVectorTransferables, LayerIndexed, LayerMissing, LayerTessellated,
-    SymbolLayerTessellated, TileTessellated, VectorTransferables,
+    SymbolLayerTessellated, TessellatedLayerPayload, TileTessellated, VectorTransferables,
 };
 
 use crate::{
@@ -41,7 +41,9 @@ pub mod mlt;
 pub(crate) mod populate_world_system;
 pub use populate_world_system::apply_vector_worker_batch;
 mod process_vector;
+#[cfg(test)]
 pub(crate) use process_vector::feature_properties;
+pub(crate) use process_vector::fill_feature_properties;
 mod queue_system;
 pub mod render_commands;
 pub(crate) mod request_system;
@@ -50,7 +52,10 @@ pub use request_system::{
     rescale::{into_descendant as rescale_into_descendant, slice_descendant},
 };
 pub(crate) mod resource;
-pub use resource::{AllocationError, BackingBufferType, BufferPool, IndexEntry, RingIndex};
+pub use resource::{
+    AllocationError, BackingBufferType, BufferPool, IndexEntry, LayerGeometryUpload, RingIndex,
+    UniformLayerUpload,
+};
 mod resource_system;
 pub(crate) mod structures;
 pub(crate) mod transferables;
@@ -59,19 +64,35 @@ pub(crate) mod upload_system;
 pub(crate) mod pattern;
 pub mod tessellation;
 
-struct VectorPipeline(crate::render::resource::FeaturePipelinePair);
-impl Deref for VectorPipeline {
-    type Target = crate::render::resource::FeaturePipelinePair;
+/// Polygon fill pipelines separated by projection mode (flat/globe) and opacity (`blend: None`).
+#[derive(Default)]
+pub(crate) struct VectorPipeline {
+    flat_opaque: Option<crate::render::resource::FeaturePipelinePair>,
+    flat_blended: Option<crate::render::resource::FeaturePipelinePair>,
+    globe_opaque: Option<crate::render::resource::FeaturePipelinePair>,
+    globe_blended: Option<crate::render::resource::FeaturePipelinePair>,
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl VectorPipeline {
+    fn select(&self, globe: bool, opaque: bool, uniform: bool) -> Option<&wgpu::RenderPipeline> {
+        let pair = match (globe, opaque) {
+            (false, true) => self.flat_opaque.as_ref().or(self.flat_blended.as_ref()),
+            (false, false) => self.flat_blended.as_ref(),
+            (true, true) => self.globe_opaque.as_ref().or(self.globe_blended.as_ref()),
+            (true, false) => self.globe_blended.as_ref(),
+        }?;
+        Some(pair.select(uniform))
     }
 }
 
 /// The pipelines of stroked lines, by where a line lies.
-struct LinePipeline {
-    /// On the map plane, or draped into the terrain textures.
-    flat: crate::render::resource::FeaturePipelinePair,
+pub(crate) struct LinePipeline {
+    /// Plain solid lines on the flat Mercator plane (or into drape textures), without dash/pattern bindings.
+    flat_plain: Option<crate::render::resource::FeaturePipelinePair>,
+    /// Plain solid lines projected onto the globe surface, without dash/pattern bindings.
+    globe_plain: Option<crate::render::resource::FeaturePipelinePair>,
+    /// Full line pipeline (dashes, patterns, or gradients) on the map plane or draped textures.
+    flat: Option<crate::render::resource::FeaturePipelinePair>,
     /// At heights of its own, as a bridge deck or tunnel is, tested against the terrain depth.
     structure: Option<crate::render::resource::FeaturePipelinePair>,
     /// Elevated 3D paths (`line-elevation`) clipped to `[0, 4096]`, depth-tested without 2D
@@ -81,33 +102,64 @@ struct LinePipeline {
     terrain: Option<crate::render::resource::FeaturePipelinePair>,
 }
 
-/// The passes of extruded polygons: depth, colour once per pixel, stencil reset, and translucent shells.
-struct ExtrusionPipeline {
-    depth: crate::render::resource::FeaturePipelinePair,
-    color: crate::render::resource::FeaturePipelinePair,
-    clear: crate::render::resource::FeaturePipelinePair,
+#[derive(Default)]
+struct ExtrusionModePipelines {
+    depth: Option<wgpu::RenderPipeline>,
+    color: Option<crate::render::resource::FeaturePipelinePair>,
+    compact_depth: Option<wgpu::RenderPipeline>,
+    compact_color: Option<wgpu::RenderPipeline>,
     /// The colour pass with an image in place of the colour.
-    pattern: crate::render::resource::FeaturePipelinePair,
+    pattern: Option<crate::render::resource::FeaturePipelinePair>,
     /// Back-facing shell of a closed translucent 3D volume (`depth_write = false`).
-    translucent_back: crate::render::resource::FeaturePipelinePair,
+    translucent_back: Option<crate::render::resource::FeaturePipelinePair>,
     /// Front-facing shell of a closed translucent 3D volume (`depth_write = false`).
-    translucent_front: crate::render::resource::FeaturePipelinePair,
+    translucent_front: Option<crate::render::resource::FeaturePipelinePair>,
+    compact_translucent_back: Option<wgpu::RenderPipeline>,
+    compact_translucent_front: Option<wgpu::RenderPipeline>,
 }
 
-struct CirclePipeline {
+/// The passes of extruded polygons: depth, colour once per pixel, stencil reset, and translucent shells.
+#[derive(Default)]
+pub(crate) struct ExtrusionPipeline {
+    flat: Option<ExtrusionModePipelines>,
+    globe: Option<ExtrusionModePipelines>,
+    clear_mark: Option<wgpu::RenderPipeline>,
+}
+
+impl ExtrusionPipeline {
+    fn for_globe(&self, globe: bool) -> Option<&ExtrusionModePipelines> {
+        if globe {
+            self.globe.as_ref()
+        } else {
+            self.flat.as_ref()
+        }
+    }
+
+    fn slot_mut(&mut self, globe: bool) -> &mut Option<ExtrusionModePipelines> {
+        if globe {
+            &mut self.globe
+        } else {
+            &mut self.flat
+        }
+    }
+}
+
+pub(crate) struct CirclePipeline {
     pair: crate::render::resource::FeaturePipelinePair,
-    feature_stroke: wgpu::RenderPipeline,
-    dynamic_radius: wgpu::RenderPipeline,
+    feature_stroke: Option<wgpu::RenderPipeline>,
+    dynamic_radius: Option<wgpu::RenderPipeline>,
 }
 impl CirclePipeline {
-    fn select_entry(&self, entry: Option<&resource::IndexEntry>) -> &wgpu::RenderPipeline {
+    fn select_entry(&self, entry: Option<&resource::IndexEntry>) -> Option<&wgpu::RenderPipeline> {
         if entry.is_some_and(resource::IndexEntry::is_dynamic_circle_metadata) {
-            &self.dynamic_radius
+            self.dynamic_radius.as_ref()
         } else if entry.is_some_and(resource::IndexEntry::is_dual_feature_metadata) {
-            &self.feature_stroke
+            self.feature_stroke.as_ref()
         } else {
-            self.pair
-                .select(entry.is_some_and(resource::IndexEntry::is_uniform_feature_metadata))
+            Some(
+                self.pair
+                    .select(entry.is_some_and(resource::IndexEntry::is_uniform_feature_metadata)),
+            )
         }
     }
 }
@@ -188,29 +240,27 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
     if !buckets.done {
         return false;
     }
-    let has_geometry = buckets.layers.iter().any(|layer| match layer {
-        VectorLayerBucket::AvailableLayer(bucket) => {
-            bucket.buffer.usable_indices > 0 || !bucket.buffer.buffer.indices.is_empty()
-        }
-        VectorLayerBucket::Missing(_) => false,
-    });
-    if !has_geometry {
-        return true;
-    }
     match world.resources.get::<Eventually<VectorBufferPool>>() {
         Some(Eventually::Initialized(pool)) => {
-            if !pool.has_capacity() {
+            if !pool.has_capacity()
+                || buckets
+                    .uploaded_stamp
+                    .is_some_and(|(_, eviction_gen)| eviction_gen == pool.eviction_generation())
+            {
                 return true;
             }
             buckets.layers.iter().all(|layer| match layer {
                 VectorLayerBucket::AvailableLayer(bucket) => {
-                    (bucket.buffer.usable_indices == 0 && bucket.buffer.buffer.indices.is_empty())
+                    !bucket.buffer.has_drawable_geometry()
                         || pool.has_layer(coords, &bucket.style_layer_id)
                 }
                 VectorLayerBucket::Missing(_) => true,
             })
         }
-        _ => false,
+        _ => !buckets.layers.iter().any(|layer| match layer {
+            VectorLayerBucket::AvailableLayer(bucket) => bucket.buffer.has_drawable_geometry(),
+            VectorLayerBucket::Missing(_) => false,
+        }),
     }
 }
 
@@ -328,8 +378,26 @@ pub struct VectorLayerBucketComponent {
     pub layers: Vec<VectorLayerBucket>,
     /// The zoom the tile was last requested to be magnified to, zero when it was not.
     pub overscaled_zoom: u8,
+    /// Cached `(style.revision(), pool.eviction_generation())` when all layers uploaded cleanly.
+    pub uploaded_stamp: Option<(u64, u64)>,
 }
 
 impl TileComponent for VectorLayerBucketComponent {}
+
+/// Monotonic epoch bumped whenever vector tile worker results commit or tiles evict.
+#[derive(Default)]
+pub(crate) struct VectorArrivalEpoch(pub u64);
+
+pub(crate) fn bump_arrival_epoch(world: &mut World) {
+    let epoch = world.resources.get_or_init_mut::<VectorArrivalEpoch>();
+    epoch.0 = epoch.0.wrapping_add(1);
+}
+
+pub(crate) fn arrival_epoch(world: &World) -> u64 {
+    world
+        .resources
+        .get::<VectorArrivalEpoch>()
+        .map_or(0, |epoch| epoch.0)
+}
 
 pub(crate) mod line_dash;

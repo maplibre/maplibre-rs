@@ -4,6 +4,8 @@
 #![deny(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod input;
+mod preinit;
+mod wake;
 mod window;
 
 use std::{
@@ -14,30 +16,17 @@ use std::{
 
 use instant::Instant;
 use maplibre::{
-    environment::OffscreenKernelConfig,
     input::{InputController, UpdateState},
     io::apc::AsyncProcedureCall,
-    kernel::KernelBuilder,
     map::{handle::MapCommands, Map},
-    render::{builder::RendererBuilder, frame_input::FrameInput},
-    style::Style,
-    window::PhysicalSize,
+    render::frame_input::FrameInput,
 };
-use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
-use web_sys::{DedicatedWorkerGlobalScope, OffscreenCanvas};
+use wasm_bindgen::{closure::Closure, prelude::*};
+use web_sys::{DedicatedWorkerGlobalScope, MessagePort};
 
-use self::window::{
-    next_runner_id, register_runner_waker, unregister_runner_waker, SharedWindowState, WorkerApc,
-};
-pub use self::window::{
-    OffscreenCanvasHandle, OffscreenEnvironment, OffscreenMapWindow, OffscreenMapWindowConfig,
-};
-use crate::{
-    application::{default_plugins_for, parse_style},
-    controller::MapController,
-    error::{JSError, WebError},
-    platform::{self, http_client::web_http_client, UsedOffscreenKernelEnvironment},
-};
+pub(crate) use self::window::OffscreenEnvironment;
+use self::window::{register_runner_waker, unregister_runner_waker, SharedWindowState, WorkerApc};
+use crate::{controller::MapController, platform::UsedOffscreenKernelEnvironment};
 
 const MAX_INPUT_DT: Duration = Duration::from_millis(50);
 
@@ -50,7 +39,15 @@ fn apc_supports_waker(apc: &WorkerApc) -> bool {
 }
 
 type WakeTimerSlot = RefCell<Option<(i32, Closure<dyn FnMut()>)>>;
+type WakeChannelSlot = RefCell<Option<(MessagePort, MessagePort, Closure<dyn FnMut()>)>>;
 type RafClosureSlot = RefCell<Option<Closure<dyn FnMut(f64)>>>;
+
+fn drain_magazine() {
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::alloc::drain_thread_magazine();
+}
+
+const MAX_BOOT_IMMEDIATE_PUMPS: u8 = 128;
 
 struct RunnerInner {
     id: u64,
@@ -64,68 +61,28 @@ struct RunnerInner {
     raf_pending: Cell<bool>,
     cmd_pending: Cell<bool>,
     raf_handle: Cell<Option<i32>>,
+    raf_fallback_timer: Cell<Option<i32>>,
     wake_timer: WakeTimerSlot,
+    boot_wake_channel: WakeChannelSlot,
+    immediate_wake_pending: Cell<bool>,
     raf_closure: RafClosureSlot,
+    initial_load_settled: Cell<bool>,
+    initial_pumps: Cell<u8>,
+    last_style_swap: Cell<u64>,
+    mag_drain_counter: Cell<u8>,
     closed: Cell<bool>,
 }
 
 impl RunnerInner {
-    fn clear_wake_timer(&self) {
-        if let Some((id, _)) = self.wake_timer.borrow_mut().take() {
-            self.scope.clear_timeout_with_handle(id);
+    fn sync_style_swap(&self) {
+        let swap = self.map.style_swap_count();
+        if swap != self.last_style_swap.get() {
+            self.last_style_swap.set(swap);
+            self.initial_load_settled.set(false);
+            self.initial_pumps.set(0);
+            drain_magazine();
         }
     }
-
-    fn schedule_raf(rc: &Rc<RefCell<Self>>) {
-        let should_schedule = {
-            let Ok(inner) = rc.try_borrow() else {
-                return;
-            };
-            if inner.closed.get() || inner.raf_pending.get() {
-                false
-            } else {
-                inner.raf_pending.set(true);
-                inner.clear_wake_timer();
-                true
-            }
-        };
-        if !should_schedule {
-            return;
-        }
-        let Ok(inner) = rc.try_borrow() else {
-            return;
-        };
-        if inner.raf_closure.borrow().is_none() {
-            let weak = Rc::downgrade(rc);
-            let closure = Closure::wrap(Box::new(move |_ts: f64| {
-                if let Some(strong) = weak.upgrade() {
-                    Self::run_frame(&strong);
-                }
-            }) as Box<dyn FnMut(f64)>);
-            *inner.raf_closure.borrow_mut() = Some(closure);
-        }
-        let borrow = inner.raf_closure.borrow();
-        let Some(closure) = borrow.as_ref() else {
-            return;
-        };
-        let raf_fn =
-            js_sys::Reflect::get(&inner.scope, &JsValue::from_str("requestAnimationFrame"))
-                .ok()
-                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-        if let Some(raf) = raf_fn {
-            if let Ok(id) = raf.call1(&inner.scope, closure.as_ref().unchecked_ref()) {
-                inner.raf_handle.set(id.as_f64().map(|n| n as i32));
-                return;
-            }
-        }
-        let _ = inner
-            .scope
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                closure.as_ref().unchecked_ref(),
-                16,
-            );
-    }
-
     fn schedule_commands(rc: &Rc<RefCell<Self>>) {
         let should_spawn = match rc.try_borrow() {
             Ok(inner) => {
@@ -161,107 +118,133 @@ impl RunnerInner {
             }
             let s = &mut *inner;
             s.commands.apply(&mut s.map);
+            s.sync_style_swap();
             !s.closed.get()
                 && (s.map.has_ready_work()
                     || apc_has_arrivals(s.map.kernel().apc())
                     || s.input.moved_view())
         };
         if needs_frame {
-            Self::schedule_raf(rc);
+            Self::schedule_wakeup(rc);
         }
     }
 
-    fn run_frame(rc: &Rc<RefCell<Self>>) {
-        let next_delay = {
-            let Ok(mut inner) = rc.try_borrow_mut() else {
-                return;
-            };
-            inner.raf_pending.set(false);
-            inner.raf_handle.set(None);
-            if inner.closed.get() || inner.commands.is_closed() {
-                inner.shutdown();
-                return;
-            }
+    fn take_boot_pump(&self, has_immediate_work: bool) -> bool {
+        if self.initial_load_settled.get() || self.initial_pumps.get() >= MAX_BOOT_IMMEDIATE_PUMPS {
+            return false;
+        }
+        if has_immediate_work || self.initial_pumps.get() <= 2 {
+            self.initial_pumps
+                .set(self.initial_pumps.get().saturating_add(1));
+            true
+        } else {
+            false
+        }
+    }
 
-            let s = &mut *inner;
-            s.commands.apply(&mut s.map);
-            if s.commands.is_closed() {
-                s.shutdown();
-                return;
-            }
-
-            let now = Instant::now();
-            let elapsed = (now - s.last_render).min(MAX_INPUT_DT);
-            s.last_render = now;
-            if let Ok(context) = s.map.context_mut() {
-                context
-                    .world
-                    .resources
-                    .get_or_init_mut::<FrameInput>()
-                    .timestamp = now - s.started;
-                s.input.update_state(context, elapsed);
-            }
-            if let Err(err) = s.map.run_schedule() {
-                log::error!("offscreen map schedule error: {err}");
-            }
-            s.commands.observe(&mut s.map);
-
-            let after = Instant::now();
-            let map_ready = if apc_supports_waker(s.map.kernel().apc()) {
-                s.map.has_ready_work()
-            } else {
-                s.map.needs_redraw()
-            };
-            let arrivals = apc_has_arrivals(s.map.kernel().apc());
-            let input_moved = s.input.moved_view();
-            let wait = match (s.input.next_wait(after), s.map.next_retry_delay()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-
-            if map_ready || arrivals || input_moved || wait == Some(Duration::ZERO) {
-                Some(Duration::ZERO)
-            } else {
-                wait
-            }
+    fn compute_next_wakeup(&self, after: Instant) -> (Option<Duration>, bool) {
+        let map_ready = if apc_supports_waker(self.map.kernel().apc()) {
+            self.map.has_ready_work()
+        } else {
+            self.map.needs_redraw()
+        };
+        let arrivals = apc_has_arrivals(self.map.kernel().apc());
+        let input_moved = self.input.moved_view();
+        let in_flight =
+            <WorkerApc as AsyncProcedureCall<UsedOffscreenKernelEnvironment>>::in_flight_calls(
+                self.map.kernel().apc(),
+            );
+        let wait = match (self.input.next_wait(after), self.map.next_retry_delay()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
 
-        match next_delay {
-            Some(Duration::ZERO) => Self::schedule_raf(rc),
-            Some(delay) => Self::schedule_wake(rc, delay),
-            None => {
+        if !self.initial_load_settled.get()
+            && !self.map.is_loading()
+            && !self.map.has_ready_work()
+            && !self
+                .map
+                .context()
+                .is_ok_and(maplibre::context::MapContext::has_pending_drapes)
+            && !arrivals
+            && in_flight == 0
+            && wait.is_none()
+        {
+            self.initial_load_settled.set(true);
+            <WorkerApc as AsyncProcedureCall<UsedOffscreenKernelEnvironment>>::set_boot_unthrottled(
+                self.map.kernel().apc(),
+                false,
+            );
+        }
+        let next_delay = if map_ready || arrivals || input_moved || wait == Some(Duration::ZERO) {
+            Some(Duration::ZERO)
+        } else {
+            wait
+        };
+        let boot_pump =
+            next_delay == Some(Duration::ZERO) && self.take_boot_pump(arrivals || map_ready);
+        (next_delay, boot_pump)
+    }
+
+    fn step_frame(&mut self) -> Option<(Option<Duration>, bool)> {
+        self.raf_pending.set(false);
+        self.raf_handle.set(None);
+        self.raf_fallback_timer.set(None);
+        self.clear_wake_timer();
+        if self.closed.get() || self.commands.is_closed() {
+            self.shutdown();
+            return None;
+        }
+
+        self.commands.apply(&mut self.map);
+        self.sync_style_swap();
+        if self.commands.is_closed() {
+            self.shutdown();
+            return None;
+        }
+
+        let now = Instant::now();
+        let elapsed = (now - self.last_render).min(MAX_INPUT_DT);
+        self.last_render = now;
+        if let Ok(context) = self.map.context_mut() {
+            context
+                .world
+                .resources
+                .get_or_init_mut::<FrameInput>()
+                .timestamp = now - self.started;
+            self.input.update_state(context, elapsed);
+        }
+        if let Err(err) = self.map.run_schedule() {
+            log::error!("offscreen map schedule error: {err}");
+        }
+        self.commands.observe(&mut self.map);
+        let next = self.compute_next_wakeup(Instant::now());
+        let tick = self.mag_drain_counter.get().wrapping_add(1);
+        self.mag_drain_counter.set(tick);
+        if next.0.is_none() || tick.is_multiple_of(8) {
+            drain_magazine();
+        }
+        Some(next)
+    }
+
+    fn run_frame(rc: &Rc<RefCell<Self>>) {
+        let Some((next_delay, boot_pump)) =
+            rc.try_borrow_mut().ok().and_then(|mut s| s.step_frame())
+        else {
+            return;
+        };
+
+        match (next_delay, boot_pump) {
+            (Some(Duration::ZERO), true) => Self::schedule_immediate_pump(rc),
+            (Some(Duration::ZERO), false) => Self::schedule_raf(rc),
+            (Some(delay), _) => Self::schedule_wake(rc, delay),
+            (None, _) => {
                 if let Ok(inner) = rc.try_borrow() {
                     inner.clear_wake_timer();
                 }
             }
-        }
-    }
-
-    fn schedule_wake(rc: &Rc<RefCell<Self>>, delay: Duration) {
-        let Ok(inner) = rc.try_borrow() else {
-            return;
-        };
-        if inner.closed.get() || inner.raf_pending.get() {
-            return;
-        }
-        inner.clear_wake_timer();
-        let weak = Rc::downgrade(rc);
-        let callback = Closure::wrap(Box::new(move || {
-            if let Some(strong) = weak.upgrade() {
-                Self::schedule_raf(&strong);
-            }
-        }) as Box<dyn FnMut()>);
-        let millis = i32::try_from(delay.as_millis()).unwrap_or(i32::MAX);
-        if let Ok(id) = inner
-            .scope
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                callback.as_ref().unchecked_ref(),
-                millis,
-            )
-        {
-            *inner.wake_timer.borrow_mut() = Some((id, callback));
         }
     }
 
@@ -271,15 +254,12 @@ impl RunnerInner {
         }
         unregister_runner_waker(self.id);
         self.clear_wake_timer();
-        if let Some(raf_id) = self.raf_handle.take() {
-            if let Ok(cancel) =
-                js_sys::Reflect::get(&self.scope, &JsValue::from_str("cancelAnimationFrame"))
-            {
-                if let Ok(func) = cancel.dyn_into::<js_sys::Function>() {
-                    let _ = func.call1(&self.scope, &JsValue::from(raf_id));
-                }
-            }
+        if let Some((port1, port2, _)) = self.boot_wake_channel.borrow_mut().take() {
+            port2.set_onmessage(None);
+            port1.close();
+            port2.close();
         }
+        self.cancel_raf();
         *self.window_state.redraw.borrow_mut() = None;
         *self.raf_closure.borrow_mut() = None;
         self.commands.close();
@@ -299,86 +279,14 @@ pub struct OffscreenMapRunner {
     controller: MapController,
 }
 
-/// Initializes and starts a map inside a dedicated Web Worker owning `canvas`.
-#[wasm_bindgen]
-pub async fn run_maplibre_offscreen(
-    canvas: OffscreenCanvas,
-    width: u32,
-    height: u32,
-    scale_factor: f64,
-    new_worker: js_sys::Function,
-    mut style_json: Option<String>,
-) -> Result<OffscreenMapRunner, JSError> {
-    let scope: DedicatedWorkerGlobalScope = js_sys::global().dyn_into().map_err(|_| {
-        WebError::TypeError("run_maplibre_offscreen requires DedicatedWorkerGlobalScope".into())
-    })?;
-    let style = match style_json.take().as_deref() {
-        Some(raw) => parse_style(raw)?,
-        None => Style::default(),
-    };
-    let size = PhysicalSize::new(width.max(1), height.max(1)).unwrap_or(PhysicalSize::MIN);
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    canvas.set_width(size.width());
-    canvas.set_height(size.height());
-
-    let runner_id = next_runner_id();
-    let window_state = Rc::new(SharedWindowState {
-        id: runner_id,
-        handle: OffscreenCanvasHandle(canvas),
-        size: Cell::new(size),
-        scale_factor: Cell::new(scale),
-        redraw: RefCell::new(None),
-    });
-    let window_config = OffscreenMapWindowConfig {
-        window: OffscreenMapWindow {
-            state: window_state.clone(),
-        },
-    };
-
-    let offscreen_kernel_config = OffscreenKernelConfig {
-        cache_directory: None,
-        image_providers: platform::image_providers().clone(),
-        ..Default::default()
-    };
-    #[cfg(not(target_feature = "atomics"))]
-    let apc = platform::singlethreaded::apc::PassingAsyncProcedureCall::new(
-        new_worker,
-        4,
-        offscreen_kernel_config.clone(),
-    )?;
-    #[cfg(target_feature = "atomics")]
-    let apc = maplibre::io::apc::SchedulerAsyncProcedureCall::new(
-        platform::multithreaded::pool_scheduler::WebWorkerPoolScheduler::from_ports(new_worker)?,
-        offscreen_kernel_config.clone(),
-    );
-    let kernel = KernelBuilder::new()
-        .with_map_window_config(window_config)
-        .with_http_client(web_http_client())
-        .with_asset_cache(offscreen_kernel_config.asset_cache)
-        .with_apc(apc)
-        .build()?;
-
-    let plugins = default_plugins_for::<OffscreenEnvironment>(&style);
-    let mut map = Map::new(style.clone(), kernel, RendererBuilder::new(), plugins)?;
-    if style.terrain.is_some()
-        || style.pitch.is_some_and(|pitch| pitch > 60.0)
-        || style
-            .projection
-            .as_ref()
-            .is_some_and(|p| p.projection_type != maplibre::projection::ProjectionType::Mercator)
-    {
-        map.set_max_pitch_degrees(style.pitch.unwrap_or(0.0).max(70.0));
-    }
-    map.initialize_renderer().await?;
-    if let Ok(context) = map.context_mut() {
-        context.resize(size, scale);
-    }
-
+fn start_runner(
+    runner_id: u64,
+    scope: DedicatedWorkerGlobalScope,
+    window_state: Rc<SharedWindowState>,
+    map: Map<OffscreenEnvironment>,
+) -> OffscreenMapRunner {
     let now = Instant::now();
+    let initial_style_swap = map.style_swap_count();
     let commands = MapCommands::<OffscreenEnvironment>::default();
     let inner = Rc::new(RefCell::new(RunnerInner {
         id: runner_id,
@@ -392,15 +300,22 @@ pub async fn run_maplibre_offscreen(
         raf_pending: Cell::new(false),
         cmd_pending: Cell::new(false),
         raf_handle: Cell::new(None),
+        raf_fallback_timer: Cell::new(None),
         wake_timer: RefCell::new(None),
+        boot_wake_channel: RefCell::new(None),
+        immediate_wake_pending: Cell::new(false),
         raf_closure: RefCell::new(None),
+        initial_load_settled: Cell::new(false),
+        initial_pumps: Cell::new(0),
+        last_style_swap: Cell::new(initial_style_swap),
+        mag_drain_counter: Cell::new(0),
         closed: Cell::new(false),
     }));
 
     let weak_for_redraw = Rc::downgrade(&inner);
     let redraw_rc: Rc<dyn Fn()> = Rc::new(move || {
         if let Some(strong) = weak_for_redraw.upgrade() {
-            RunnerInner::schedule_raf(&strong);
+            RunnerInner::schedule_wakeup(&strong);
         }
     });
     *window_state.redraw.borrow_mut() = Some(redraw_rc.clone());
@@ -424,5 +339,5 @@ pub async fn run_maplibre_offscreen(
     // Run the initial frame immediately so GPU pipelines warm and viewport tile HTTP requests
     // launch at t=0 without waiting up to one VSync for the first worker animation frame.
     RunnerInner::run_frame(&inner);
-    Ok(OffscreenMapRunner { inner, controller })
+    OffscreenMapRunner { inner, controller }
 }

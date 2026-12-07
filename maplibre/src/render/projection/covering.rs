@@ -1,10 +1,12 @@
 //! Visible requests and speculative coverage under the active projection.
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
-use super::{globe_camera_for_view, ProjectionStateError};
+#[cfg(test)]
+use super::globe_camera_for_view;
+use super::ProjectionStateError;
 use crate::{
     coords::{ViewRegion, WorldTileCoords, ZoomLevel, TILE_SIZE},
-    io::tile_sources::{covering_zoom, source_layer_groups, RasterSourceId, TileKind},
+    io::tile_sources::{covering_zoom, TileKind},
     projection::{
         globe::{
             covering::TileElevationRange,
@@ -15,7 +17,7 @@ use crate::{
         },
         lod_history::LodHistory,
         mercator::{
-            covering_tiles::covering_tiles_with_history as mercator_covering_tiles,
+            covering_tiles::covering_tiles_with_resolved as mercator_covering_tiles,
             MercatorCoveringOptions,
         },
         ProjectionType,
@@ -93,14 +95,20 @@ impl CoveringRequest {
     /// The request for the view tiles at `level`, bounded by the deepest zoom `style` declares
     /// (at least zoom 22, matching GL JS's default `maxZoom`).
     pub fn view_for_style(style: &Style, level: ZoomLevel, zoom: f64) -> Self {
-        let zoom_range = SourceZoomRange::from_style(Some(0), Some(view_max_zoom(style)));
+        let (max_zoom, headroom_meters) = style.cached_covering_bounds(|s| {
+            (
+                view_max_zoom(s),
+                elevation::style_elevated_headroom_meters(s),
+            )
+        });
+        let zoom_range = SourceZoomRange::from_style(Some(0), Some(max_zoom));
         Self {
             level: zoom_range.cap(level),
             requested_zoom: zoom,
             rounding: ZoomRounding::Floor,
             zoom_range,
             surface: false,
-            headroom_meters: style_elevated_headroom_meters(style),
+            headroom_meters,
         }
     }
 
@@ -222,65 +230,6 @@ pub fn view_region_for_projection(
     ))
 }
 
-/// The tiles each raster source used by a visible layer covers, following that source's tile
-/// size, rounding and zoom range through the same covering as the view.
-pub fn raster_source_regions(
-    style: &Style,
-    view_state: &ViewState,
-    world: &World,
-    padding: ViewStatePadding,
-) -> Result<crate::render::eye_covering::RasterCoverings, ProjectionStateError> {
-    let zoom = view_state.zoom().value();
-    let style_zoom = view_state.style_zoom().value();
-    let mut regions = Vec::new();
-    for group in source_layer_groups(style, TileKind::Raster) {
-        if !group
-            .layers
-            .iter()
-            .any(|layer| layer.is_visible_at(style_zoom))
-        {
-            continue;
-        }
-        let source = RasterSourceId::new(group.source_name);
-        let definition = source.name().and_then(|name| style.sources.get(name));
-        let mut request = raster_covering_request(zoom, definition);
-        if !request.zoom_range.serves(request.level) && style_zoom > zoom {
-            request.level = raster_covering_request(style_zoom, definition).level;
-        }
-        let history = world
-            .resources
-            .get::<FrameLodHistory>()
-            .and_then(|history| history.raster.get(&source));
-        let tiles =
-            covering_region_with_history(style, view_state, world, request, padding, history)?
-                .map_or_else(Vec::new, |region| {
-                    region
-                        .iter()
-                        .filter(|coords| coords.build_quad_key().is_some())
-                        .collect()
-                });
-        regions.push((source, tiles));
-    }
-    Ok(regions)
-}
-
-fn raster_covering_request(zoom: f64, source: Option<&Source>) -> CoveringRequest {
-    let (tile_size, minzoom, maxzoom) = match source {
-        Some(Source::Raster(source)) => (
-            source.tile_size.map_or(TILE_SIZE, f64::from),
-            source.minzoom,
-            source.maxzoom,
-        ),
-        Some(Source::RasterDem(source)) => (
-            f64::from(source.tile_size()),
-            source.minzoom,
-            source.maxzoom,
-        ),
-        _ => (TILE_SIZE, None, None),
-    };
-    CoveringRequest::raster_source(zoom, tile_size, minzoom, maxzoom)
-}
-
 const MERCATOR: ProjectionType = ProjectionType::Mercator;
 /// How far an eye's surround covering reaches to every side, as a multiple of its height:
 /// the ground a head turn reveals nearby. Farther ground comes as coarse tiles the frame
@@ -302,7 +251,7 @@ pub fn covering_region(
     covering_region_with_history(style, view_state, world, request, padding, history)
 }
 
-fn covering_region_with_history(
+pub(super) fn covering_region_with_history(
     style: &Style,
     view_state: &ViewState,
     world: &World,
@@ -315,8 +264,11 @@ fn covering_region_with_history(
     }
     let mut region = covering_region_single(style, view_state, world, request, padding, history)?;
     if padding == ViewStatePadding::Loose && !view_state.has_external_view() {
+        let pitch_deg = view_state.camera().get_pitch().0.to_degrees().abs();
+        let has_extrusion = request.headroom_meters > 0.0;
         let needs_nadir_apron = style.terrain.is_some()
-            || view_state.camera().get_pitch().0.to_degrees().abs()
+            || (has_extrusion && pitch_deg > 45.0)
+            || pitch_deg
                 > mercator::max_constant_zoom_pitch(view_state.field_of_view().0.to_degrees());
         if needs_nadir_apron {
             if let Some(apron) = view_state.pitched_nadir_apron() {
@@ -407,7 +359,9 @@ fn globe_view_region(
     history: Option<&LodHistory>,
 ) -> Result<Option<ViewRegion>, ProjectionStateError> {
     let visible_level = request.level;
-    let camera = globe_camera_for_view(view_state)?;
+    let camera = crate::render::resolved_view::ResolvedFrameView::globe_camera_for_frame(
+        world, style, view_state,
+    )?;
     let options = GlobeCoveringOptions {
         zoom: visible_level,
         requested_zoom: request.requested_zoom,
@@ -452,7 +406,7 @@ fn globe_view_region(
             FarPlane::Horizon,
         )
     };
-    let tiles = covering_tiles_with_history(&camera, options, reach, elevation.as_ref(), history)
+    let tiles = covering_tiles_with_history(&camera, options, reach, &elevation, history)
         .map_err(|source| ProjectionStateError::GlobeCovering { source })?;
     Ok(Some(ViewRegion::from_tiles(tiles, visible_level, 512)))
 }
@@ -475,7 +429,7 @@ fn union_regions(
         (Some(primary), Some(secondary)) => {
             // Speculative padding must never evict tiles the primary view actually draws.
             let max_tiles = max_tiles.max(primary.iter().count());
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             let tiles: Vec<WorldTileCoords> = primary
                 .iter()
                 .chain(secondary.iter())
@@ -486,11 +440,18 @@ fn union_regions(
     }
 }
 
+mod anchor;
 mod elevation;
 mod mercator;
+mod raster;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) use anchor::{
+    compute_globe_anchor, eligible_globe_anchor_key, needs_vector_stencil_borders,
+    GlobeCoveringAnchor,
+};
 pub(crate) use elevation::style_elevated_headroom_meters;
 use elevation::{nadir_ground_elevation, tile_elevation};
 use mercator::mercator_view_region;
+pub use raster::raster_source_regions;

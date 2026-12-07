@@ -1,5 +1,7 @@
 //! Successful layer replacements wait for their GPU data before replacing displayed content.
 
+use std::sync::Arc;
+
 use super::{
     feature_paint::{BucketFeatureEntry, TileFeaturePaintComponent},
     AvailableVectorLayerBucket, VectorBufferPool, VectorLayerBucket, VectorLayerBucketComponent,
@@ -14,7 +16,6 @@ use crate::{
     },
 };
 
-#[derive(Default)]
 pub(crate) struct LayerReplacements {
     pub vector: Vec<AvailableVectorLayerBucket>,
     pub symbols: Vec<SymbolLayerData>,
@@ -23,9 +24,23 @@ pub(crate) struct LayerReplacements {
     pub revision: u64,
     /// Non-symbol style layers the request in flight was asked to build; its result is the
     /// tile's whole content for them, so those it leaves out are dropped when it finishes.
-    pub requested: Vec<String>,
+    pub requested: Arc<[String]>,
     /// Which of [`requested`](Self::requested) the request has delivered so far.
     pub delivered: Vec<String>,
+}
+
+impl Default for LayerReplacements {
+    fn default() -> Self {
+        Self {
+            vector: Vec::new(),
+            symbols: Vec::new(),
+            keep_vector: false,
+            keep_symbols: false,
+            revision: 0,
+            requested: Arc::from([]),
+            delivered: Vec::new(),
+        }
+    }
 }
 impl TileComponent for LayerReplacements {}
 
@@ -43,7 +58,7 @@ pub(crate) fn ensure(tiles: &mut Tiles, coords: WorldTileCoords) {
     }
 }
 
-pub(crate) fn begin(world: &mut World, coords: WorldTileCoords, requested: Vec<String>) {
+pub(crate) fn begin(world: &mut World, coords: WorldTileCoords, requested: Arc<[String]>) {
     let vector = world.tiles.query::<&VectorLayerBucketComponent>(coords);
     let keep_vector = vector.is_some_and(|tile| tile.done && !tile.failed);
     if vector.is_none() {
@@ -75,13 +90,44 @@ pub(crate) fn drop_undelivered(world: &mut World, coords: WorldTileCoords) {
     let Some(pending) = world.tiles.query_mut::<&mut LayerReplacements>(coords) else {
         return;
     };
-    let requested = std::mem::take(&mut pending.requested);
+    let requested = std::mem::replace(&mut pending.requested, Arc::from([]));
     let omitted: Vec<String> = requested
-        .into_iter()
+        .iter()
         .filter(|id| !pending.delivered.contains(id))
+        .cloned()
         .collect();
     if !omitted.is_empty() {
         purge_vector_layers(world, coords, &omitted);
+    }
+}
+
+/// Whether `coords` already holds committed resident layers usable if a refresh is cancelled.
+pub(crate) fn has_committed_resident_layers(world: &World, coords: WorldTileCoords) -> bool {
+    world
+        .tiles
+        .query::<&VectorLayerBucketComponent>(coords)
+        .is_some_and(|v| v.done && !v.failed && !v.layers.is_empty())
+        && world
+            .tiles
+            .query::<&SymbolLayersDataComponent>(coords)
+            .is_none_or(|s| !s.pending_assets || !s.layers.is_empty())
+}
+
+/// Discards staged refresh data at `coords` after cancellation while preserving committed layers.
+pub(crate) fn discard_pending_refresh(world: &mut World, coords: WorldTileCoords) {
+    if let Some(pending) = world.tiles.query_mut::<&mut LayerReplacements>(coords) {
+        pending.vector.clear();
+        pending.symbols.clear();
+        pending.requested = Arc::from([]);
+        pending.delivered.clear();
+        pending.keep_vector = false;
+        pending.keep_symbols = false;
+    }
+    if let Some(paint_store) = world
+        .tiles
+        .query_mut::<&mut TileFeaturePaintComponent>(coords)
+    {
+        paint_store.pending.clear();
     }
 }
 
@@ -114,6 +160,7 @@ pub(crate) fn accept_vector_with_paint(
         .tiles
         .query_mut::<(&mut VectorLayerBucketComponent, &mut LayerReplacements)>(coords)
     {
+        layers.uploaded_stamp = None;
         pending.revision = revision;
         if !pending.delivered.contains(&layer_id) {
             pending.delivered.push(layer_id.clone());
@@ -163,6 +210,7 @@ pub(crate) fn commit_vector(
     layers: &mut VectorLayerBucketComponent,
     bucket: AvailableVectorLayerBucket,
 ) {
+    layers.uploaded_stamp = None;
     layers.layers.retain(|layer| match layer {
         VectorLayerBucket::AvailableLayer(layer) => layer.style_layer_id != bucket.style_layer_id,
         VectorLayerBucket::Missing(layer) => layer.source_layer != bucket.source_layer,
@@ -200,16 +248,20 @@ pub(crate) fn release_committed_cpu_geometry(
     style_layer_id: &str,
     release_colors: bool,
 ) {
+    let keep_feature_indices = tiles
+        .query::<&TileFeaturePaintComponent>(coords)
+        .is_some_and(|store| store.committed.contains_key(style_layer_id));
     let Some(layers) = tiles.query_mut::<&mut VectorLayerBucketComponent>(coords) else {
         return;
     };
     for layer in &mut layers.layers {
         if let VectorLayerBucket::AvailableLayer(avail) = layer {
             if avail.style_layer_id == style_layer_id && avail.buffer.usable_indices > 0 {
-                avail.buffer.buffer.vertices = Vec::new();
-                avail.buffer.buffer.indices = Vec::new();
+                avail.buffer.release_cpu_geometry();
                 if release_colors {
-                    avail.feature_indices = Vec::new();
+                    if !keep_feature_indices {
+                        avail.feature_indices = Vec::new();
+                    }
                     avail.feature_colors = Vec::new();
                     avail.feature_sort_keys = Vec::new();
                 }
@@ -234,6 +286,8 @@ pub(crate) fn accept_symbols(world: &mut World, bucket: SymbolLayerData) {
         .tiles
         .query_mut::<(&mut SymbolLayersDataComponent, &mut LayerReplacements)>(coords)
     {
+        layers.uploaded_stamp = None;
+        layers.atlas_zoom_q32 = None;
         pending
             .symbols
             .retain(|layer| layer.style_layer_id != bucket.style_layer_id);
@@ -246,6 +300,8 @@ pub(crate) fn accept_symbols(world: &mut World, bucket: SymbolLayerData) {
 }
 
 pub(crate) fn commit_symbols(layers: &mut SymbolLayersDataComponent, bucket: SymbolLayerData) {
+    layers.uploaded_stamp = None;
+    layers.atlas_zoom_q32 = None;
     layers
         .layers
         .retain(|layer| layer.style_layer_id != bucket.style_layer_id);
@@ -292,10 +348,17 @@ pub(crate) fn has_evicted_cpu_released_vector_layers(
         return false;
     };
     let pending = world.tiles.query::<&LayerReplacements>(coords);
+    if layers
+        .uploaded_stamp
+        .is_some_and(|(_, eviction_gen)| eviction_gen == pool.eviction_generation())
+        && pending.is_none_or(|p| p.vector.is_empty())
+    {
+        return false;
+    }
     layers.layers.iter().any(|layer| match layer {
         VectorLayerBucket::AvailableLayer(bucket) => {
             bucket.buffer.usable_indices > 0
-                && bucket.buffer.buffer.indices.is_empty()
+                && !bucket.buffer.has_cpu_indices()
                 && !pool.has_layer(coords, &bucket.style_layer_id)
                 && !pending.is_some_and(|p| {
                     p.vector
@@ -315,6 +378,7 @@ pub(crate) fn has_evicted_gpu_geometry(
     (vectors_disabled, symbols_disabled): (bool, bool),
     coords: WorldTileCoords,
 ) -> bool {
+    let rev = style.revision();
     let pending = world.tiles.query::<&LayerReplacements>(coords);
     if !vectors_disabled {
         if let Some(Eventually::Initialized(pool)) =
@@ -322,25 +386,30 @@ pub(crate) fn has_evicted_gpu_geometry(
         {
             if pool.has_capacity() {
                 if let Some(layers) = world.tiles.query::<&VectorLayerBucketComponent>(coords) {
-                    let evicted_vector = layers.layers.iter().any(|layer| match layer {
-                        VectorLayerBucket::AvailableLayer(bucket) => {
-                            bucket.buffer.usable_indices > 0
-                                && bucket.buffer.buffer.indices.is_empty()
-                                && !pool.has_layer(coords, &bucket.style_layer_id)
-                                && !pending.is_some_and(|p| {
-                                    p.vector
+                    let vector_stamped = layers.uploaded_stamp
+                        == Some((rev, pool.eviction_generation()))
+                        && pending.is_none_or(|p| p.vector.is_empty());
+                    if !vector_stamped {
+                        let evicted_vector = layers.layers.iter().any(|layer| match layer {
+                            VectorLayerBucket::AvailableLayer(bucket) => {
+                                bucket.buffer.usable_indices > 0
+                                    && !bucket.buffer.has_cpu_indices()
+                                    && !pool.has_layer(coords, &bucket.style_layer_id)
+                                    && !pending.is_some_and(|p| {
+                                        p.vector.iter().any(|item| {
+                                            item.style_layer_id == bucket.style_layer_id
+                                        })
+                                    })
+                                    && style
+                                        .layers
                                         .iter()
-                                        .any(|item| item.style_layer_id == bucket.style_layer_id)
-                                })
-                                && style
-                                    .layers
-                                    .iter()
-                                    .any(|l| l.id == bucket.style_layer_id && !l.is_hidden())
+                                        .any(|l| l.id == bucket.style_layer_id && !l.is_hidden())
+                            }
+                            VectorLayerBucket::Missing(_) => false,
+                        });
+                        if evicted_vector {
+                            return true;
                         }
-                        VectorLayerBucket::Missing(_) => false,
-                    });
-                    if evicted_vector {
-                        return true;
                     }
                 }
             }
@@ -352,22 +421,27 @@ pub(crate) fn has_evicted_gpu_geometry(
         {
             if pool.has_capacity() {
                 if let Some(symbols) = world.tiles.query::<&SymbolLayersDataComponent>(coords) {
-                    let evicted_symbol = symbols.layers.iter().any(|layer| {
-                        layer.buffer.usable_indices > 0
-                            && layer.buffer.buffer.vertices.is_empty()
-                            && !pool.has_layer(coords, &layer.style_layer_id)
-                            && !pending.is_some_and(|p| {
-                                p.symbols
+                    let symbol_stamped = symbols.uploaded_stamp
+                        == Some((rev, pool.eviction_generation()))
+                        && pending.is_none_or(|p| p.symbols.is_empty());
+                    if !symbol_stamped {
+                        let evicted_symbol = symbols.layers.iter().any(|layer| {
+                            layer.buffer.usable_indices > 0
+                                && layer.buffer.buffer.vertices.is_empty()
+                                && !pool.has_layer(coords, &layer.style_layer_id)
+                                && !pending.is_some_and(|p| {
+                                    p.symbols
+                                        .iter()
+                                        .any(|item| item.style_layer_id == layer.style_layer_id)
+                                })
+                                && style
+                                    .layers
                                     .iter()
-                                    .any(|item| item.style_layer_id == layer.style_layer_id)
-                            })
-                            && style
-                                .layers
-                                .iter()
-                                .any(|l| l.id == layer.style_layer_id && !l.is_hidden())
-                    });
-                    if evicted_symbol {
-                        return true;
+                                    .any(|l| l.id == layer.style_layer_id && !l.is_hidden())
+                        });
+                        if evicted_symbol {
+                            return true;
+                        }
                     }
                 }
             }
@@ -376,59 +450,6 @@ pub(crate) fn has_evicted_gpu_geometry(
     false
 }
 
-/// Drops everything the removed style layers left in loaded tiles: their buckets, pending
-/// replacements and GPU buffers. Buckets are otherwise only ever replaced by layer id, so a layer
-/// that is no longer in the style would keep its geometry until the tile is evicted.
-pub(crate) fn purge_layers(world: &mut World, removed: &[String]) {
-    let coords: Vec<WorldTileCoords> = world.tiles.tiles.values().map(|tile| tile.coords).collect();
-    for at in &coords {
-        purge_vector_layers(world, *at, removed);
-        if let Some(component) = world.tiles.query_mut::<&mut SymbolLayersDataComponent>(*at) {
-            component
-                .layers
-                .retain(|layer| !removed.contains(&layer.style_layer_id));
-        }
-        if let Some(pending) = world.tiles.query_mut::<&mut LayerReplacements>(*at) {
-            pending
-                .symbols
-                .retain(|layer| !removed.contains(&layer.style_layer_id));
-        }
-    }
-    if let Some(Eventually::Initialized(pool)) =
-        world.resources.get_mut::<Eventually<SymbolBufferPool>>()
-    {
-        for at in &coords {
-            for id in removed {
-                pool.remove_layer(*at, id);
-            }
-        }
-    }
-}
-
-/// Drops the buckets, pending replacements and GPU buffers of the non-symbol `layers` in one tile.
-fn purge_vector_layers(world: &mut World, at: WorldTileCoords, layers: &[String]) {
-    if let Some(component) = world.tiles.query_mut::<&mut VectorLayerBucketComponent>(at) {
-        component.layers.retain(|layer| match layer {
-            VectorLayerBucket::AvailableLayer(bucket) => !layers.contains(&bucket.style_layer_id),
-            VectorLayerBucket::Missing(_) => true,
-        });
-    }
-    if let Some(pending) = world.tiles.query_mut::<&mut LayerReplacements>(at) {
-        pending
-            .vector
-            .retain(|layer| !layers.contains(&layer.style_layer_id));
-    }
-    if let Some(paint_store) = world.tiles.query_mut::<&mut TileFeaturePaintComponent>(at) {
-        for id in layers {
-            paint_store.committed.remove(id);
-            paint_store.pending.remove(id);
-        }
-    }
-    if let Some(Eventually::Initialized(pool)) =
-        world.resources.get_mut::<Eventually<VectorBufferPool>>()
-    {
-        for id in layers {
-            pool.remove_layer(at, id);
-        }
-    }
-}
+mod purge;
+pub(crate) use purge::purge_layers;
+use purge::purge_vector_layers;

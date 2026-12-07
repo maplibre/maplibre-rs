@@ -8,7 +8,6 @@
 
 use std::{
     any::Any,
-    collections::HashMap,
     future::{poll_fn, Future},
     sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard},
     task::{Poll, Waker},
@@ -16,6 +15,7 @@ use std::{
 
 use instant::{Duration, Instant};
 use prost::Message;
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
     io::source_client::{HttpClient, SourceClient, SourceFetchError},
@@ -26,7 +26,7 @@ use crate::{
 #[cfg(target_arch = "wasm32")]
 pub(super) const DEFAULT_BUDGET_BYTES: usize = 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) const DEFAULT_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const DEFAULT_BUDGET_BYTES: usize = 1024 * 1024;
 
 /// A missing or undecodable asset is not requested again for this long.
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
@@ -62,7 +62,7 @@ impl AssetFailure {
 /// A sprite sheet decoded once for every icon later cut from it.
 pub(super) struct SpriteSheet {
     pub(super) document: HashMap<String, super::sprite::SpriteEntry>,
-    pub(super) image: image::RgbaImage,
+    pub(super) image: Arc<image::RgbaImage>,
 }
 
 /// Shared handle to the glyph and sprite cache; clones use the same storage.
@@ -165,6 +165,7 @@ impl AssetCache {
     }
 
     /// Decodes the glyph range compiled into the library, once.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn bundled_glyphs(
         &self,
         bytes: &'static [u8],
@@ -183,30 +184,53 @@ impl AssetCache {
         png_url: &str,
     ) -> Result<Arc<SpriteSheet>, AssetFailure> {
         self.load(format!("sprites:{json_url}|{png_url}"), || async {
-            let (json, png) = futures::future::try_join(
+            #[cfg(target_arch = "wasm32")]
+            let (json, image) = crate::util::async_join::try_join2(
                 fetch(client, json_url, "symbol sprite metadata"),
-                fetch(client, png_url, "symbol sprite image"),
+                async {
+                    if let Some(cached) =
+                        crate::platform::http_client::cache::get_decoded_rgba_memory(png_url)
+                    {
+                        return Ok(cached);
+                    }
+                    let png = fetch(client, png_url, "symbol sprite image").await?;
+                    let image = Arc::new(crate::platform::decode_rgba_bytes(&png).await.map_err(
+                        |error| {
+                            tracing::warn!(%png_url, %error, "invalid sprite image");
+                            AssetFailure::Terminal(format!(
+                                "invalid sprite image {png_url}: {error}"
+                            ))
+                        },
+                    )?);
+                    crate::platform::http_client::cache::put_decoded_rgba_memory(png_url, &image);
+                    Ok(image)
+                },
             )
             .await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let (json, image) = {
+                let (json, png) = crate::util::async_join::try_join2(
+                    fetch(client, json_url, "symbol sprite metadata"),
+                    fetch(client, png_url, "symbol sprite image"),
+                )
+                .await?;
+                let image = Arc::new(
+                    image::load_from_memory(&png)
+                        .map_err(|error| {
+                            tracing::warn!(%png_url, %error, "invalid sprite image");
+                            AssetFailure::Terminal(format!(
+                                "invalid sprite image {png_url}: {error}"
+                            ))
+                        })?
+                        .to_rgba8(),
+                );
+                (json, image)
+            };
             let document = super::sprite::parse_sprite_document(&json).map_err(|error| {
                 tracing::warn!(%json_url, %error, "invalid sprite metadata");
                 AssetFailure::Terminal(format!("invalid sprite metadata {json_url}: {error}"))
             })?;
             drop(json);
-            #[cfg(not(target_arch = "wasm32"))]
-            let image = image::load_from_memory(&png)
-                .map_err(|error| {
-                    tracing::warn!(%png_url, %error, "invalid sprite image");
-                    AssetFailure::Terminal(format!("invalid sprite image {png_url}: {error}"))
-                })?
-                .to_rgba8();
-            #[cfg(target_arch = "wasm32")]
-            let image = crate::platform::decode_rgba_bytes(&png)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%png_url, %error, "invalid sprite image");
-                    AssetFailure::Terminal(format!("invalid sprite image {png_url}: {error}"))
-                })?;
             let bytes = image.as_raw().len()
                 + document.capacity()
                     * (std::mem::size_of::<String>()

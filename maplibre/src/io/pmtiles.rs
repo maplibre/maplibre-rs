@@ -5,17 +5,15 @@
 //! whose tile template `pmtiles://<archive URL>/{z}/{x}/{y}` then answers with each tile. The
 //! header and directories are read once per archive and kept; a tile costs one range request.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 
 pub use self::format::PmtilesFormatError;
 use self::format::{
-    decompress, find, parse_directory, tile_id, Entry, Found, Header, HEADER_BYTES,
+    decompress_async, find, parse_directory, tile_id, Entry, Found, Header, HEADER_BYTES,
 };
 use crate::io::source_client::{
     ByteRange, HttpClient, HttpRequest, NetworkStatus, ResourceKind, SourceFetchError,
@@ -84,27 +82,79 @@ fn failed(archive: &str, source: PmtilesFormatError) -> SourceFetchError {
 struct Archive {
     header: Header,
     root: Vec<Entry>,
-    leaves: Mutex<HashMap<u64, Arc<Vec<Entry>>>>,
+    leaves: Mutex<FxHashMap<u64, Arc<Vec<Entry>>>>,
 }
 
 /// Reads tiles out of PMTiles archives, keeping each archive's header and directories.
 #[derive(Clone, Default)]
 pub struct PmtilesReader {
-    archives: Arc<Mutex<HashMap<String, Arc<Archive>>>>,
+    archives: Arc<Mutex<FxHashMap<String, Arc<Archive>>>>,
 }
 
-async fn range<C: HttpClient>(
-    client: &C,
-    base: &HttpRequest,
-    status: NetworkStatus,
-    url: &str,
-    offset: u64,
-    length: u64,
-) -> Result<Vec<u8>, SourceFetchError> {
+#[inline(never)]
+fn build_range_request(base: &HttpRequest, url: &str, offset: u64, length: u64) -> HttpRequest {
     let mut sub = base.clone();
     sub.url = url.to_owned();
     sub.range = Some(ByteRange { offset, length });
-    client.fetch_request_with_status(&sub, status).await
+    sub
+}
+
+#[inline(never)]
+fn parse_header(archive: &str, bytes: &[u8]) -> Result<Header, SourceFetchError> {
+    Header::parse(bytes).map_err(|error| failed(archive, error))
+}
+
+#[inline(never)]
+fn parse_dir(archive: &str, bytes: &[u8]) -> Result<Vec<Entry>, SourceFetchError> {
+    parse_directory(bytes).map_err(|error| failed(archive, error))
+}
+
+#[inline(never)]
+fn build_tile_json_document(
+    header: &Header,
+    archive: &str,
+    metadata: &[u8],
+) -> Result<Vec<u8>, SourceFetchError> {
+    let mut document = match serde_json::from_slice::<serde_json::Value>(metadata) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    let [west, south, east, north] = header.bounds;
+    for (key, value) in [
+        ("tilejson", serde_json::json!("3.0.0")),
+        (
+            "tiles",
+            serde_json::json!([format!("{SCHEME}{archive}/{{z}}/{{x}}/{{y}}")]),
+        ),
+        ("minzoom", serde_json::json!(header.zooms.0)),
+        ("maxzoom", serde_json::json!(header.zooms.1)),
+        ("bounds", serde_json::json!([west, south, east, north])),
+        (
+            "center",
+            serde_json::json!([header.center.0, header.center.1, header.center.2]),
+        ),
+    ] {
+        document.insert(key.to_owned(), value);
+    }
+    let mut out = Vec::with_capacity(256);
+    crate::util::json::write_json_bytes(&serde_json::Value::Object(document), &mut out);
+    Ok(out)
+}
+
+struct ArchiveRequest<'a, C> {
+    client: &'a C,
+    base: &'a HttpRequest,
+    status: NetworkStatus,
+    archive: &'a str,
+}
+
+async fn range<C: HttpClient>(
+    ctx: &ArchiveRequest<'_, C>,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, SourceFetchError> {
+    let sub = build_range_request(ctx.base, ctx.archive, offset, length);
+    ctx.client.fetch_request_with_status(&sub, ctx.status).await
 }
 
 impl PmtilesReader {
@@ -129,26 +179,35 @@ impl PmtilesReader {
         request: PmtilesUrl,
     ) -> Result<Vec<u8>, SourceFetchError> {
         match request {
-            PmtilesUrl::Archive(archive) => self.tile_json(client, base, status, &archive).await,
-            PmtilesUrl::Tile { archive, z, x, y } => {
-                let id = tile_id(z, x, y).map_err(|error| failed(&archive, error))?;
-                let opened = self.open(client, base, status, &archive).await?;
-                let Some(entry) = self
-                    .locate(client, base, status, &archive, &opened, id)
-                    .await?
-                else {
-                    return Err(SourceFetchError::not_found(&base.url));
-                };
-                let bytes = range(
+            PmtilesUrl::Archive(archive) => {
+                let ctx = ArchiveRequest {
                     client,
                     base,
                     status,
-                    &archive,
+                    archive: &archive,
+                };
+                self.tile_json(&ctx).await
+            }
+            PmtilesUrl::Tile { archive, z, x, y } => {
+                let id = tile_id(z, x, y).map_err(|error| failed(&archive, error))?;
+                let ctx = ArchiveRequest {
+                    client,
+                    base,
+                    status,
+                    archive: &archive,
+                };
+                let opened = self.open(&ctx).await?;
+                let Some(entry) = self.locate(&ctx, &opened, id).await? else {
+                    return Err(SourceFetchError::not_found(&base.url));
+                };
+                let bytes = range(
+                    &ctx,
                     opened.header.tiles_offset + entry.offset,
                     entry.length,
                 )
                 .await?;
-                decompress(opened.header.tile_compression, bytes, "tile")
+                decompress_async(opened.header.tile_compression, bytes, "tile")
+                    .await
                     .map_err(|error| failed(&archive, error))
             }
         }
@@ -156,153 +215,128 @@ impl PmtilesReader {
 
     async fn open<C: HttpClient>(
         &self,
-        client: &C,
-        base: &HttpRequest,
-        status: NetworkStatus,
-        archive: &str,
+        ctx: &ArchiveRequest<'_, C>,
     ) -> Result<Arc<Archive>, SourceFetchError> {
-        if !base.cache_policy.is_volatile() {
-            if let Some(opened) = self.cached(archive) {
+        if !ctx.base.cache_policy.is_volatile() {
+            if let Some(opened) = self.cached(ctx.archive) {
                 return Ok(opened);
             }
         }
-        let bytes = range(client, base, status, archive, 0, HEADER_BYTES).await?;
-        let header = Header::parse(&bytes).map_err(|error| failed(archive, error))?;
+        let bytes = range(ctx, 0, HEADER_BYTES).await?;
+        let header = parse_header(ctx.archive, &bytes)?;
         let root = self
-            .directory(
-                client,
-                base,
-                status,
-                archive,
-                &header,
-                header.root.0,
-                header.root.1,
-            )
+            .directory(ctx, &header, header.root.0, header.root.1)
             .await?;
+        let opened = self.finish_open(
+            ctx.archive,
+            header,
+            root,
+            ctx.base.cache_policy.is_volatile(),
+        );
+        Ok(opened)
+    }
+
+    #[inline(never)]
+    fn finish_open(
+        &self,
+        archive: &str,
+        header: Header,
+        root: Vec<Entry>,
+        is_volatile: bool,
+    ) -> Arc<Archive> {
         let opened = Arc::new(Archive {
             header,
             root,
             leaves: Mutex::default(),
         });
-        if !base.cache_policy.is_volatile() {
+        if !is_volatile {
             crate::platform::lock_unpoisoned(&self.archives)
                 .insert(archive.to_owned(), opened.clone());
         }
-        Ok(opened)
+        opened
     }
 
+    #[inline(never)]
     fn cached(&self, archive: &str) -> Option<Arc<Archive>> {
         crate::platform::lock_unpoisoned(&self.archives)
             .get(archive)
             .cloned()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn lookup_leaf(opened: &Archive, offset: u64) -> Option<Arc<Vec<Entry>>> {
+        crate::platform::lock_unpoisoned(&opened.leaves)
+            .get(&offset)
+            .cloned()
+    }
+
+    #[inline(never)]
+    fn store_leaf(opened: &Archive, offset: u64, entries: Arc<Vec<Entry>>) {
+        crate::platform::lock_unpoisoned(&opened.leaves).insert(offset, entries);
+    }
+
+    #[inline(never)]
+    fn find_entry(entries: &[Entry], id: u64) -> Option<Found> {
+        find(entries, id)
+    }
+
     async fn directory<C: HttpClient>(
         &self,
-        client: &C,
-        base: &HttpRequest,
-        status: NetworkStatus,
-        archive: &str,
+        ctx: &ArchiveRequest<'_, C>,
         header: &Header,
         offset: u64,
         length: u64,
     ) -> Result<Vec<Entry>, SourceFetchError> {
-        let bytes = range(client, base, status, archive, offset, length).await?;
-        decompress(header.internal_compression, bytes, "directory")
-            .and_then(|bytes| parse_directory(&bytes))
-            .map_err(|error| failed(archive, error))
+        let bytes = range(ctx, offset, length).await?;
+        let bytes = decompress_async(header.internal_compression, bytes, "directory")
+            .await
+            .map_err(|error| failed(ctx.archive, error))?;
+        parse_dir(ctx.archive, &bytes)
     }
 
     async fn locate<C: HttpClient>(
         &self,
-        client: &C,
-        base: &HttpRequest,
-        status: NetworkStatus,
-        archive: &str,
+        ctx: &ArchiveRequest<'_, C>,
         opened: &Archive,
         id: u64,
     ) -> Result<Option<Entry>, SourceFetchError> {
         let mut directory = Arc::new(opened.root.clone());
         for _ in 0..MAX_DEPTH {
-            match find(&directory, id) {
+            match Self::find_entry(&directory, id) {
                 None => return Ok(None),
                 Some(Found::Tile(entry)) => return Ok(Some(entry)),
                 Some(Found::Leaf(leaf)) => {
                     let offset = opened.header.leaves_offset + leaf.offset;
-                    let known = crate::platform::lock_unpoisoned(&opened.leaves)
-                        .get(&offset)
-                        .cloned();
-                    directory = match known {
+                    directory = match Self::lookup_leaf(opened, offset) {
                         Some(entries) => entries,
                         None => {
                             let entries = Arc::new(
-                                self.directory(
-                                    client,
-                                    base,
-                                    status,
-                                    archive,
-                                    &opened.header,
-                                    offset,
-                                    leaf.length,
-                                )
-                                .await?,
+                                self.directory(ctx, &opened.header, offset, leaf.length)
+                                    .await?,
                             );
-                            crate::platform::lock_unpoisoned(&opened.leaves)
-                                .insert(offset, entries.clone());
+                            Self::store_leaf(opened, offset, entries.clone());
                             entries
                         }
                     };
                 }
             }
         }
-        Err(failed(archive, PmtilesFormatError::TooDeep))
+        Err(failed(ctx.archive, PmtilesFormatError::TooDeep))
     }
 
     /// The TileJSON GL JS's protocol builds: zooms, bounds and centre from the header, the
     /// rest from the archive's metadata.
     async fn tile_json<C: HttpClient>(
         &self,
-        client: &C,
-        base: &HttpRequest,
-        status: NetworkStatus,
-        archive: &str,
+        ctx: &ArchiveRequest<'_, C>,
     ) -> Result<Vec<u8>, SourceFetchError> {
-        let opened = self.open(client, base, status, archive).await?;
+        let opened = self.open(ctx).await?;
         let header = &opened.header;
-        let metadata = range(
-            client,
-            base,
-            status,
-            archive,
-            header.metadata.0,
-            header.metadata.1,
-        )
-        .await?;
-        let metadata = decompress(header.internal_compression, metadata, "metadata")
-            .map_err(|error| failed(archive, error))?;
-        let mut document = match serde_json::from_slice::<serde_json::Value>(&metadata) {
-            Ok(serde_json::Value::Object(fields)) => fields,
-            _ => serde_json::Map::new(),
-        };
-        let [west, south, east, north] = header.bounds;
-        for (key, value) in [
-            ("tilejson", serde_json::json!("3.0.0")),
-            (
-                "tiles",
-                serde_json::json!([format!("{SCHEME}{archive}/{{z}}/{{x}}/{{y}}")]),
-            ),
-            ("minzoom", serde_json::json!(header.zooms.0)),
-            ("maxzoom", serde_json::json!(header.zooms.1)),
-            ("bounds", serde_json::json!([west, south, east, north])),
-            (
-                "center",
-                serde_json::json!([header.center.0, header.center.1, header.center.2]),
-            ),
-        ] {
-            document.insert(key.to_owned(), value);
-        }
-        serde_json::to_vec(&document).map_err(|error| SourceFetchError(Box::new(error)))
+        let metadata = range(ctx, header.metadata.0, header.metadata.1).await?;
+        let metadata = decompress_async(header.internal_compression, metadata, "metadata")
+            .await
+            .map_err(|error| failed(ctx.archive, error))?;
+        build_tile_json_document(header, ctx.archive, &metadata)
     }
 }
 

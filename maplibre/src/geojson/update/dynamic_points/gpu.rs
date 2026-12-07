@@ -1,20 +1,25 @@
 //! GPU feature-metadata evaluation, bucket population, and per-frame visible-tile refresh.
 
+pub(super) mod eval;
+
+use eval::{
+    evaluate_circle_metadata_into, fallback_dynamic_circle_from_vertices,
+    populate_and_check_unchanged, CircleEvalInput,
+};
+
 use super::{
     flush_deferred_geojson_bytes, seed_from_inline, source_supports_dynamic_points,
-    DynamicPointGeoJson,
+    DynamicPointGeoJson, DynamicPointSource,
 };
 use crate::{
     coords::WorldTileCoords,
     io::tile_retry::{self, RequestKind},
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        shaders::{pack_dynamic_circle_radii, FillShaderFeatureMetadata},
+        shaders::FillShaderFeatureMetadata,
         upload_queue::UploadQueue,
     },
     style::{
-        circle::CirclePaint,
-        expression::FeatureProperties,
         layer::{LayerPaint, StyleLayer},
         source::{fresh_generation, Source},
         Style,
@@ -41,14 +46,34 @@ pub(crate) fn ensure_seeded_for_style(world: &mut World, style: &Style) {
         .cloned()
         .collect();
 
-    if eligible.is_empty() && world.resources.get::<DynamicPointGeoJson>().is_none() {
+    if eligible.is_empty() {
+        let state = world.resources.get_or_init_mut::<DynamicPointGeoJson>();
+        state.sources.clear();
+        state.circle_layers.clear();
+        state.last_style_revision = Some(current_rev);
         return;
     }
+    let circle_layers: Vec<(usize, String)> = style
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, layer)| {
+            if layer.is_hidden() || !matches!(layer.paint.as_ref(), Some(LayerPaint::Circle(_))) {
+                return None;
+            }
+            let src = layer.source.as_deref()?;
+            eligible
+                .iter()
+                .any(|e| e == src)
+                .then(|| (idx, src.to_owned()))
+        })
+        .collect();
     {
         let state = world.resources.get_or_init_mut::<DynamicPointGeoJson>();
         state
             .sources
             .retain(|name, _| eligible.iter().any(|e| e == name));
+        state.circle_layers = circle_layers;
         state.last_style_revision = Some(current_rev);
     }
     for name in eligible {
@@ -62,19 +87,32 @@ pub(crate) fn ensure_seeded_for_style(world: &mut World, style: &Style) {
     }
 }
 
+/// Inputs needed to populate dynamic-point circle GPU metadata for a newly uploaded bucket.
+pub(crate) struct DynamicCircleBucketInput<'a> {
+    pub(crate) dyn_points: Option<&'a mut DynamicPointGeoJson>,
+    pub(crate) style_layer: &'a StyleLayer,
+    pub(crate) bucket: &'a AvailableVectorLayerBucket,
+    pub(crate) fallback_vertices: Option<&'a [crate::render::ShaderVertex]>,
+    pub(crate) active_colors: &'a [[f32; 4]],
+    pub(crate) fallback_color: [f32; 4],
+    pub(crate) overscaled_zoom: u8,
+}
+
 /// Builds `2 * vertices` `[fill_rgba8, dyn_radius_u32]` records for a newly uploaded bucket.
 /// Returns `Some(seq)` when populated directly from `DynamicPointGeoJson`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_dynamic_circle_bucket(
-    dyn_points: Option<&mut DynamicPointGeoJson>,
-    style_layer: &StyleLayer,
-    bucket: &AvailableVectorLayerBucket,
-    fallback_vertices: Option<&[crate::render::ShaderVertex]>,
-    active_colors: &[[f32; 4]],
-    fallback_color: [f32; 4],
-    overscaled_zoom: u8,
+    input: DynamicCircleBucketInput<'_>,
     out: &mut Vec<FillShaderFeatureMetadata>,
 ) -> Option<u64> {
+    let DynamicCircleBucketInput {
+        dyn_points,
+        style_layer,
+        bucket,
+        fallback_vertices,
+        active_colors,
+        fallback_color,
+        overscaled_zoom,
+    } = input;
     let coords = bucket.coords;
     let vertices = if bucket.buffer.buffer.vertices.is_empty() {
         fallback_vertices.unwrap_or(&[])
@@ -98,6 +136,7 @@ pub(crate) fn populate_dynamic_circle_bucket(
                 .tile_hits
                 .entry(coords)
                 .or_insert_with(|| super::compute_tile_hits(&src_state.world_points, coords));
+            let layer_id = style_layer.layer_id();
             if !hits.is_empty()
                 && (vertex_count == hits.len() * 4 || vertex_count == hits.len() * 16)
             {
@@ -105,11 +144,17 @@ pub(crate) fn populate_dynamic_circle_bucket(
                 let tile_zoom = f64::from(overscaled_zoom.max(u8::from(coords.z)));
                 evaluate_circle_metadata_into(
                     out,
-                    circle_paint,
-                    &src_state.properties,
-                    hits,
-                    verts_per_circle,
-                    tile_zoom,
+                    &mut src_state.eval_cache,
+                    CircleEvalInput {
+                        circle_paint,
+                        all_props: &src_state.properties,
+                        fast_columns: &src_state.fast_columns,
+                        hits,
+                        verts_per_circle,
+                        tile_zoom,
+                        seq,
+                        style_layer_id: layer_id,
+                    },
                 );
                 return Some(seq);
             }
@@ -161,6 +206,215 @@ pub(crate) fn record_uploaded_dynamic_circle(
         .insert((coords, style_layer_id), (seq, alloc_id));
 }
 
+fn resolve_tile_layer_slot(
+    src_state: &mut DynamicPointSource,
+    buffer_pool: &VectorBufferPool,
+    tiles: &crate::tcs::tiles::Tiles,
+    coords: WorldTileCoords,
+    style_layer_id: crate::style::StyleLayerId,
+) -> Option<(usize, u8, u64, usize)> {
+    if let Some(&cached) = src_state.slot_cache.get(&(coords, style_layer_id)) {
+        return cached;
+    }
+    let resolved = buffer_pool
+        .index()
+        .get_layers(coords)
+        .and_then(|layers| {
+            layers
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.style_layer_id == style_layer_id && e.is_dynamic_circle_metadata())
+        })
+        .map(|(idx, entry)| {
+            let overscaled_z = tiles
+                .query::<&VectorLayerBucketComponent>(coords)
+                .map_or(u8::from(coords.z), |b| {
+                    b.overscaled_zoom.max(u8::from(coords.z))
+                });
+            let allocated_records = (entry.feature_metadata_buffer_range().end
+                - entry.feature_metadata_buffer_range().start)
+                as usize
+                / std::mem::size_of::<FillShaderFeatureMetadata>();
+            (idx, overscaled_z, entry.allocation_id(), allocated_records)
+        });
+    src_state
+        .slot_cache
+        .insert((coords, style_layer_id), resolved);
+    resolved
+}
+
+fn refresh_tile_layer(
+    buffer_pool: &mut VectorBufferPool,
+    tiles: &crate::tcs::tiles::Tiles,
+    queue: &UploadQueue,
+    coords: WorldTileCoords,
+    (style_layer, circle_paint, has_terrain, has_pending_permits): (
+        &StyleLayer,
+        &crate::style::circle::CirclePaint,
+        bool,
+        bool,
+    ),
+    src_state: &mut DynamicPointSource,
+    gpu_scratch: &mut Vec<FillShaderFeatureMetadata>,
+) -> bool {
+    let style_layer_id = style_layer.layer_id();
+    let Some((layer_idx, overscaled_z, alloc_id, allocated_records)) =
+        resolve_tile_layer_slot(src_state, buffer_pool, tiles, coords, style_layer_id)
+    else {
+        return true;
+    };
+    let seq = src_state.seq;
+    let prev_applied = src_state
+        .applied_seq
+        .get(&(coords, style_layer_id))
+        .copied();
+    if prev_applied == Some((seq, alloc_id)) {
+        return true;
+    }
+    let hits: &[u32] = src_state
+        .tile_hits
+        .entry(coords)
+        .or_insert_with(|| super::compute_tile_hits(&src_state.world_points, coords));
+    let prev_seq = prev_applied.filter(|&(_, a)| a == alloc_id).map(|(s, _)| s);
+    let mark_applied = match check_tile_vertex_match(
+        tiles,
+        coords,
+        hits,
+        allocated_records,
+        has_pending_permits,
+    ) {
+        Ok(verts_per_circle) => {
+            write_evaluated_tile_layer(
+                (buffer_pool, queue),
+                (coords, layer_idx),
+                (
+                    style_layer,
+                    circle_paint,
+                    has_terrain,
+                    overscaled_z,
+                    verts_per_circle,
+                ),
+                (seq, prev_seq),
+                (
+                    &mut src_state.eval_cache,
+                    &src_state.properties,
+                    &src_state.fast_columns,
+                    hits,
+                ),
+                gpu_scratch,
+            );
+            true
+        }
+        Err(true) => hits.is_empty() && allocated_records == 0,
+        Err(false) => return false,
+    };
+    if mark_applied {
+        src_state
+            .applied_seq
+            .insert((coords, style_layer_id), (seq, alloc_id));
+    }
+    true
+}
+
+fn write_evaluated_tile_layer(
+    (buffer_pool, queue): (&mut VectorBufferPool, &UploadQueue),
+    (coords, layer_idx): (WorldTileCoords, usize),
+    (style_layer, circle_paint, has_terrain, overscaled_z, verts_per_circle): (
+        &StyleLayer,
+        &crate::style::circle::CirclePaint,
+        bool,
+        u8,
+        usize,
+    ),
+    (seq, prev_seq_if_same_alloc): (u64, Option<u64>),
+    (eval_cache, all_props, fast_columns, hits): (
+        &mut super::EvalCache,
+        &[crate::style::expression::FeatureProperties],
+        &super::FastColumnStore,
+        &[u32],
+    ),
+    gpu_scratch: &mut Vec<FillShaderFeatureMetadata>,
+) {
+    let input = CircleEvalInput {
+        circle_paint,
+        all_props,
+        fast_columns,
+        hits,
+        verts_per_circle,
+        tile_zoom: f64::from(overscaled_z),
+        seq,
+        style_layer_id: style_layer.layer_id(),
+    };
+    if populate_and_check_unchanged(eval_cache, &input, prev_seq_if_same_alloc) {
+        return;
+    }
+    evaluate_circle_metadata_into(gpu_scratch, eval_cache, input);
+    if let Some(entry) = buffer_pool
+        .index()
+        .get_layers(coords)
+        .and_then(|layers| layers.get(layer_idx))
+    {
+        buffer_pool.update_feature_metadata(queue, entry, gpu_scratch);
+        if has_terrain {
+            buffer_pool.bump_layer_paint_revision(coords, &style_layer.id);
+        }
+    }
+}
+
+fn check_tile_vertex_match(
+    tiles: &crate::tcs::tiles::Tiles,
+    coords: WorldTileCoords,
+    hits: &[u32],
+    allocated_records: usize,
+    has_pending_permits: bool,
+) -> Result<usize, bool> {
+    if hits.is_empty() && allocated_records == 0 {
+        return Err(true);
+    }
+    let verts = allocated_records / 2;
+    if !allocated_records.is_multiple_of(2)
+        || hits.is_empty()
+        || !(verts == hits.len() * 4 || verts == hits.len() * 16)
+    {
+        let pending = has_pending_permits
+            || tile_retry::is_waiting_or_pending(tiles, coords, RequestKind::Vector)
+            || tiles
+                .query::<&crate::vector::content::LayerReplacements>(coords)
+                .is_some_and(|pending| !pending.vector.is_empty());
+        return Err(pending);
+    }
+    Ok(verts / hits.len())
+}
+
+fn trigger_mismatched_source_refresh(
+    world: &mut World,
+    style: &mut Style,
+    mismatch_sources: &[String],
+) {
+    flush_deferred_geojson_bytes(style, world);
+    if let Some(state) = world.resources.get_mut::<DynamicPointGeoJson>() {
+        for name in mismatch_sources {
+            state.sources.remove(name);
+        }
+    }
+    let all_tiles: Vec<WorldTileCoords> = world.tiles.pyramid().coords_coarse_to_fine().collect();
+    for name in mismatch_sources {
+        if let Some(Source::GeoJson(src)) = style.sources.get_mut(name) {
+            src.generation = fresh_generation();
+        }
+        if !all_tiles.is_empty() {
+            tile_retry::refresh_tiles_for_sources(
+                world,
+                RequestKind::Vector,
+                &all_tiles,
+                std::slice::from_ref(name),
+            );
+        }
+    }
+    style.bump_revision();
+    crate::render::frame_signals::mark_dirty(world);
+}
+
 /// Updates stale visible `CircleDynamicRadiusShader` allocations in-place, self-healing via tile
 /// refresh if any resident tile's vertex count diverges from the stationary point index.
 pub(crate) fn refresh_dynamic_point_layers(
@@ -176,6 +430,10 @@ pub(crate) fn refresh_dynamic_point_layers(
     {
         return;
     }
+    let has_pending_permits = world
+        .resources
+        .get::<crate::vector::request_system::PendingUploadPermits>()
+        .is_some_and(|permits| !permits.is_empty());
     let mut mismatch_sources: Vec<String> = Vec::new();
     {
         let tiles = &world.tiles;
@@ -187,251 +445,50 @@ pub(crate) fn refresh_dynamic_point_layers(
         };
         let DynamicPointGeoJson {
             sources,
+            circle_layers,
             gpu_scratch,
             ..
         } = dyn_points;
+        let has_terrain = style.terrain.is_some();
+        let pool_state = (buffer_pool.revision(), buffer_pool.eviction_generation());
 
-        for style_layer in &style.layers {
+        for (layer_idx, source_name) in circle_layers.iter() {
+            let Some(style_layer) = style.layers.get(*layer_idx) else {
+                continue;
+            };
             if style_layer.is_hidden() {
                 continue;
             }
-            let (Some(source_name), Some(LayerPaint::Circle(circle_paint))) =
-                (style_layer.source.as_deref(), style_layer.paint.as_ref())
-            else {
+            let Some(LayerPaint::Circle(circle_paint)) = style_layer.paint.as_ref() else {
                 continue;
             };
-            let Some(src_state) = sources.get_mut(source_name) else {
+            let Some(src_state) = sources.get_mut(source_name.as_str()) else {
                 continue;
             };
-            let seq = src_state.seq;
-            let style_layer_id = style_layer.layer_id();
-
+            if src_state.slot_cache_state != Some(pool_state) {
+                src_state.slot_cache.clear();
+                src_state.slot_cache_state = Some(pool_state);
+            }
             for &coords in painted_tiles {
-                let entry_info = buffer_pool
-                    .index()
-                    .get_layers(coords)
-                    .and_then(|layers| {
-                        layers.iter().find(|e| {
-                            e.style_layer_id == style_layer_id && e.is_dynamic_circle_metadata()
-                        })
-                    })
-                    .map(|e| {
-                        let bytes = e.feature_metadata_buffer_range().end
-                            - e.feature_metadata_buffer_range().start;
-                        (
-                            e.allocation_id(),
-                            bytes as usize / std::mem::size_of::<FillShaderFeatureMetadata>(),
-                        )
-                    });
-                let Some((alloc_id, allocated_records)) = entry_info else {
-                    continue;
-                };
-                if src_state.applied_seq.get(&(coords, style_layer_id)) == Some(&(seq, alloc_id)) {
-                    continue;
-                }
-
-                let hits: &[u32] = src_state
-                    .tile_hits
-                    .entry(coords)
-                    .or_insert_with(|| super::compute_tile_hits(&src_state.world_points, coords));
-                if hits.is_empty() && allocated_records == 0 {
-                    src_state
-                        .applied_seq
-                        .insert((coords, style_layer_id), (seq, alloc_id));
-                    continue;
-                }
-                let verts = allocated_records / 2;
-                if allocated_records % 2 != 0
-                    || hits.is_empty()
-                    || !(verts == hits.len() * 4 || verts == hits.len() * 16)
-                {
+                if !refresh_tile_layer(
+                    buffer_pool,
+                    tiles,
+                    queue,
+                    coords,
+                    (style_layer, circle_paint, has_terrain, has_pending_permits),
+                    src_state,
+                    gpu_scratch,
+                ) {
                     if !mismatch_sources.iter().any(|s| s == source_name) {
                         mismatch_sources.push(source_name.to_owned());
                     }
                     break;
                 }
-
-                let verts_per_circle = verts / hits.len();
-                let overscaled_z = tiles
-                    .query::<&VectorLayerBucketComponent>(coords)
-                    .map_or(u8::from(coords.z), |b| {
-                        b.overscaled_zoom.max(u8::from(coords.z))
-                    });
-                evaluate_circle_metadata_into(
-                    gpu_scratch,
-                    circle_paint,
-                    &src_state.properties,
-                    hits,
-                    verts_per_circle,
-                    f64::from(overscaled_z),
-                );
-                if let Some(entry) = buffer_pool.index().get_layers(coords).and_then(|layers| {
-                    layers.iter().find(|e| {
-                        e.style_layer_id == style_layer_id && e.allocation_id() == alloc_id
-                    })
-                }) {
-                    buffer_pool.update_feature_metadata(queue, entry, gpu_scratch);
-                }
-                buffer_pool.bump_layer_paint_revision(coords, &style_layer.id);
-                src_state
-                    .applied_seq
-                    .insert((coords, style_layer_id), (seq, alloc_id));
             }
         }
     }
 
     if !mismatch_sources.is_empty() {
-        flush_deferred_geojson_bytes(style, world);
-        if let Some(state) = world.resources.get_mut::<DynamicPointGeoJson>() {
-            for name in &mismatch_sources {
-                state.sources.remove(name);
-            }
-        }
-        let all_tiles: Vec<WorldTileCoords> =
-            world.tiles.pyramid().coords_coarse_to_fine().collect();
-        for name in &mismatch_sources {
-            if let Some(Source::GeoJson(src)) = style.sources.get_mut(name) {
-                src.generation = fresh_generation();
-            }
-            if !all_tiles.is_empty() {
-                tile_retry::refresh_tiles_for_sources(
-                    world,
-                    RequestKind::Vector,
-                    &all_tiles,
-                    std::slice::from_ref(name),
-                );
-            }
-        }
-        style.bump_revision();
-        crate::render::frame_signals::mark_dirty(world);
-    }
-}
-
-fn evaluate_circle_metadata_into(
-    out: &mut Vec<FillShaderFeatureMetadata>,
-    circle_paint: &CirclePaint,
-    all_props: &[FeatureProperties],
-    hits: &[u32],
-    verts_per_circle: usize,
-    tile_zoom: f64,
-) {
-    out.clear();
-    let needed = hits.len() * verts_per_circle * 2;
-    if out.capacity() < needed {
-        out.reserve(needed - out.len());
-    }
-
-    let radius_prop = circle_paint.radius();
-    let radius_const = radius_prop.is_feature_constant().then(|| {
-        radius_prop
-            .evaluate_at_zoom(tile_zoom)
-            .unwrap_or(CirclePaint::DEFAULT_RADIUS)
-            .max(0.0)
-    });
-    let radius_zoom_const = radius_prop.is_zoom_constant();
-
-    let color_prop = circle_paint.circle_color.as_ref();
-    let color_const = match color_prop {
-        None => Some([0.0, 0.0, 0.0, 1.0]),
-        Some(prop) if prop.is_feature_constant() => Some(
-            prop.evaluate_at_zoom(tile_zoom)
-                .map_or([0.0, 0.0, 0.0, 1.0], |c| c.to_array()),
-        ),
-        Some(_) => None,
-    };
-
-    let opacity_prop = circle_paint.circle_opacity.as_ref();
-    let opacity_const = match opacity_prop {
-        None => Some(1.0_f32),
-        Some(prop) if prop.is_feature_constant() => Some(
-            prop.evaluate_at_zoom(tile_zoom)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0),
-        ),
-        Some(_) => None,
-    };
-
-    for &feat_idx in hits {
-        let Some(props) = all_props.get(feat_idx as usize) else {
-            continue;
-        };
-        let mut rgba = color_const.unwrap_or_else(|| {
-            color_prop
-                .and_then(|p| p.evaluate_for(props, tile_zoom))
-                .map_or([0.0, 0.0, 0.0, 1.0], |c| c.to_array())
-        });
-        let opacity = opacity_const.unwrap_or_else(|| {
-            opacity_prop
-                .and_then(|p| p.evaluate_for(props, tile_zoom))
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0)
-        });
-        rgba[3] *= opacity;
-
-        let (radius, radius_next) = if let Some(r) = radius_const {
-            (r, r)
-        } else {
-            let r0 = radius_prop
-                .evaluate_for(props, tile_zoom)
-                .unwrap_or(CirclePaint::DEFAULT_RADIUS)
-                .max(0.0);
-            let r1 = if radius_zoom_const {
-                r0
-            } else {
-                radius_prop
-                    .evaluate_for(props, tile_zoom + 1.0)
-                    .unwrap_or(CirclePaint::DEFAULT_RADIUS)
-                    .max(0.0)
-            };
-            (r0, r1)
-        };
-
-        let pair = [
-            FillShaderFeatureMetadata::from_rgba(rgba),
-            pack_dynamic_circle_radii(radius, radius_next),
-        ];
-        for _ in 0..verts_per_circle {
-            out.extend_from_slice(&pair);
-        }
-    }
-}
-
-fn fallback_dynamic_circle_from_vertices(
-    out: &mut Vec<FillShaderFeatureMetadata>,
-    feature_indices: &[u32],
-    active_colors: &[[f32; 4]],
-    fallback_color: [f32; 4],
-    vertices: &[crate::render::ShaderVertex],
-) {
-    out.clear();
-    let needed = vertices.len() * 2;
-    if out.capacity() < needed {
-        out.reserve(needed - out.len());
-    }
-    let mut vert_cursor = 0_usize;
-    for (feat_idx, &count) in feature_indices.iter().enumerate() {
-        let color = active_colors
-            .get(feat_idx)
-            .copied()
-            .unwrap_or(fallback_color);
-        let fill_meta = FillShaderFeatureMetadata::from_rgba(color);
-        for _ in 0..count {
-            let Some(v) = vertices.get(vert_cursor) else {
-                break;
-            };
-            vert_cursor += 1;
-            out.extend_from_slice(&[
-                fill_meta,
-                pack_dynamic_circle_radii(v.normal[0], v.edge_distance),
-            ]);
-        }
-    }
-    while vert_cursor < vertices.len() {
-        let v = &vertices[vert_cursor];
-        vert_cursor += 1;
-        out.extend_from_slice(&[
-            FillShaderFeatureMetadata::from_rgba(fallback_color),
-            pack_dynamic_circle_radii(v.normal[0], v.edge_distance),
-        ]);
+        trigger_mismatched_source_refresh(world, style, &mismatch_sources);
     }
 }

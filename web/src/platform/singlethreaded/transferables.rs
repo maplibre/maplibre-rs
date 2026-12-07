@@ -1,176 +1,194 @@
+//! Compact little-endian worker wire transferables without FlatBuffers overhead.
+
 use std::fmt::{Debug, Formatter};
 
-use flatbuffers::FlatBufferBuilder;
-use image::RgbaImage;
 #[cfg(test)]
 use js_sys::{ArrayBuffer, Uint8Array};
 use maplibre::{
     benchmarking::tessellation::{IndexDataType, OverAlignedVertexBuffer},
-    coords::WorldTileCoords,
+    coords::{WorldTileCoords, ZoomLevel},
     io::{
         apc::{IntoMessage, Message, MessageTag},
         geometry_index::TileIndex,
     },
     raster::{
         AvailableRasterLayerData, LayerRaster, LayerRasterMissing, MissingRasterLayerData,
-        RasterSourceId, RasterTransferables,
+        RasterSourceId, RasterTransferables, RgbaImage,
     },
     render::shaders::ShaderSymbolVertex,
     sdf::{Feature, SymbolLayerData},
     terrain::transferables::{DemTransferables, LayerDem, LayerDemMissing},
     tile::Layer,
-    vector::{
-        LayerIndexed, LayerMissing, MissingVectorLayerBucket, SymbolLayerTessellated,
-        TileTessellated, VectorTransferables,
-    },
+    vector::{LayerIndexed, SymbolLayerTessellated, VectorTransferables},
 };
 
-use crate::platform::singlethreaded::{
-    apc::WebMessageTag,
-    transferables::{
-        basic_generated::*, layer_dem_generated::*, layer_dem_missing_generated::*,
-        layer_indexed_generated::*, layer_missing_generated::*, layer_raster_generated::*,
-        symbol_layer_tessellated_generated::*, tile_tessellated_generated::*,
-    },
-};
+use crate::platform::singlethreaded::apc::WebMessageTag;
 
-pub mod basic_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
+pub(crate) type UnpackedDem = (
+    WorldTileCoords,
+    Result<(std::sync::Arc<maplibre::terrain::DemTile>, f64), RgbaImage>,
+);
 
-    use maplibre::coords::{WorldTileCoords, ZoomLevel};
-
-    include!(concat!(env!("OUT_DIR"), "/basic_generated.rs"));
-
-    impl Into<WorldTileCoords> for &FlatWorldTileCoords {
-        fn into(self) -> WorldTileCoords {
-            WorldTileCoords {
-                x: self.x(),
-                y: self.y(),
-                z: ZoomLevel::new(self.z()),
-            }
-        }
-    }
-}
-pub mod layer_indexed_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(env!("OUT_DIR"), "/layer_indexed_generated.rs"));
-}
-pub mod layer_missing_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(env!("OUT_DIR"), "/layer_missing_generated.rs"));
-}
-pub mod tile_tessellated_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(env!("OUT_DIR"), "/tile_tessellated_generated.rs"));
-}
-pub mod layer_raster_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(env!("OUT_DIR"), "/layer_raster_generated.rs"));
+#[cfg(any(test, feature = "renderer"))]
+pub(crate) enum UnpackedTiny {
+    Completion(WorldTileCoords, bool, bool),
+    Named(WorldTileCoords, Option<String>),
 }
 
-pub mod layer_dem_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(env!("OUT_DIR"), "/layer_dem_generated.rs"));
-}
-
-pub mod layer_dem_missing_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(env!("OUT_DIR"), "/layer_dem_missing_generated.rs"));
-}
-
-pub mod symbol_layer_tessellated_generated {
-    #![allow(
-        unused,
-        unused_imports,
-        unsafe_code,
-        clippy::all,
-        clippy::unwrap_used,
-        clippy::expect_used
-    )]
-    include!(concat!(
-        env!("OUT_DIR"),
-        "/symbol_layer_tessellated_generated.rs"
-    ));
-}
-
+/// Owned byte buffer carrying a single worker-to-main transferable payload.
 pub struct FlatBufferTransferable {
     tag: WebMessageTag,
     data: Vec<u8>,
     start: usize,
+    #[cfg(any(test, feature = "renderer"))]
+    pub(super) unpacked_tiny: Option<UnpackedTiny>,
     pub(crate) unpacked_vector: Option<(
         Box<maplibre::vector::AvailableVectorLayerBucket>,
         Option<Vec<maplibre::vector::feature_paint::BucketFeatureEntry>>,
     )>,
+    pub(crate) unpacked_symbol: Option<Box<maplibre::sdf::SymbolLayerData>>,
+    pub(crate) unpacked_index: Option<(WorldTileCoords, Option<String>, TileIndex)>,
+    pub(crate) unpacked_raster:
+        Option<Result<AvailableRasterLayerData, Box<maplibre::raster::SharedRasterDem>>>,
+    pub(crate) unpacked_dem: Option<UnpackedDem>,
 }
 
 impl FlatBufferTransferable {
     #[cfg(test)]
     pub fn from_array_buffer(tag: WebMessageTag, buffer: ArrayBuffer) -> Self {
         let buffer = Uint8Array::new(&buffer);
-
-        FlatBufferTransferable {
+        Self {
             tag,
             data: buffer.to_vec(),
             start: 0,
+            unpacked_tiny: None,
             unpacked_vector: None,
+            unpacked_symbol: None,
+            unpacked_index: None,
+            unpacked_raster: None,
+            unpacked_dem: None,
         }
     }
 
     pub fn from_vec(tag: WebMessageTag, data: Vec<u8>, start: usize) -> Self {
-        FlatBufferTransferable {
+        Self {
             tag,
             data,
             start,
+            #[cfg(any(test, feature = "renderer"))]
+            unpacked_tiny: None,
             unpacked_vector: None,
+            unpacked_symbol: None,
+            unpacked_index: None,
+            unpacked_raster: None,
+            unpacked_dem: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    fn from_unpacked_tiny(tag: WebMessageTag, tiny: UnpackedTiny) -> Self {
+        Self {
+            tag,
+            data: Vec::new(),
+            start: 0,
+            unpacked_tiny: Some(tiny),
+            unpacked_vector: None,
+            unpacked_symbol: None,
+            unpacked_index: None,
+            unpacked_raster: None,
+            unpacked_dem: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_tile_tessellated(bytes: &[u8]) -> Option<Self> {
+        let coords = read_coords_at(bytes, 0)?;
+        let pending = bytes.get(9).is_some_and(|&b| b != 0);
+        let failed = bytes.get(10).is_some_and(|&b| b != 0);
+        Some(Self::from_unpacked_tiny(
+            WebMessageTag::TileTessellated,
+            UnpackedTiny::Completion(coords, pending, failed),
+        ))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_missing(bytes: &[u8]) -> Option<Self> {
+        let (coords, name) = parse_named_coords_strict(bytes)?;
+        Some(Self::from_unpacked_tiny(
+            WebMessageTag::LayerMissing,
+            UnpackedTiny::Named(coords, name.map(str::to_owned)),
+        ))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_raster_missing(bytes: &[u8]) -> Option<Self> {
+        let (coords, name) = parse_named_coords_strict(bytes)?;
+        Some(Self::from_unpacked_tiny(
+            WebMessageTag::LayerRasterMissing,
+            UnpackedTiny::Named(coords, name.map(str::to_owned)),
+        ))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_dem_missing(bytes: &[u8]) -> Option<Self> {
+        let coords = read_coords_at(bytes, 0)?;
+        Some(Self::from_unpacked_tiny(
+            WebMessageTag::LayerDemMissing,
+            UnpackedTiny::Named(coords, None),
+        ))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_unpacked_index(
+        coords: WorldTileCoords,
+        source: Option<String>,
+        index: TileIndex,
+    ) -> Self {
+        Self {
+            tag: WebMessageTag::LayerIndexed,
+            data: Vec::new(),
+            start: 0,
+            unpacked_tiny: None,
+            unpacked_vector: None,
+            unpacked_symbol: None,
+            unpacked_index: Some((coords, source, index)),
+            unpacked_raster: None,
+            unpacked_dem: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_unpacked_raster(
+        res: Result<AvailableRasterLayerData, Box<maplibre::raster::SharedRasterDem>>,
+    ) -> Self {
+        Self {
+            tag: WebMessageTag::LayerRaster,
+            data: Vec::new(),
+            start: 0,
+            unpacked_tiny: None,
+            unpacked_vector: None,
+            unpacked_symbol: None,
+            unpacked_index: None,
+            unpacked_raster: Some(res),
+            unpacked_dem: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_unpacked_dem(
+        coords: WorldTileCoords,
+        outcome: Result<(std::sync::Arc<maplibre::terrain::DemTile>, f64), RgbaImage>,
+    ) -> Self {
+        Self {
+            tag: WebMessageTag::LayerDem,
+            data: Vec::new(),
+            start: 0,
+            unpacked_tiny: None,
+            unpacked_vector: None,
+            unpacked_symbol: None,
+            unpacked_index: None,
+            unpacked_raster: None,
+            unpacked_dem: Some((coords, outcome)),
         }
     }
 
@@ -181,95 +199,157 @@ impl FlatBufferTransferable {
         len: u32,
     ) -> Option<Self> {
         let (bucket, paint) = tessellated::js_wire::decode_from_js_slice(buffer, offset, len)?;
-        Some(FlatBufferTransferable {
+        Some(Self::from_unpacked_vector(bucket, paint))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    fn from_unpacked_vector(
+        bucket: Box<maplibre::vector::AvailableVectorLayerBucket>,
+        paint: Option<Vec<maplibre::vector::feature_paint::BucketFeatureEntry>>,
+    ) -> Self {
+        Self {
             tag: WebMessageTag::LayerTessellated,
             data: Vec::new(),
             start: 0,
+            unpacked_tiny: None,
             unpacked_vector: Some((bucket, paint)),
-        })
+            unpacked_symbol: None,
+            unpacked_index: None,
+            unpacked_raster: None,
+            unpacked_dem: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_tessellated(bytes: &[u8]) -> Option<Self> {
+        let (bucket, paint) = tessellated::js_wire::decode_from_bytes(bytes)?;
+        Some(Self::from_unpacked_vector(bucket, paint))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_js_symbol_layer(
+        buffer: &js_sys::ArrayBuffer,
+        offset: u32,
+        len: u32,
+    ) -> Option<Self> {
+        let bucket = symbol::js_wire::decode_symbol_layer_from_js(buffer, offset, len)?;
+        Some(Self::from_unpacked_symbol(bucket))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    fn from_unpacked_symbol(bucket: maplibre::sdf::SymbolLayerData) -> Self {
+        Self {
+            tag: WebMessageTag::SymbolLayerTessellated,
+            data: Vec::new(),
+            start: 0,
+            unpacked_tiny: None,
+            unpacked_vector: None,
+            unpacked_symbol: Some(Box::new(bucket)),
+            unpacked_index: None,
+            unpacked_raster: None,
+            unpacked_dem: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_symbol_layer(bytes: &[u8]) -> Option<Self> {
+        let bucket = symbol::decode_symbol_bucket_from_bytes(bytes)?;
+        Some(Self::from_unpacked_symbol(bucket))
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_js_layer_indexed(
+        buffer: &js_sys::ArrayBuffer,
+        offset: u32,
+        len: u32,
+    ) -> Option<Self> {
+        indexed::decode_js_layer_indexed(buffer, offset, len)
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_indexed(bytes: &[u8]) -> Option<Self> {
+        indexed::decode_bytes_layer_indexed(bytes)
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_js_layer_raster(
+        buffer: &js_sys::ArrayBuffer,
+        offset: u32,
+        len: u32,
+    ) -> Option<Self> {
+        raster::decode_js_layer_raster(buffer, offset, len)
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_raster(bytes: &[u8]) -> Option<Self> {
+        raster::decode_bytes_layer_raster(bytes)
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_js_layer_dem(
+        buffer: &js_sys::ArrayBuffer,
+        offset: u32,
+        len: u32,
+    ) -> Option<Self> {
+        terrain::decode_js_layer_dem(buffer, offset, len)
+    }
+
+    #[cfg(any(test, feature = "renderer"))]
+    pub(crate) fn from_bytes_layer_dem(bytes: &[u8]) -> Option<Self> {
+        terrain::decode_bytes_layer_dem(bytes)
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data[self.start..]
-    }
-}
-
-impl TileTessellated for FlatBufferTransferable {
-    fn message_tag() -> &'static dyn MessageTag {
-        &WebMessageTag::TileTessellated
+        self.data.get(self.start..).unwrap_or_default()
     }
 
-    fn build_from(coords: WorldTileCoords) -> Self {
-        tile_completion(coords, false, false)
-    }
-    fn build_partial(coords: WorldTileCoords) -> Self {
-        tile_completion(coords, true, false)
-    }
-    fn build_failed(coords: WorldTileCoords, pending_symbols: bool) -> Self {
-        tile_completion(coords, pending_symbols, true)
-    }
-    fn failed(&self) -> bool {
-        root_as_flat_tile_tessellated(&self.data[self.start..])
-            .map(|data| data.failed())
-            .unwrap_or(true)
-    }
-    fn pending_symbols(&self) -> bool {
-        root_as_flat_tile_tessellated(&self.data[self.start..])
-            .map(|data| data.pending_symbols())
-            .unwrap_or(false)
-    }
-
-    fn coords(&self) -> WorldTileCoords {
-        root_as_flat_tile_tessellated(&self.data[self.start..])
-            .ok()
-            .and_then(|data| data.coords())
-            .map_or_else(WorldTileCoords::default, Into::into)
-    }
-}
-
-impl LayerMissing for FlatBufferTransferable {
-    fn message_tag() -> &'static dyn MessageTag {
-        &WebMessageTag::LayerMissing
-    }
-
-    fn build_from(coords: WorldTileCoords, layer_name: String) -> Self {
-        let mut inner_builder = FlatBufferBuilder::with_capacity(128);
-        let layer_name = inner_builder.create_string(&layer_name);
-
-        let mut builder = FlatLayerMissingBuilder::new(&mut inner_builder);
-        builder.add_coords(&FlatWorldTileCoords::new(
-            coords.x,
-            coords.y,
-            coords.z.into(),
-        ));
-        builder.add_layer_name(layer_name);
-        let root = builder.finish();
-
-        inner_builder.finish(root, None);
-        let (data, start) = inner_builder.collapse();
-        FlatBufferTransferable::from_vec(WebMessageTag::LayerMissing, data, start)
-    }
-
-    fn coords(&self) -> WorldTileCoords {
-        root_as_flat_layer_missing(&self.data[self.start..])
-            .ok()
-            .and_then(|data| data.coords())
-            .map_or_else(WorldTileCoords::default, Into::into)
-    }
-
-    fn layer_name(&self) -> &str {
-        root_as_flat_layer_missing(&self.data[self.start..])
-            .ok()
-            .and_then(|data| data.layer_name())
-            .unwrap_or_default()
-    }
-
-    fn to_bucket(self) -> MissingVectorLayerBucket {
-        MissingVectorLayerBucket {
-            source_layer: self.layer_name().to_owned(),
-            coords: LayerMissing::coords(&self),
+    pub(super) fn into_tail_vec(mut self, payload_offset: usize) -> Vec<u8> {
+        let total = self.start.saturating_add(payload_offset);
+        if total > 0 && total <= self.data.len() {
+            self.data.drain(..total);
+        } else if total > self.data.len() {
+            self.data.clear();
         }
+        self.data
     }
+}
+
+#[inline]
+pub(super) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[inline]
+pub(super) fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(i32::from_le_bytes(arr))
+}
+
+#[inline]
+pub(super) fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+#[inline]
+pub(super) fn read_f64_le(bytes: &[u8], offset: usize) -> Option<f64> {
+    read_u64_le(bytes, offset).map(f64::from_bits)
+}
+
+#[inline]
+pub(super) fn read_coords_at(bytes: &[u8], offset: usize) -> Option<WorldTileCoords> {
+    let x = read_i32_le(bytes, offset)?;
+    let y = read_i32_le(bytes, offset + 4)?;
+    let z = *bytes.get(offset + 8)?;
+    Some(WorldTileCoords {
+        x,
+        y,
+        z: ZoomLevel::new(z),
+    })
 }
 
 impl Debug for FlatBufferTransferable {
@@ -290,6 +370,8 @@ mod tessellated;
 mod raster;
 
 mod symbol;
+#[cfg(any(test, feature = "renderer"))]
+pub(crate) use self::symbol::clear_atlas_cache as clear_symbol_atlas_cache;
 
 #[derive(Copy, Clone)]
 pub struct FlatTransferables;
@@ -310,4 +392,6 @@ impl RasterTransferables for FlatTransferables {
 mod terrain;
 
 mod completion;
-use self::completion::tile_completion;
+#[cfg(any(test, feature = "renderer"))]
+use self::completion::parse_named_coords_strict;
+use self::completion::{decode_named_coords, encode_named_coords};

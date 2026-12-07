@@ -15,7 +15,6 @@ use crate::{
     },
     style::{
         expression::{empty_feature_properties, FeatureProperties},
-        filter::GeometryType,
         layer::{FormattedText, StyleProperty, SymbolPaint},
     },
     vector::tessellation::{property_value, IndexDataType},
@@ -29,9 +28,11 @@ mod line_anchors;
 mod line_break;
 mod line_merge;
 mod pole;
+mod prune;
 mod text_layout;
 mod text_offset;
 use layout::CollectedSymbol;
+pub(crate) use prune::{prune_symbol_features, source_feature_indices};
 
 type GeoResult<T> = geozero::error::Result<T>;
 
@@ -45,7 +46,7 @@ pub struct TextTessellator {
     /// Lines to be labelled along, held until they can be merged.
     pending_lines: Vec<line_merge::PendingLine>,
     /// Where each text already has a label along a line, so a repeat of it keeps its distance.
-    line_anchors_by_text: std::collections::HashMap<String, Vec<[f64; 2]>>,
+    line_anchors_by_text: rustc_hash::FxHashMap<String, Vec<[f64; 2]>>,
     properties: FeatureProperties,
     /// Pre-decoded shared properties indexed by feature order when supplied by MVT processing.
     pub(crate) shared_properties: Vec<Arc<FeatureProperties>>,
@@ -60,9 +61,14 @@ pub struct TextTessellator {
     pub overscaling: f64,
     /// Source IDs indexed by the feature order supplied to the geometry processor.
     pub source_ids: Vec<Option<u64>>,
+    /// Original MVT/MLT feature indices indexed by slice feature order.
+    pub source_indices: Vec<Option<u32>>,
     /// Source `promoteId` and active runtime `feature-state` snapshot for this layer.
     pub(crate) feature_state_ctx:
         Option<crate::vector::tessellation::feature_paint::FeatureStateSyncContext>,
+    /// When `Some`, point symbols stream straight into `quad_buffer`/`features` and prune
+    /// feature properties immediately instead of buffering `CollectedSymbol`s.
+    stream_point_runtime_keys: Option<Option<rustc_hash::FxHashSet<String>>>,
 }
 
 impl TextTessellator {
@@ -88,16 +94,32 @@ impl TextTessellator {
             atlas,
             collected: Vec::new(),
             pending_lines: Vec::new(),
-            line_anchors_by_text: std::collections::HashMap::new(),
-            properties: FeatureProperties::new(),
+            line_anchors_by_text: rustc_hash::FxHashMap::default(),
+            properties: FeatureProperties::default(),
             shared_properties: Vec::new(),
             quad_buffer: VertexBuffers::new(),
             features: Vec::new(),
             coordinate_scale: 1.0,
             overscaling: 1.0,
             source_ids: Vec::new(),
+            source_indices: Vec::new(),
             feature_state_ctx: None,
+            stream_point_runtime_keys: None,
         }
+    }
+
+    /// Streams point-placed labels straight into vertex/feature buffers and prunes properties
+    /// per feature instead of retaining every `CollectedSymbol` until [`Self::finish`].
+    pub(crate) fn enable_streaming_point_layout(
+        &mut self,
+        runtime_keys: Option<rustc_hash::FxHashSet<String>>,
+    ) {
+        self.stream_point_runtime_keys = Some(runtime_keys);
+    }
+
+    /// Whether point-placed symbols streamed and pruned properties during collection.
+    pub(crate) fn streamed_point_layout(&self) -> bool {
+        self.stream_point_runtime_keys.is_some()
     }
 
     /// Sets the style and the assets used by this tile's symbols.
@@ -119,22 +141,15 @@ impl TextTessellator {
             );
         }
         self.properties.clear();
-        self.collected.sort_by(|a, b| {
-            let key = |symbol: &CollectedSymbol| {
-                self.paint
-                    .number("symbol-sort-key", &symbol.properties, self.zoom, 0.0)
-            };
-            key(a).total_cmp(&key(b))
-        });
-        for symbol in &self.collected {
-            layout::append(
-                symbol,
-                (&self.paint, self.zoom, self.overscaling),
-                &self.atlas,
-                &mut self.quad_buffer,
-                &mut self.features,
-            );
-        }
+        let collected = std::mem::take(&mut self.collected);
+        self.shared_properties.clear();
+        prune::finish_collected(
+            collected,
+            (&self.paint, self.zoom, self.overscaling),
+            &self.atlas,
+            &mut self.quad_buffer,
+            &mut self.features,
+        );
         if draw_order::sorts_by_height(&self.paint, self.zoom) {
             draw_order::reorder(&mut self.quad_buffer, &mut self.features);
         }
@@ -225,7 +240,7 @@ pub(crate) fn is_line_placed(paint: &SymbolPaint) -> bool {
 const TILE_UNITS_PER_PIXEL: f64 = 8.0;
 
 impl TextTessellator {
-    fn take_feature_properties(
+    pub(super) fn take_feature_properties(
         &mut self,
         idx: Option<usize>,
         id: Option<u64>,
@@ -257,35 +272,9 @@ impl TextTessellator {
         angle: f32,
         source: layout::SourceFeature,
         props: &Arc<FeatureProperties>,
-        (line, repeat_key): (Option<layout::LineContext>, Option<&Arc<str>>),
+        line_context: (Option<layout::LineContext>, Option<&Arc<str>>),
     ) {
-        let ways = line
-            .is_none()
-            .then(|| {
-                self.paint
-                    .label_among(props, self.zoom, Some(&self.atlas.icons))
-            })
-            .flatten()
-            .and_then(|text| text_layout::both_orientations(&self.paint, &text));
-        for (index, vertical) in ways
-            .map_or_else(
-                || vec![None],
-                |[first, second]| vec![Some(first), Some(second)],
-            )
-            .into_iter()
-            .enumerate()
-        {
-            self.collected.push(CollectedSymbol {
-                source,
-                line: line.clone(),
-                anchor,
-                angle,
-                properties: Arc::clone(props),
-                vertical,
-                fallback: index == 1,
-                repeat_key: repeat_key.cloned(),
-            });
-        }
+        prune::collect_symbol(self, anchor, angle, source, props, line_context);
     }
 
     fn anchor_is_too_close(
@@ -407,58 +396,36 @@ impl TextTessellator {
     }
 }
 
-/// The rings of a polygon wound as GL JS winds them before it places labels: the outer ring
-/// runs clockwise on screen and holes run counter-clockwise, so labels start at the same end.
-fn polygon_rings(polygon: &geo_types::Polygon<f64>) -> Vec<Vec<[f64; 2]>> {
-    let wound = |ring: &geo_types::LineString<f64>, outer: bool| {
-        let mut points: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
-        let area: f64 = points
-            .iter()
-            .zip(points.iter().cycle().skip(1))
-            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
-            .sum();
-        if (area > 0.0) != outer {
-            points.reverse();
-        }
-        points
-    };
-    std::iter::once(wound(polygon.exterior(), true))
-        .chain(polygon.interiors().iter().map(|ring| wound(ring, false)))
-        .collect()
-}
-
 impl FeatureProcessor for TextTessellator {
     fn feature_end(&mut self, idx: u64) -> GeoResult<()> {
         if let Some(geometry) = self.geo_writer.take_geometry() {
             let slice_idx = usize::try_from(idx).ok();
-            let id = slice_idx
-                .and_then(|i| self.source_ids.get(i).copied())
-                .flatten();
-            let props = self.take_feature_properties(slice_idx, id);
-            let kind = match &geometry {
-                Geometry::Point(_) | Geometry::MultiPoint(_) => GeometryType::Point,
-                Geometry::LineString(_) | Geometry::MultiLineString(_) => GeometryType::LineString,
-                Geometry::Polygon(_) | Geometry::MultiPolygon(_) => GeometryType::Polygon,
-                _ => GeometryType::Unknown,
-            };
-            let source = layout::SourceFeature { id, kind };
-            let lines: Option<Vec<Vec<[f64; 2]>>> = match &geometry {
-                Geometry::LineString(line) => {
-                    Some(vec![line.coords().map(|c| [c.x, c.y]).collect()])
+            let (source, props) = prune::build_source_feature(self, slice_idx, &geometry);
+            let placement = line_placement(&self.paint);
+            let lines: Option<Vec<Vec<[f64; 2]>>> = if placement.is_some() {
+                match &geometry {
+                    Geometry::LineString(line) => {
+                        Some(vec![line.coords().map(|c| [c.x, c.y]).collect()])
+                    }
+                    Geometry::MultiLineString(lines) => Some(
+                        lines
+                            .iter()
+                            .map(|line| line.coords().map(|c| [c.x, c.y]).collect())
+                            .collect(),
+                    ),
+                    Geometry::Polygon(polygon) => Some(line_anchors::polygon_rings(polygon)),
+                    Geometry::MultiPolygon(polygons) => Some(
+                        polygons
+                            .iter()
+                            .flat_map(line_anchors::polygon_rings)
+                            .collect(),
+                    ),
+                    _ => None,
                 }
-                Geometry::MultiLineString(lines) => Some(
-                    lines
-                        .iter()
-                        .map(|line| line.coords().map(|c| [c.x, c.y]).collect())
-                        .collect(),
-                ),
-                Geometry::Polygon(polygon) => Some(polygon_rings(polygon)),
-                Geometry::MultiPolygon(polygons) => {
-                    Some(polygons.iter().flat_map(polygon_rings).collect())
-                }
-                _ => None,
+            } else {
+                None
             };
-            match (line_placement(&self.paint), lines) {
+            match (placement, lines) {
                 (Some(LinePlacement::Line), Some(lines)) => {
                     let text = self
                         .paint
@@ -483,6 +450,12 @@ impl FeatureProcessor for TextTessellator {
                         .filter(|anchor| tile.contains(&anchor.x()) && tile.contains(&anchor.y()))
                     {
                         self.collect(anchor, 0.0, source, &props, (None, None));
+                    }
+                    if self.stream_point_runtime_keys.is_some() {
+                        if let Ok(mut recycled) = Arc::try_unwrap(props) {
+                            recycled.clear();
+                            self.properties = recycled;
+                        }
                     }
                 }
             }

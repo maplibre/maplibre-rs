@@ -11,6 +11,8 @@ use super::{
     concave_join, line_elevation, line_origin, line_style::PackedLine, sharp_corners, GeoResult,
     ZeroTessellator, DEFAULT_TOLERANCE,
 };
+
+mod clip;
 use crate::style::{
     expression::{FeatureProperties, Value},
     line_stroke::{LineCap, LineJoin},
@@ -134,6 +136,13 @@ where
     I: std::ops::Add + From<VertexId> + MaxIndex + Copy + Into<u32>,
 {
     pub(super) fn tessellate_strokes(&mut self) -> GeoResult<()> {
+        let Some((path, constructor)) = self.prepare_stroke_path_and_origins() else {
+            return Ok(());
+        };
+        self.tessellate_prepared_stroke(&path, constructor)
+    }
+
+    fn prepare_stroke_path_and_origins(&mut self) -> Option<(Path, line_origin::StrokeOrigins)> {
         let mut path = self.path_builder.replace(Path::builder()).build();
         if self.line_elevation.is_some() {
             path = line_elevation::clip_elevated_path(&path);
@@ -157,22 +166,56 @@ where
             self.line_length = self.line_length.max(seg_len);
         }
 
+        let origins = if self.line_gradient {
+            Vec::new()
+        } else {
+            line_origin::entry_distances(&path)
+        };
+        let (path, base_distances) = if clip::needs_guardband_clip(&path) {
+            let (clipped, bases) =
+                clip::clip_to_guardband(&path, &origins, self.line_gradient, gradient_offset);
+            if bases.is_empty() {
+                return None;
+            }
+            (clipped, Some(bases))
+        } else {
+            (path, None)
+        };
+        let gradient_scale =
+            if self.line_gradient && self.line_length > clip::MAX_LINE_METRIC_LENGTH {
+                let scale = clip::MAX_LINE_METRIC_LENGTH / self.line_length;
+                self.line_length = clip::MAX_LINE_METRIC_LENGTH;
+                scale
+            } else {
+                1.0
+            };
+
         let constructor = line_origin::StrokeOrigins {
-            origins: if self.line_gradient {
+            origins: if base_distances.is_some() {
                 Vec::new()
             } else {
-                line_origin::entry_distances(&path)
+                origins
             },
+            base_distances,
             gradient_offset,
+            gradient_scale,
+            is_gradient: self.line_gradient,
             packed: self
                 .line_feature_style
                 .as_ref()
                 .map_or(PackedLine::LAYER, |style| style.pack(self.props())),
         };
+        Some((path, constructor))
+    }
 
+    fn tessellate_prepared_stroke(
+        &mut self,
+        path: &Path,
+        constructor: line_origin::StrokeOrigins,
+    ) -> GeoResult<()> {
         let declared_join = self.feature_join();
         let (effective_join, effective_miter_limit) = if declared_join == LineJoin::Round
-            && joins_within_round_limit(&path, self.stroke.round_limit)
+            && joins_within_round_limit(path, self.stroke.round_limit)
         {
             (LineJoin::Miter, self.stroke.round_limit.max(1.0))
         } else {
@@ -183,7 +226,7 @@ where
         let stroke_index_start = self.buffer.indices.len();
         self.stroke_tessellator
             .tessellate_path(
-                &path,
+                path,
                 &StrokeOptions::tolerance(DEFAULT_TOLERANCE)
                     .with_line_cap(match self.stroke.cap {
                         LineCap::Butt => lyon::tessellation::LineCap::Butt,
@@ -211,12 +254,11 @@ where
         );
         if let Some(options) = &self.line_elevation {
             let (metres, datum) = options.evaluate(self.props());
-            line_elevation::apply_elevation(
-                &mut self.buffer.vertices[vertex_start..],
-                metres,
-                datum,
-            );
+            if let Some(verts) = self.buffer.vertices.get_mut(vertex_start..) {
+                line_elevation::apply_elevation(verts, metres, datum);
+            }
         }
+        self.flush_streaming_prepack(stroke_index_start);
         Ok(())
     }
 
@@ -231,7 +273,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::expect_used)]
+    #![cfg_attr(test, allow(clippy::expect_used))]
     use geozero::GeomProcessor;
 
     use crate::{

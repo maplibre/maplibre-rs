@@ -6,10 +6,25 @@ use js_sys::{Array, ArrayBuffer};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{MessageEvent, MessagePort, Worker};
 
-use super::{worker_message, ReceivedType};
+use super::ReceivedType;
 use crate::{error::WebError, platform::singlethreaded::wasm_entries::deliver_received_data};
 
-const MAX_RECYCLED_ST_WORKERS: usize = 4;
+/// Builds a worker message `{ type: kind, <key>: value, ... }`.
+pub(super) fn worker_message(
+    kind: &str,
+    fields: &[(&str, &JsValue)],
+) -> Result<js_sys::Object, WebError> {
+    let entries = js_sys::Array::of1(&js_sys::Array::of2(
+        &JsValue::from("type"),
+        &JsValue::from(kind),
+    ));
+    for (key, value) in fields {
+        entries.push(&js_sys::Array::of2(&JsValue::from(*key), value));
+    }
+    js_sys::Object::from_entries(&entries).map_err(WebError::from)
+}
+
+const MAX_RECYCLED_ST_WORKERS: usize = 6;
 
 pub(super) enum WorkerEndpoint {
     Dedicated(Worker),
@@ -17,6 +32,13 @@ pub(super) enum WorkerEndpoint {
 }
 
 impl WorkerEndpoint {
+    pub(super) fn as_js_value(&self) -> &JsValue {
+        match self {
+            Self::Dedicated(worker) => worker.as_ref(),
+            Self::Port(port) => port.as_ref(),
+        }
+    }
+
     pub(super) fn post_message(&self, msg: &JsValue) -> Result<(), JsValue> {
         match self {
             Self::Dedicated(worker) => worker.post_message(msg),
@@ -62,6 +84,9 @@ pub(super) fn acquire_workers(
                 let created = new_worker
                     .call1(&JsValue::undefined(), &JsValue::from(0_u32))
                     .map_err(WebError::from)?;
+                if created.is_undefined() || created.is_null() {
+                    break;
+                }
                 match created.dyn_into::<Worker>() {
                     Ok(worker) => (WorkerEndpoint::Dedicated(worker), true),
                     Err(other) => {
@@ -93,6 +118,11 @@ pub(super) fn acquire_workers(
         workers.push(endpoint);
         listeners.push(listener);
     }
+    if workers.is_empty() {
+        return Err(WebError::TypeError(
+            "Unable to create any single-threaded tile workers".into(),
+        ));
+    }
 
     Ok((workers, listeners))
 }
@@ -123,11 +153,13 @@ pub(super) fn release_workers(
     mut listeners: Vec<WorkerMessageClosure>,
     busy_indices: &[bool],
 ) {
+    for endpoint in &workers {
+        endpoint.set_onmessage(None);
+    }
     listeners.clear();
     RECYCLED_ST_WORKERS.with(|bin| {
         let mut bin = bin.borrow_mut();
         for (idx, endpoint) in workers.into_iter().enumerate() {
-            endpoint.set_onmessage(None);
             match endpoint {
                 WorkerEndpoint::Dedicated(worker) => {
                     let is_busy = busy_indices.get(idx).copied().unwrap_or(false);

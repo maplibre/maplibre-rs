@@ -14,6 +14,7 @@ use std::{
 
 /// Bytes of the two resolved timestamps.
 const RESOLVED_BYTES: u64 = 2 * std::mem::size_of::<u64>() as u64;
+const TELEMETRY_SAMPLE_STRIDE: u64 = 16;
 
 const IDLE: u8 = 0;
 const WRITTEN: u8 = 1;
@@ -32,6 +33,7 @@ pub struct GpuTimer {
     state: Arc<AtomicU8>,
     /// The host frame whose passes the measurement in flight timed.
     frame: std::sync::atomic::AtomicU64,
+    sample_allowed: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for GpuTimer {
@@ -66,7 +68,12 @@ impl GpuTimer {
             readback: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             state: Arc::new(AtomicU8::new(IDLE)),
             frame: std::sync::atomic::AtomicU64::new(0),
+            sample_allowed: std::sync::atomic::AtomicBool::new(true),
         })
+    }
+
+    pub(crate) fn set_sample_allowed(&self, allowed: bool) {
+        self.sample_allowed.store(allowed, Ordering::Relaxed);
     }
 
     /// Names the host frame that the next measurement will time, unless one is in flight.
@@ -96,6 +103,9 @@ impl GpuTimer {
         last: bool,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         if first {
+            if !self.sample_allowed.load(Ordering::Relaxed) {
+                return None;
+            }
             self.state
                 .compare_exchange(IDLE, WRITTEN, Ordering::AcqRel, Ordering::Acquire)
                 .ok()?;
@@ -137,23 +147,39 @@ impl GpuTimer {
             });
     }
 
-    /// The main pass time of the last measured frame, once its timestamps are back.
-    pub fn take(&self, device: &wgpu::Device, period_nanos: f32) -> Option<Duration> {
+    /// Whether the readback buffer finished mapping and holds readable timestamps.
+    #[inline]
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.state.load(Ordering::Acquire) == MAPPED
+    }
+
+    /// Drives the native readback mapping callback without waiting on the GPU.
+    #[inline]
+    pub(crate) fn poll_if_mapping(&self, device: &wgpu::Device) {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.state.load(Ordering::Acquire) == MAPPING {
-            // Drives the mapping callback without waiting for the GPU.
             if let Err(error) = device.poll(wgpu::PollType::Poll) {
                 tracing::debug!(%error, "polling for GPU timestamps failed");
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = device;
+    }
+
+    /// The main pass time of the last measured frame, once its timestamps are back.
+    pub fn take(&self, device: &wgpu::Device, period_nanos: f32) -> Option<Duration> {
+        self.poll_if_mapping(device);
         if self.state.load(Ordering::Acquire) != MAPPED {
             return None;
         }
-        // A pass that draws nothing may never reach the stage that writes its end on GPUs that
-        // sample at stage boundaries, so an end not after the start measures nothing.
+        // A pass that draws nothing or drops its end timestamp (`MTLCounterErrorValue` / stale
+        // counter on Metal) measures nothing.
         let elapsed = self.readback.get_mapped_range(..).ok().and_then(|bytes| {
-            let start = u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
-            let end = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default());
-            (end > start).then(|| {
+            let (start_bytes, rest) = bytes.split_first_chunk::<8>()?;
+            let (end_bytes, _) = rest.split_first_chunk::<8>()?;
+            let start = u64::from_le_bytes(*start_bytes);
+            let end = u64::from_le_bytes(*end_bytes);
+            (start != u64::MAX && end != u64::MAX && end > start).then(|| {
                 Duration::from_nanos(((end - start) as f64 * f64::from(period_nanos)) as u64)
             })
         });
@@ -165,33 +191,48 @@ impl GpuTimer {
 
 /// Starts the main-pass timer on first use, files the last measurement that came back and tags
 /// the measurement this frame starts with its host frame.
-pub(crate) fn gpu_timer_system(
-    crate::context::MapContext {
-        world,
-        renderer: crate::render::Renderer { device, queue, .. },
-        ..
-    }: &mut crate::context::MapContext,
-) -> crate::tcs::system::SystemResult {
+pub(crate) fn update_gpu_timer(
+    world: &mut crate::tcs::world::World,
+    device: &wgpu::Device,
+    queue: &crate::render::upload_queue::UploadQueue,
+    settings: &crate::render::settings::RendererSettings,
+) {
+    let trace_active = world
+        .resources
+        .get::<crate::render::frame_trace::FrameTraceSlot>()
+        .is_some_and(|slot| slot.0.is_some());
+    let enabled = settings.gpu_timing || trace_active;
+    if !enabled {
+        if world.resources.get::<GpuTimerSlot>().is_some() {
+            world.resources.remove::<GpuTimerSlot>();
+        }
+        return;
+    }
     if world.resources.get::<GpuTimerSlot>().is_none() {
         world.resources.insert(GpuTimerSlot(GpuTimer::new(device)));
     }
-    let timer = world
+    let Some(timer) = world
         .resources
         .get::<GpuTimerSlot>()
-        .and_then(|slot| slot.0.as_ref());
-    let measured = timer.and_then(|timer| {
-        Some((
-            timer.frame(),
-            timer.take(device, queue.get_timestamp_period())?,
-        ))
-    });
-    if let Some(timer) = timer {
-        timer.tag(crate::render::frame_signals::host_frame_in_progress(world));
-    }
+        .and_then(|slot| slot.0.as_ref())
+    else {
+        return;
+    };
+    timer.poll_if_mapping(device);
+    let measured = timer
+        .is_mapped()
+        .then(|| {
+            timer
+                .take(device, queue.get_timestamp_period())
+                .map(|spent| (timer.frame(), spent))
+        })
+        .flatten();
+    let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
+    timer.set_sample_allowed(trace_active || host_frame.is_multiple_of(TELEMETRY_SAMPLE_STRIDE));
+    timer.tag(host_frame);
     if let Some((frame, spent)) = measured {
         crate::render::frame_signals::record_gpu_time(world, frame, spent);
     }
-    Ok(())
 }
 
 /// Resolves the main pass's timestamps into the frame's commands.

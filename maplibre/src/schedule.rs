@@ -79,7 +79,7 @@ struct Entry {
 impl Entry {
     fn new(label: BoxedStageLabel, stage: Box<dyn Stage>) -> Self {
         Self {
-            name: format!("{label:?}").into(),
+            name: Arc::from(label.label_name().as_ref()),
             label,
             stage,
             after_failure: false,
@@ -166,7 +166,9 @@ impl Schedule {
         stage: Box<dyn Stage>,
     ) -> Result<&mut Self, ScheduleError> {
         if self.position(&*label).is_some() {
-            return Err(ScheduleError::DuplicateStage(format!("{label:?}")));
+            return Err(ScheduleError::DuplicateStage(
+                label.label_name().into_owned(),
+            ));
         }
         self.entries.insert(index, Entry::new(label, stage));
         Ok(self)
@@ -174,7 +176,7 @@ impl Schedule {
 
     fn existing(&self, label: &dyn StageLabel) -> Result<usize, ScheduleError> {
         self.position(label)
-            .ok_or_else(|| ScheduleError::MissingStage(format!("{label:?}")))
+            .ok_or_else(|| ScheduleError::MissingStage(label.label_name().into_owned()))
     }
 
     /// Returns a shared reference to the stage identified by `label`, if it exists.
@@ -233,6 +235,12 @@ impl Schedule {
         include: impl Fn(&dyn StageLabel) -> bool,
     ) -> StageResult {
         let mut failure = None;
+        let heap_sampler = context
+            .world
+            .resources
+            .get::<crate::tcs::system::heap::HeapSampler>()
+            .copied();
+        let mut stage_cursor: Option<timings::Stamp> = None;
         for entry in &mut self.entries {
             if !include(&*entry.label) {
                 continue;
@@ -244,9 +252,14 @@ impl Schedule {
             }
             #[cfg(feature = "trace")]
             let _stage_span = tracing::info_span!("stage", name = entry.name.as_ref()).entered();
-            let (result, spent) =
-                timings::measure(context, &entry.name, |context| entry.stage.run(context));
-            timings::stage_finished(&mut context.world, entry.name.clone(), spent);
+            let started = stage_cursor.unwrap_or_else(timings::Stamp::now);
+            let heap_before = heap_sampler.map_or(0, crate::tcs::system::heap::HeapSampler::sample);
+            let result = entry.stage.run(context);
+            let ended = timings::Stamp::now();
+            stage_cursor = Some(ended);
+            let spent = ended.elapsed_since(started);
+            let grown = heap_sampler.map(|s| s.sample() - heap_before);
+            timings::record_stage(&mut context.world, &entry.name, spent, grown);
             if let Err(error) = result {
                 if failure.is_none() {
                     failure = Some(error);
@@ -269,7 +282,9 @@ impl Schedule {
         label: impl StageLabel,
     ) -> Result<&mut Self, ScheduleError> {
         let index = self.existing(&label)?;
-        self.entries[index].after_failure = true;
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.after_failure = true;
+        }
         Ok(self)
     }
 
@@ -310,7 +325,7 @@ impl Schedule {
     ) -> Result<&mut Self, ScheduleError> {
         let stage = self
             .get_stage_mut::<SystemStage>(&stage_label)
-            .ok_or_else(|| ScheduleError::NotASystemStage(format!("{stage_label:?}")))?;
+            .ok_or_else(|| ScheduleError::NotASystemStage(stage_label.label_name().into_owned()))?;
         stage.add_system(system);
         Ok(self)
     }
@@ -324,7 +339,7 @@ impl Schedule {
     ) -> Result<&mut Self, ScheduleError> {
         let stage = self
             .get_stage_mut::<SystemStage>(&stage_label)
-            .ok_or_else(|| ScheduleError::NotASystemStage(format!("{stage_label:?}")))?;
+            .ok_or_else(|| ScheduleError::NotASystemStage(stage_label.label_name().into_owned()))?;
         stage.add_early_system(system);
         Ok(self)
     }

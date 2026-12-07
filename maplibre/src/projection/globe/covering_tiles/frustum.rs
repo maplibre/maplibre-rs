@@ -1,6 +1,6 @@
 use cgmath::{InnerSpace, Vector3, Vector4};
 
-use super::{super::camera::GlobeCameraState, classify_points, Intersection};
+use super::{super::camera::GlobeCameraState, Intersection};
 
 const CLIP_CORNERS: [[f64; 4]; 8] = [
     [-1.0, 1.0, -1.0, 1.0],
@@ -38,12 +38,22 @@ pub(crate) enum FarPlane {
     ElevatedMeters(u32),
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct GlobeFrustum {
     points: [Vector3<f64>; 8],
     planes: [Vector4<f64>; 6],
 }
 
 impl GlobeFrustum {
+    #[inline]
+    pub(crate) fn points(&self) -> &[Vector3<f64>; 8] {
+        &self.points
+    }
+
+    #[inline]
+    pub(crate) fn planes(&self) -> &[Vector4<f64>; 6] {
+        &self.planes
+    }
     /// Builds a frustum from eight corners, four on the far plane then four on the near plane,
     /// each set ordered top-left, top-right, bottom-right, bottom-left; every plane is oriented
     /// towards the centroid so the caller's winding does not matter.
@@ -65,8 +75,7 @@ impl GlobeFrustum {
 
     pub(crate) fn from_camera(camera: &GlobeCameraState, far: FarPlane) -> Self {
         let inverse = camera.inverse_view_projection();
-        let mut points = std::array::from_fn(|index| {
-            let corner = CLIP_CORNERS[index];
+        let mut points = CLIP_CORNERS.map(|corner| {
             let projected = inverse * Vector4::new(corner[0], corner[1], -corner[2], corner[3]);
             projected.truncate() / projected.w
         });
@@ -90,21 +99,73 @@ impl GlobeFrustum {
         Self { points, planes }
     }
 
-    pub(crate) fn intersects_cap(
+    pub(crate) fn intersects_cap_with_margin(
         &self,
         cap: &super::super::covering::TileSphericalCap,
+        clipping_plane: Vector4<f64>,
         min_radius: f64,
         max_radius: f64,
-    ) -> Intersection {
-        let mut result = Intersection::Full;
-        for plane in self.planes {
-            match cap.shell_intersects_plane(plane, min_radius, max_radius) {
-                Intersection::None => return Intersection::None,
-                Intersection::Partial => result = Intersection::Partial,
-                Intersection::Full => {}
+    ) -> (Intersection, f64) {
+        let mut any_partial = false;
+        let mut full_margin = f64::INFINITY;
+        let mut partial_margin = f64::INFINITY;
+        for plane in self
+            .planes
+            .into_iter()
+            .chain(std::iter::once(clipping_plane))
+        {
+            let (class, max_val, min_val) =
+                cap.shell_intersects_plane_with_margin(plane, min_radius, max_radius);
+            match class {
+                Intersection::None => return (Intersection::None, (-max_val).max(0.0)),
+                Intersection::Partial => {
+                    any_partial = true;
+                    partial_margin = partial_margin.min(max_val.min(-min_val).max(0.0));
+                }
+                Intersection::Full => {
+                    full_margin = full_margin.min(min_val.max(0.0));
+                }
             }
         }
-        result
+        if any_partial {
+            (Intersection::Partial, partial_margin)
+        } else {
+            (Intersection::Full, full_margin)
+        }
+    }
+
+    pub(crate) fn intersects_volume_with_margin(
+        &self,
+        points: &[Vector3<f64>],
+        planes: &[Vector4<f64>; 6],
+    ) -> (Intersection, f64, f64) {
+        let mut any_partial = false;
+        let mut full_margin = f64::INFINITY;
+        let mut partial_margin = f64::INFINITY;
+        for plane in self.planes {
+            let (min_dot, max_dot) = plane_extrema(points, plane);
+            if max_dot < 0.0 {
+                return (Intersection::None, -max_dot, f64::INFINITY);
+            }
+            if min_dot >= 0.0 {
+                full_margin = full_margin.min(min_dot);
+            } else {
+                any_partial = true;
+                partial_margin = partial_margin.min(max_dot.min(-min_dot));
+            }
+        }
+        if !any_partial {
+            return (Intersection::Full, full_margin, f64::INFINITY);
+        }
+        let mut corner_margin = f64::INFINITY;
+        for plane in *planes {
+            let (_, max_dot) = plane_extrema(&self.points, plane);
+            if max_dot < 0.0 {
+                return (Intersection::None, partial_margin, -max_dot);
+            }
+            corner_margin = corner_margin.min(max_dot);
+        }
+        (Intersection::Partial, partial_margin, corner_margin)
     }
 
     pub(crate) fn intersects_volume(
@@ -112,36 +173,32 @@ impl GlobeFrustum {
         points: &[Vector3<f64>],
         planes: &[Vector4<f64>; 6],
     ) -> Intersection {
-        let mut result = Intersection::Full;
-        for plane in self.planes {
-            let classification = classify_points(points, |point| plane.dot(point.extend(1.0)));
-            if classification == Intersection::None {
-                return Intersection::None;
-            }
-            if classification == Intersection::Partial {
-                result = Intersection::Partial;
-            }
-        }
-        if result == Intersection::Full {
-            return result;
-        }
-        for plane in *planes {
-            if classify_points(&self.points, |point| plane.dot(point.extend(1.0)))
-                == Intersection::None
-            {
-                return Intersection::None;
-            }
-        }
-        Intersection::Partial
+        self.intersects_volume_with_margin(points, planes).0
     }
 }
 
+pub(crate) fn plane_extrema(points: &[Vector3<f64>], plane: Vector4<f64>) -> (f64, f64) {
+    let mut min_dot = f64::INFINITY;
+    let mut max_dot = f64::NEG_INFINITY;
+    for point in points {
+        let d = plane.dot(point.extend(1.0));
+        min_dot = min_dot.min(d);
+        max_dot = max_dot.max(d);
+    }
+    (min_dot, max_dot)
+}
+
 fn plane_from_points(points: [Vector3<f64>; 8], index: usize) -> Vector4<f64> {
-    let indices = PLANE_POINT_INDICES[index];
-    let first = points[indices[0]] - points[indices[1]];
-    let second = points[indices[2]] - points[indices[1]];
+    let &[i0, i1, i2] = PLANE_POINT_INDICES
+        .get(index)
+        .unwrap_or(&PLANE_POINT_INDICES[0]);
+    let p0 = points.get(i0).copied().unwrap_or(points[0]);
+    let p1 = points.get(i1).copied().unwrap_or(points[0]);
+    let p2 = points.get(i2).copied().unwrap_or(points[0]);
+    let first = p0 - p1;
+    let second = p2 - p1;
     let normal = first.cross(second).normalize();
-    normal.extend(-normal.dot(points[indices[1]]))
+    normal.extend(-normal.dot(p1))
 }
 
 /// Pulls the far plane in to the sea-level horizon, as GL JS does, then out again by
@@ -150,15 +207,23 @@ fn adjust_far_plane(points: &mut [Vector3<f64>; 8], horizon: Vector4<f64>, beyon
     let mut directions = [Vector3::new(0.0, 0.0, 0.0); 4];
     let mut lengths = [0.0; 4];
     let mut maximum_distance: f64 = 0.0;
-    for index in 0..4 {
-        let ray = points[index] - points[index + 4];
-        lengths[index] = ray.magnitude();
-        directions[index] = ray / lengths[index];
-        maximum_distance = maximum_distance.max(
-            ray_plane_distance(points[index + 4], directions[index], horizon)
-                .filter(|distance| *distance >= 0.0)
-                .unwrap_or(lengths[index]),
-        );
+    {
+        let (far_corners, near_corners) = points.split_at_mut(4);
+        for (((far, &near), len), dir) in far_corners
+            .iter_mut()
+            .zip(near_corners.iter())
+            .zip(lengths.iter_mut())
+            .zip(directions.iter_mut())
+        {
+            let ray = *far - near;
+            *len = ray.magnitude();
+            *dir = ray / *len;
+            maximum_distance = maximum_distance.max(
+                ray_plane_distance(near, *dir, horizon)
+                    .filter(|distance| *distance >= 0.0)
+                    .unwrap_or(*len),
+            );
+        }
     }
     let near_plane = normalized_near_plane(*points);
     if let Some(ideal_distance) = ideal_far_distance(horizon, near_plane) {
@@ -169,19 +234,28 @@ fn adjust_far_plane(points: &mut [Vector3<f64>; 8], horizon: Vector4<f64>, beyon
         }
     }
     maximum_distance += beyond_horizon;
-    for index in 0..4 {
-        let min_length = (lengths[index] * 1e-6).max(1e-12);
-        let target = maximum_distance.clamp(min_length, lengths[index]);
-        points[index] = points[index + 4] + directions[index] * target;
+    let (far_corners, near_corners) = points.split_at_mut(4);
+    for (((far, &near), &len), &dir) in far_corners
+        .iter_mut()
+        .zip(near_corners.iter())
+        .zip(lengths.iter())
+        .zip(directions.iter())
+    {
+        let min_length = (len * 1e-6).max(1e-12);
+        let target = maximum_distance.clamp(min_length, len);
+        *far = near + dir * target;
     }
 }
 
 fn normalized_near_plane(points: [Vector3<f64>; 8]) -> Vector4<f64> {
-    let indices = PLANE_POINT_INDICES[0];
-    let first = points[indices[0]] - points[indices[1]];
-    let second = points[indices[2]] - points[indices[1]];
+    let [i0, i1, i2] = PLANE_POINT_INDICES[0];
+    let p0 = points.get(i0).copied().unwrap_or(points[0]);
+    let p1 = points.get(i1).copied().unwrap_or(points[0]);
+    let p2 = points.get(i2).copied().unwrap_or(points[0]);
+    let first = p0 - p1;
+    let second = p2 - p1;
     let normal = first.cross(second).normalize();
-    normal.extend(-normal.dot(points[indices[0]]))
+    normal.extend(-normal.dot(p0))
 }
 
 fn ray_plane_distance(

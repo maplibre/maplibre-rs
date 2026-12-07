@@ -1,8 +1,7 @@
 //! Geometry subdivision needed to approximate curved globe features.
 
-use std::collections::HashMap;
-
 use lyon::tessellation::{VertexBuffers, VertexId};
+use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
 
 use crate::{coords::EXTENT_UINT, render::ShaderVertex};
@@ -79,11 +78,17 @@ pub fn subdivide_line_segment_on_grid(
     if granularity < 2 || start == end {
         return Ok(vec![end]);
     }
+    if !start[0].is_finite() || !start[1].is_finite() || !end[0].is_finite() || !end[1].is_finite()
+    {
+        return Err(SubdivisionError::LineVertexLimit {
+            limit: MAX_GENERATED_VERTICES_PER_SEGMENT,
+        });
+    }
     let cell_size = (EXTENT_UINT / granularity).max(1) as f32;
     let delta = [end[0] - start[0], end[1] - start[1]];
     let mut crossings = Vec::new();
-    collect_axis_crossings(start[0], end[0], cell_size, &mut crossings);
-    collect_axis_crossings(start[1], end[1], cell_size, &mut crossings);
+    collect_axis_crossings(start[0], end[0], cell_size, &mut crossings)?;
+    collect_axis_crossings(start[1], end[1], cell_size, &mut crossings)?;
     if diagonals {
         // The diagonals are the lines on which x - y is a whole number of cells.
         collect_axis_crossings(
@@ -91,7 +96,7 @@ pub fn subdivide_line_segment_on_grid(
             end[0] - end[1],
             cell_size,
             &mut crossings,
-        );
+        )?;
     }
     crossings.sort_by(f32::total_cmp);
     crossings.dedup_by(|left, right| (*left - *right).abs() <= f32::EPSILON);
@@ -126,14 +131,41 @@ pub fn subdivide_triangles<I>(
 where
     I: Copy + Into<u32> + From<VertexId>,
 {
+    subdivide_triangles_from(buffer, buffer.vertices.len(), index_start, options)
+}
+
+/// Clips newly tessellated triangles added starting at `(vertex_start, index_start)` to the
+/// regular subdivision grid, discarding the un-subdivided source vertices when every input index
+/// lies at or above `vertex_start`.
+pub fn subdivide_triangles_from<I>(
+    buffer: &mut VertexBuffers<ShaderVertex, I>,
+    vertex_start: usize,
+    index_start: usize,
+    options: FillSubdivisionOptions,
+) -> Result<(), SubdivisionError>
+where
+    I: Copy + Into<u32> + From<VertexId>,
+{
     if options.granularity < 2 {
         return Ok(());
     }
-    let input = buffer.indices[index_start..].to_vec();
+    let Some(slice) = buffer.indices.get(index_start..) else {
+        return Ok(());
+    };
+    let can_truncate = slice
+        .iter()
+        .all(|&index| (index.into() as usize) >= vertex_start);
+    let mut input_triangles = Vec::with_capacity(slice.len() / 3);
+    for triangle in slice.as_chunks::<3>().0 {
+        input_triangles.push(triangle_points(&buffer.vertices, triangle)?);
+    }
     buffer.indices.truncate(index_start);
-    let mut vertices = HashMap::with_capacity(input.len());
-    for triangle in input.as_chunks::<3>().0 {
-        let points = triangle_points(&buffer.vertices, triangle)?;
+    if can_truncate {
+        buffer.vertices.truncate(vertex_start);
+    }
+    let mut vertices =
+        HashMap::with_capacity_and_hasher(input_triangles.len() * 3, Default::default());
+    for points in input_triangles {
         subdivide_triangle(
             buffer,
             points,
@@ -156,18 +188,45 @@ fn off_pole_sentinels(point: [f32; 2]) -> [f32; 2] {
     ]
 }
 
-fn collect_axis_crossings(start: f32, end: f32, cell_size: f32, output: &mut Vec<f32>) {
+fn collect_axis_crossings(
+    start: f32,
+    end: f32,
+    cell_size: f32,
+    output: &mut Vec<f32>,
+) -> Result<(), SubdivisionError> {
+    if !start.is_finite() || !end.is_finite() || !cell_size.is_finite() || cell_size <= 0.0 {
+        return Err(SubdivisionError::LineVertexLimit {
+            limit: MAX_GENERATED_VERTICES_PER_SEGMENT,
+        });
+    }
     if start == end {
-        return;
+        return Ok(());
     }
     let low = start.min(end);
     let high = start.max(end);
-    let first = (low / cell_size).floor() as i64 + 1;
-    let last = (high / cell_size).ceil() as i64;
+    let first_f = (low / cell_size).floor();
+    let last_f = (high / cell_size).ceil();
+    if !first_f.is_finite()
+        || !last_f.is_finite()
+        || first_f < i64::MIN as f32 / 2.0
+        || last_f > i64::MAX as f32 / 2.0
+    {
+        return Err(SubdivisionError::LineVertexLimit {
+            limit: MAX_GENERATED_VERTICES_PER_SEGMENT,
+        });
+    }
+    let first = first_f as i64 + 1;
+    let last = last_f as i64;
+    if last.saturating_sub(first) > MAX_GENERATED_VERTICES_PER_SEGMENT as i64 {
+        return Err(SubdivisionError::LineVertexLimit {
+            limit: MAX_GENERATED_VERTICES_PER_SEGMENT,
+        });
+    }
     for axis in first..last {
         let coordinate = axis as f32 * cell_size;
         output.push((coordinate - start) / (end - start));
     }
+    Ok(())
 }
 
 fn triangle_points<I: Copy + Into<u32>>(
@@ -215,7 +274,7 @@ impl InlinePolygon {
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[[f32; 2]] {
-        &self.vertices[..self.len]
+        self.vertices.get(..self.len).unwrap_or(&self.vertices)
     }
 
     #[inline]
@@ -225,8 +284,8 @@ impl InlinePolygon {
 
     #[inline]
     pub(crate) fn push(&mut self, point: [f32; 2]) {
-        if self.len < MAX_CLIPPED_POLYGON_VERTICES {
-            self.vertices[self.len] = point;
+        if let Some(slot) = self.vertices.get_mut(self.len) {
+            *slot = point;
             self.len += 1;
         }
     }
@@ -247,9 +306,30 @@ fn subdivide_triangle<I>(
 where
     I: From<VertexId>,
 {
+    if !triangle.iter().flatten().all(|c| c.is_finite()) {
+        return Err(SubdivisionError::TriangleCellLimit {
+            limit: MAX_CELLS_PER_TRIANGLE,
+        });
+    }
     let cell_size = (EXTENT_UINT / granularity).max(1) as f32;
     let bounds = triangle_bounds(triangle, cell_size);
-    let cell_count = (bounds.1 - bounds.0) as usize * (bounds.3 - bounds.2) as usize;
+    if bounds.1 <= bounds.0 || bounds.3 <= bounds.2 {
+        return Ok(());
+    }
+    if bounds.1 - bounds.0 == 1 && bounds.3 - bounds.2 == 1 {
+        append_polygon(buffer, &triangle, clip_x_to_tile, cache);
+        return Ok(());
+    }
+    let cell_count = usize::try_from(bounds.1.saturating_sub(bounds.0))
+        .ok()
+        .and_then(|w| {
+            usize::try_from(bounds.3.saturating_sub(bounds.2))
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .ok_or(SubdivisionError::TriangleCellLimit {
+            limit: MAX_CELLS_PER_TRIANGLE,
+        })?;
     if cell_count > MAX_CELLS_PER_TRIANGLE {
         return Err(SubdivisionError::TriangleCellLimit {
             limit: MAX_CELLS_PER_TRIANGLE,
@@ -316,8 +396,10 @@ pub(crate) fn clip_axis_into(
         return;
     };
     for &current in slice {
-        let previous_inside = (previous[axis] >= boundary) == keep_greater;
-        let current_inside = (current[axis] >= boundary) == keep_greater;
+        let prev_val = previous.get(axis).copied().unwrap_or(0.0);
+        let curr_val = current.get(axis).copied().unwrap_or(0.0);
+        let previous_inside = (prev_val >= boundary) == keep_greater;
+        let current_inside = (curr_val >= boundary) == keep_greater;
         if previous_inside != current_inside {
             output.push(axis_intersection(previous, current, axis, boundary));
         }
@@ -329,17 +411,21 @@ pub(crate) fn clip_axis_into(
 }
 
 fn axis_intersection(start: [f32; 2], end: [f32; 2], axis: usize, boundary: f32) -> [f32; 2] {
-    let (a, b) = if start[axis] <= end[axis] {
-        (start, end)
+    let start_val = start.get(axis).copied().unwrap_or(0.0);
+    let end_val = end.get(axis).copied().unwrap_or(0.0);
+    let (a, b, a_val, b_val) = if start_val <= end_val {
+        (start, end, start_val, end_val)
     } else {
-        (end, start)
+        (end, start, end_val, start_val)
     };
-    let fraction = (boundary - a[axis]) / (b[axis] - a[axis]);
+    let fraction = (boundary - a_val) / (b_val - a_val);
     let mut point = [
         (a[0] + (b[0] - a[0]) * fraction).round(),
         (a[1] + (b[1] - a[1]) * fraction).round(),
     ];
-    point[axis] = boundary;
+    if let Some(coord) = point.get_mut(axis) {
+        *coord = boundary;
+    }
     point
 }
 
@@ -357,10 +443,16 @@ fn append_polygon<I: From<VertexId>>(
     {
         return;
     }
-    let first = vertex_index(buffer, polygon[0], cache);
-    for edge in 1..polygon.len() - 1 {
-        let second = vertex_index(buffer, polygon[edge], cache);
-        let third = vertex_index(buffer, polygon[edge + 1], cache);
+    let Some(&first_pt) = polygon.first() else {
+        return;
+    };
+    let first = vertex_index(buffer, first_pt, cache);
+    for pair in polygon.get(1..).unwrap_or(&[]).windows(2) {
+        let &[p1, p2] = pair else {
+            continue;
+        };
+        let second = vertex_index(buffer, p1, cache);
+        let third = vertex_index(buffer, p2, cache);
         if first != second && second != third && third != first {
             buffer
                 .indices

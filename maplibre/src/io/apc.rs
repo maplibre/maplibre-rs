@@ -81,6 +81,15 @@ impl Message {
         self
     }
 
+    /// Takes any attached shared-memory tile permit so the caller can hold backpressure until
+    /// GPU upload completes.
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    pub(crate) fn take_shared_permit(
+        &mut self,
+    ) -> Option<crate::vector::request_system::SharedTilePermit> {
+        self.permit.take()
+    }
+
     /// Request identity retained independently of the concrete worker payload.
     pub fn attempt(&self) -> Option<u64> {
         self.attempt
@@ -101,6 +110,12 @@ impl Message {
     /// Tests routing-tag equality, including the tag's concrete type.
     pub fn has_tag(&self, tag: &'static dyn MessageTag) -> bool {
         self.tag == tag
+    }
+
+    /// Borrows the underlying payload if it has concrete type `T`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.transferable.downcast_ref::<T>()
     }
 
     /// Borrows the routing tag for this result.
@@ -168,6 +183,28 @@ impl Input {
             only_sources: None,
             refetch: false,
         }
+    }
+
+    /// Parses a serialized worker [`Input`] from UTF-8 JSON bytes without `serde::Deserialize` bloat.
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        use crate::util::json::extract::{
+            field_err, json_bool_or, json_f64_or, json_opt_string_vec, json_opt_u64, json_opt_u8,
+            json_req_coords, missing_field_err,
+        };
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let Some(map) = value.as_object() else {
+            return Err(field_err("input", "expected object"));
+        };
+        let attempt = json_opt_u64(map, "attempt")?.ok_or_else(|| missing_field_err("attempt"))?;
+        Ok(Self {
+            coords: json_req_coords(map, "coords")?,
+            style: Arc::new(Style::empty()),
+            attempt,
+            overscaled_zoom: json_opt_u8(map, "overscaled_zoom")?.unwrap_or(0),
+            pixel_ratio: json_f64_or(map, "pixel_ratio", 1.0)? as f32,
+            only_sources: json_opt_string_vec(map, "only_sources")?,
+            refetch: json_bool_or(map, "refetch", false)?,
+        })
     }
 }
 
@@ -303,6 +340,9 @@ pub trait AsyncProcedureCall<K: OffscreenKernel>: 'static {
         self.call(input, procedure)
     }
 
+    /// Flushes any batched outgoing tile calls accumulated during the current stage.
+    fn flush_calls(&self) {}
+
     /// Whether this transport supports dispatching initial tile fetches before Frame 1 while GPU
     /// initialization is still in flight.
     fn supports_prewarm(&self) -> bool {
@@ -318,6 +358,13 @@ pub trait AsyncProcedureCall<K: OffscreenKernel>: 'static {
     /// reach its worker lets the call finish; the map ignores a result it gave up on.
     fn cancel(&self, _attempt: u64) {}
 
+    /// Stops a batch of cancelled `attempts` in one transport pass when possible.
+    fn cancel_batch(&self, attempts: &[u64]) {
+        for &attempt in attempts {
+            self.cancel(attempt);
+        }
+    }
+
     /// Whether results arrived that no [`Self::receive`] has offered to its consumers yet, so
     /// the next frame has something to apply. A transport that cannot tell answers `false`.
     ///
@@ -325,6 +372,11 @@ pub trait AsyncProcedureCall<K: OffscreenKernel>: 'static {
     /// frame; ask between frames.
     fn has_arrivals(&self) -> bool {
         false
+    }
+
+    /// Read-only peek of pending arrivals without resetting frame admission batch gates.
+    fn has_pending_arrivals(&self) -> bool {
+        self.has_arrivals()
     }
 
     /// The image providers the workers ask, when they share this transport's memory. A
@@ -344,6 +396,14 @@ pub trait AsyncProcedureCall<K: OffscreenKernel>: 'static {
     /// Pre-delivers `style` to offscreen workers while GPU initialization is still in flight so
     /// workers can parse the style and warm symbol assets concurrently.
     fn warm_style(&self, _style: &Style) {}
+
+    /// Number of dispatched worker calls still in flight (default `0`).
+    fn in_flight_calls(&self) -> usize {
+        0
+    }
+
+    /// Controls whether `receive` lifts steady-state per-frame batch caps during initial load.
+    fn set_boot_unthrottled(&self, _unthrottled: bool) {}
 }
 
 /// Applies valid results in the entire drained batch before reporting its first type error.

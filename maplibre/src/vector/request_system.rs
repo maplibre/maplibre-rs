@@ -1,6 +1,6 @@
 //! Requests tiles which are currently in view
 
-use std::{borrow::Cow, marker::PhantomData, rc::Rc};
+use std::{borrow::Cow, marker::PhantomData, rc::Rc, sync::Arc};
 
 use rustc_hash::FxHashSet;
 
@@ -8,33 +8,45 @@ use crate::{
     context::MapContext,
     environment::Environment,
     io::{
-        apc::{AsyncProcedureCall, Input, ProcedureTag},
         frame_style::FrameStyle,
         tile_backpressure::vector_request_budget,
         tile_retry::{self, RequestKind},
         tile_sources::{outside_source_bounds, source_max_zoom, source_min_zoom, TileKind},
     },
     kernel::Kernel,
-    render::{
-        projection::view_region_for_projection, tile_view_pattern::DEFAULT_TILE_SIZE,
-        view_state::ViewStatePadding,
-    },
-    tcs::system::{System, SystemError, SystemResult},
+    render::{tile_view_pattern::DEFAULT_TILE_SIZE, view_state::ViewStatePadding},
+    tcs::system::{System, SystemResult},
     vector::{transferables::VectorTransferables, VectorLayerBucketComponent},
 };
 
+mod dispatch;
 mod fallback;
 mod group_tile;
 mod limiter;
+mod memo;
 pub mod rescale;
+mod velocity;
 mod worker;
+pub use dispatch::depends_on_overscaling;
+use dispatch::request_tile;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-pub(crate) use limiter::SharedTilePermit;
+pub(crate) use limiter::{acquire_dem_tile_slot, acquire_heavy_tile_slot, SharedTilePermit};
+pub(crate) use limiter::{
+    clear_upload_permits, reconcile_upload_permits, snapshot_permit_sources, PendingUploadPermits,
+    SharedTileClaim, SharedTileSlot,
+};
+use memo::{
+    display_pixel_ratio, resolve_view_tiles, update_loose_covering_cache,
+    vector_eviction_generation, RequestMemo, RequestViewKey, ResolvedViewTiles,
+    ViewTileResolutionRequest,
+};
 pub use worker::fetch_vector_apc;
 
 pub struct RequestSystem<E: Environment, T> {
     kernel: Rc<Kernel<E>>,
     phantom_t: PhantomData<T>,
+    requested: FxHashSet<crate::coords::WorldTileCoords>,
+    memo: Option<RequestMemo>,
 }
 
 impl<E: Environment, T> RequestSystem<E, T> {
@@ -42,6 +54,8 @@ impl<E: Environment, T> RequestSystem<E, T> {
         Self {
             kernel: kernel.clone(),
             phantom_t: Default::default(),
+            requested: FxHashSet::default(),
+            memo: None,
         }
     }
 }
@@ -73,98 +87,174 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
             .get::<crate::render::eye_covering::MultiViewExtractCovering>()
             .filter(|m| m.active)
             .cloned();
-        let view_tiles_and_level = if let Some(multi) = &multi {
-            Some((multi.vector_tiles.clone(), multi.max_view_level))
+        let visible_level = view_state.zoom().zoom_level(DEFAULT_TILE_SIZE);
+        let request_padding = if renderer.settings.tight_tile_requests
+            || (cfg!(target_arch = "wasm32") && !view_state.has_external_view())
+        {
+            ViewStatePadding::Tight
         } else {
-            let visible_level = view_state.zoom().zoom_level(DEFAULT_TILE_SIZE);
-            let request_padding = if renderer.settings.tight_tile_requests
-                || (cfg!(target_arch = "wasm32")
-                    && style.terrain.is_none()
-                    && !view_state.has_external_view())
-            {
-                ViewStatePadding::Tight
-            } else {
-                ViewStatePadding::Loose
-            };
-            let computed = view_region_for_projection(
-                style,
-                view_state,
-                world,
-                visible_level,
-                request_padding,
-            )?
-            .map(|region| (region.iter().collect::<Vec<_>>(), u8::from(visible_level)));
-            let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
-            let cache = world
-                .resources
-                .get_or_init_mut::<crate::render::eye_covering::FrameLooseCovering>();
-            if cache.host_frame != host_frame {
-                *cache = crate::render::eye_covering::FrameLooseCovering {
-                    host_frame,
-                    view_tiles: None,
-                    raster_tiles: None,
-                };
-            }
-            cache.view_tiles = Some(
-                computed
-                    .as_ref()
-                    .map_or_else(Vec::new, |(tiles, _)| tiles.clone()),
-            );
-            computed
+            ViewStatePadding::Loose
         };
+        let drapes = world
+            .resources
+            .get::<crate::terrain::request_system::DrapeRequests>()
+            .map(|requests| requests.0.clone())
+            .unwrap_or_default();
+        let prefetch = world
+            .resources
+            .get::<crate::terrain::request_system::DrapePrefetchRequests>()
+            .map(|requests| requests.0.clone())
+            .unwrap_or_default();
+        let vector_evictions = vector_eviction_generation(world);
+        let key = RequestViewKey::build(
+            world,
+            style,
+            view_state,
+            renderer,
+            pixel_ratio,
+            request_padding,
+            visible_level,
+        );
+        let settled_unchanged = key.as_ref().is_some_and(|key| {
+            self.memo.as_ref().is_some_and(|memo| {
+                memo.settled
+                    && memo.drapes == drapes
+                    && memo.prefetch == prefetch
+                    && memo.vector_evictions == vector_evictions
+                    && memo.key.matches_non_matrix(key)
+                    && !crate::sdf::provided::awaiting(world)
+                    && crate::io::tile_backpressure::tiles_in_flight(world) == 0
+                    && !tile_retry::needs_frame(world)
+                    && tile_retry::next_retry_delay(world).is_none()
+            })
+        });
+        if multi.is_none() && settled_unchanged {
+            if let (Some(key), Some(memo)) = (key.as_ref(), self.memo.as_ref()) {
+                if memo.key == *key {
+                    tile_retry::want(world, RequestKind::Vector, &self.requested);
+                    release_unwanted_tiles(world, &self.requested);
+                    update_loose_covering_cache(
+                        world,
+                        memo.computed.as_ref(),
+                        request_padding,
+                        visible_level,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        let draped = style.terrain.is_some();
+        let derived =
+            style.cached_derived_facts(|style| crate::style::revision::DerivedStyleFacts {
+                depends_on_overscaling: depends_on_overscaling(style),
+                elevated_headroom_meters: crate::render::projection::style_elevated_headroom_meters(
+                    style,
+                ),
+            });
+        // View-space 3D volumes (`fill-extrusion`) and elevated 3D paths (`line-elevation`)
+        // draw from `view_tiles` (which carry vertical headroom) rather than terrain drapes.
+        let needs_view_tiles = !draped
+            || derived.elevated_headroom_meters > 0.0
+            || (!renderer.settings.terrain_drape_mode.is_procedural_relief() && drapes.is_empty());
+        let magnifies = derived.depends_on_overscaling;
+
+        let (view_tiles_and_level, tight_covering, memo_computed, globe_anchor) =
+            if let Some(multi) = &multi {
+                (
+                    Some((
+                        Arc::from(multi.vector_tiles.as_slice()),
+                        multi.max_view_level,
+                    )),
+                    false,
+                    None,
+                    None,
+                )
+            } else if !needs_view_tiles {
+                // Terrain drapes drive vector requests via `drapes`/`prefetch`; skip `view_region`
+                // without overwriting `FrameLooseCovering.view_tiles`.
+                (
+                    Some((Arc::from([]), u8::from(visible_level))),
+                    request_padding == ViewStatePadding::Tight,
+                    None,
+                    None,
+                )
+            } else {
+                let resolved = resolve_view_tiles(ViewTileResolutionRequest {
+                    memo: self.memo.as_ref(),
+                    key: key.as_ref(),
+                    settled_unchanged,
+                    style,
+                    view_state,
+                    world,
+                    visible_level,
+                    request_padding,
+                    tight_tile_requests: renderer.settings.tight_tile_requests,
+                })?;
+                let (computed, next_anchor) = match resolved {
+                    ResolvedViewTiles::SettledReuse => {
+                        let cached = self.memo.as_ref().and_then(|memo| memo.computed.as_ref());
+                        tile_retry::want(world, RequestKind::Vector, &self.requested);
+                        release_unwanted_tiles(world, &self.requested);
+                        update_loose_covering_cache(world, cached, request_padding, visible_level);
+                        return Ok(());
+                    }
+                    ResolvedViewTiles::Computed {
+                        computed,
+                        globe_anchor,
+                    } => (computed, globe_anchor),
+                };
+                update_loose_covering_cache(
+                    world,
+                    computed.as_ref(),
+                    request_padding,
+                    visible_level,
+                );
+                (
+                    computed.clone(),
+                    request_padding == ViewStatePadding::Tight,
+                    computed,
+                    next_anchor,
+                )
+            };
 
         // Tile arrivals, eviction and a settling eye can change the covering without motion.
         if let Some((view_tiles, level)) = view_tiles_and_level {
             let max_zoom = source_max_zoom(style, TileKind::Vector);
             let min_zoom = source_min_zoom(style, TileKind::Vector);
-            let mut requested = FxHashSet::default();
-            let mut budget = vector_request_budget(world, style.terrain.is_some());
+            self.requested.clear();
+            let mut budget = vector_request_budget(world, draped);
 
-            let drapes = world
-                .resources
-                .get::<crate::terrain::request_system::DrapeRequests>()
-                .map(|requests| requests.0.clone())
-                .unwrap_or_default();
-            let prefetch = world
-                .resources
-                .get::<crate::terrain::request_system::DrapePrefetchRequests>()
-                .map(|requests| requests.0.clone())
-                .unwrap_or_default();
-            let overview = style
-                .terrain
-                .is_some()
-                .then_some(crate::coords::WorldTileCoords {
-                    x: 0,
-                    y: 0,
-                    z: crate::coords::ZoomLevel::new(0),
-                });
-            let draped = style.terrain.is_some();
-            let derived =
-                style.cached_derived_facts(|style| crate::style::revision::DerivedStyleFacts {
-                    depends_on_overscaling: depends_on_overscaling(style),
-                    elevated_headroom_meters:
-                        crate::render::projection::style_elevated_headroom_meters(style),
-                });
-            // View-space 3D volumes (`fill-extrusion`) and elevated 3D paths (`line-elevation`)
-            // draw from `view_tiles` (which carry vertical headroom) rather than terrain drapes.
-            let needs_view_tiles = !draped || derived.elevated_headroom_meters > 0.0;
-            let magnifies = derived.depends_on_overscaling;
+            let overview = draped.then_some(crate::coords::WorldTileCoords {
+                x: 0,
+                y: 0,
+                z: crate::coords::ZoomLevel::new(0),
+            });
             let extra_fallbacks = fallback::plan_non_terrain_fallbacks(
                 style,
                 view_state,
                 world,
-                (renderer.settings.tight_tile_requests, multi.is_some()),
+                (
+                    renderer.settings.tight_tile_requests,
+                    multi.is_some(),
+                    tight_covering,
+                ),
                 &view_tiles,
                 (level, magnifies),
             );
+            let (coarse_fallbacks, lookahead_fallbacks): (Vec<_>, Vec<_>) = extra_fallbacks
+                .into_iter()
+                .partition(|coords| u8::from(coords.z) < level);
             let mut deferred = false;
+            let mut issued_any = false;
             let mut frame_style = FrameStyle::new(style);
             for coords in overview
                 .into_iter()
-                .chain(drapes)
-                .chain(view_tiles.into_iter().filter(|_| needs_view_tiles))
-                .chain(prefetch)
-                .chain(extra_fallbacks)
+                .chain(drapes.iter().copied())
+                .chain(coarse_fallbacks)
+                .chain(view_tiles.iter().copied().filter(|_| needs_view_tiles))
+                .chain(prefetch.iter().copied())
+                .chain(lookahead_fallbacks)
             {
                 // Past the deepest source zoom the ancestor tile is fetched once and the view
                 // pattern scales it into every descendant in view; a source that ends sooner
@@ -179,7 +269,7 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                 };
                 let coords = target.canonical;
                 if outside_source_bounds(style, TileKind::Vector, coords)
-                    || !requested.insert(coords)
+                    || !self.requested.insert(coords)
                 {
                     continue;
                 }
@@ -211,15 +301,17 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                     continue;
                 }
                 budget -= 1;
+                issued_any = true;
 
                 let only_sources = if evicted_gpu {
-                    let _ = tile_retry::take_refresh_sources(world, coords);
+                    drop(tile_retry::take_refresh_sources(world, coords));
                     None
                 } else {
                     refresh_only(world, coords, laid_out_for)
                 };
                 // One rejected tile must not cost the frame its other tiles.
-                if let Err(error) = self.request(
+                if let Err(error) = request_tile::<E, T>(
+                    &self.kernel,
                     coords,
                     &mut frame_style,
                     world,
@@ -238,10 +330,32 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
             }
             crate::io::tile_backpressure::set_vector_deferred(world, deferred);
             if let Some(multi) = &multi {
-                requested.extend(multi.skipped_wanted_vector.iter().copied());
+                self.requested
+                    .extend(multi.skipped_wanted_vector.iter().copied());
             }
-            tile_retry::want(world, RequestKind::Vector, &requested);
-            self.release_unwanted(world, &requested);
+            tile_retry::want(world, RequestKind::Vector, &self.requested);
+            release_unwanted_tiles(world, &self.requested);
+            if let Some(key) = key.filter(|_| multi.is_none()) {
+                let settled = !deferred
+                    && !issued_any
+                    && !crate::sdf::provided::awaiting(world)
+                    && crate::io::tile_backpressure::tiles_in_flight(world) == 0
+                    && !tile_retry::needs_frame(world)
+                    && tile_retry::next_retry_delay(world).is_none();
+                self.memo = Some(RequestMemo {
+                    key,
+                    computed: memo_computed,
+                    globe_anchor,
+                    drapes,
+                    prefetch,
+                    vector_evictions,
+                    settled,
+                });
+            } else {
+                self.memo = None;
+            }
+        } else {
+            self.memo = None;
         }
         Ok(())
     }
@@ -282,127 +396,11 @@ fn refresh_only(
     .then_some(sources)
 }
 
-/// Device pixels per layout pixel of the display: as the host reported it, or else as the
-/// surface and viewport sizes give it.
-fn display_pixel_ratio(
-    world: &crate::tcs::world::World,
-    renderer: &crate::render::Renderer,
-    view_state: &crate::render::view_state::ViewState,
-) -> f32 {
-    world
-        .resources
-        .get::<crate::sdf::provided::DisplayPixelRatio>()
-        .map_or_else(
-            || {
-                pixel_ratio(
-                    renderer.state().surface().size().width(),
-                    view_state.width(),
-                )
-            },
-            |ratio| ratio.0,
-        )
-}
-
-/// Device pixels per layout pixel read from the surface and viewport, to the hundredth so that
-/// a ratio computed from rounded sizes does not ask for images again.
-fn pixel_ratio(physical_width: u32, logical_width: f64) -> f32 {
-    let ratio = f64::from(physical_width) / logical_width.max(1.0);
-    ((ratio * 100.0).round() / 100.0).clamp(0.25, 8.0) as f32
-}
-
-impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
-    /// Stops the workers that wait for images for tiles no longer in view.
-    fn release_unwanted(
-        &self,
-        world: &mut crate::tcs::world::World,
-        wanted: &FxHashSet<crate::coords::WorldTileCoords>,
-    ) {
-        for attempt in crate::sdf::provided::release_unwanted(world, wanted) {
-            self.kernel.apc().cancel(attempt);
-        }
-    }
-
-    fn request(
-        &self,
-        coords: crate::coords::WorldTileCoords,
-        style: &mut FrameStyle,
-        world: &mut crate::tcs::world::World,
-        (overscaled_zoom, pixel_ratio): (u8, f32),
-        only_sources: Option<Vec<String>>,
-        (vectors_disabled, symbols_disabled): (bool, bool),
-    ) -> SystemResult {
-        if world.tiles.spawn_mut(coords).is_none() {
-            return Err(SystemError::InvalidTile { coords });
-        }
-        let refetch = tile_retry::due(world, coords, RequestKind::Vector);
-        let attempt = tile_retry::next_attempt(world);
-        let issued_for = only_sources.clone();
-        let worker_style = style.filtered_worker_snapshot(vectors_disabled, symbols_disabled);
-        // What the worker is asked to build: its style's non-symbol layers, for the refreshed
-        // sources alone when the request is limited to them.
-        let requested: Vec<String> = if only_sources.is_none() && !vectors_disabled {
-            style.style().cached_vector_layer_ids().to_vec()
-        } else {
-            worker_style
-                .layers
-                .iter()
-                .filter(|layer| {
-                    layer.type_ != "symbol"
-                        && crate::style::mutation::from_vector_tiles(layer)
-                        && only_sources.as_ref().is_none_or(|sources| {
-                            layer
-                                .source
-                                .as_ref()
-                                .is_some_and(|source| sources.contains(source))
-                        })
-                })
-                .map(|layer| layer.id.clone())
-                .collect()
-        };
-        self.kernel
-            .apc()
-            .call_tagged(
-                ProcedureTag::FetchVector,
-                Input {
-                    coords,
-                    style: worker_style,
-                    attempt,
-                    overscaled_zoom,
-                    pixel_ratio,
-                    only_sources,
-                    refetch,
-                },
-                fetch_vector_apc::<E::OffscreenKernelEnvironment, T, _>,
-            )
-            .map_err(|source| SystemError::TileRequest {
-                kind: "vector",
-                coords,
-                source,
-            })?;
-        super::content::begin(world, coords, requested);
-        if let Some(tile) = world
-            .tiles
-            .query_mut::<&mut VectorLayerBucketComponent>(coords)
-        {
-            tile.overscaled_zoom = overscaled_zoom;
-        }
-        tile_retry::started(
-            world,
-            coords,
-            RequestKind::Vector,
-            attempt,
-            issued_for.as_deref(),
-        );
-        if let Some(replaced) = crate::sdf::provided::restarted(world, coords, pixel_ratio) {
-            self.kernel.apc().cancel(replaced);
-        }
-        tracing::debug!(%coords, "vector tile request accepted");
-        Ok(())
-    }
-}
-
-/// Whether tiles are laid out for the zoom they are magnified to: layout and filter
-/// expressions are evaluated at that zoom, and labels along a line space themselves by it.
-pub fn depends_on_overscaling(style: &crate::style::Style) -> bool {
-    style.layers.iter().any(|layer| layer.paint.is_some())
+/// Queues the waiting workers of tiles no longer in view to stop with the frame's cancellations.
+fn release_unwanted_tiles(
+    world: &mut crate::tcs::world::World,
+    wanted: &FxHashSet<crate::coords::WorldTileCoords>,
+) {
+    let attempts = crate::sdf::provided::release_unwanted(world, wanted);
+    tile_retry::queue_cancelled(world, attempts);
 }

@@ -1,12 +1,15 @@
 //! GPU resources shared by the drape pass and the terrain draw.
 
 use std::{
-    collections::{HashMap, HashSet},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use bytemuck_derive::{Pod, Zeroable};
+use rustc_hash::FxHashMap;
 
 use crate::{
     coords::WorldTileCoords,
@@ -14,10 +17,7 @@ use crate::{
         resource::{MipmapGenerator, Texture},
         settings::{Msaa, TerrainDrapeMode},
     },
-    terrain::{
-        drape_cache::DrapeCache,
-        mesh::{create_terrain_mesh, TERRAIN_MESH_SIZE},
-    },
+    terrain::drape_cache::DrapeCache,
 };
 
 mod bindings;
@@ -29,6 +29,12 @@ mod tests;
 
 use elevation_textures::DemTexture;
 
+static NEXT_TERRAIN_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_texture_id() -> u64 {
+    NEXT_TERRAIN_TEXTURE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Edge length in pixels of one drape texture; twice a 512 px tile (`1024 × 1024`).
 pub const DRAPE_SIZE: u32 = 1024;
 /// Smallest drape edge accepted; below it the ground is too coarse to read.
@@ -39,8 +45,8 @@ pub const UNIFORM_STRIDE: u64 = 512;
 // multiple of the 256-byte offset alignment every backend accepts.
 const _: () = assert!(std::mem::size_of::<TerrainTileUniforms>() as u64 <= UNIFORM_STRIDE);
 const _: () = assert!(std::mem::size_of::<TerrainTileUniforms>() == 512);
-/// Largest number of terrain tiles drawn in one frame.
-const UNIFORM_CAPACITY: u64 = 256;
+/// Largest number of terrain tiles drawn in one frame, matching `globe_view_region` / `MAX_N_TILES`.
+const UNIFORM_CAPACITY: u64 = 512;
 
 /// Per-tile inputs of the terrain shaders, one block per drawn tile.
 #[repr(C)]
@@ -146,17 +152,24 @@ pub struct TerrainResources {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     uniform_buffer: wgpu::Buffer,
-    dem_textures: HashMap<WorldTileCoords, DemTexture>,
+    last_uploaded_uniforms: Option<(u64, u64, usize)>,
+    pub(crate) replay_uniforms_scratch: Vec<TerrainTileUniforms>,
+    dem_textures: FxHashMap<WorldTileCoords, DemTexture>,
+    dem_frame_tick: u64,
     empty_dem: Texture,
+    empty_dem_id: u64,
     drapes: DrapeCache<drapes::DrapeTexture, drapes::DrapeKey>,
     /// The view whose drapes the tile lookups below answer with.
     drape_view: Option<crate::render::eye_covering::ViewSlotId>,
+    drape_retain_state: FxHashMap<
+        Option<crate::render::eye_covering::ViewSlotId>,
+        (Vec<WorldTileCoords>, usize, bool),
+    >,
     drape_scratches: Vec<(u32, DrapeScratch)>,
     draws: Vec<TerrainDraw>,
-    /// Bind groups by DEM and drape texture, kept across frames: creating one per tile per
-    /// frame is a hundred a frame, and on Metal the memory behind them is returned only
-    /// slowly, so the footprint climbs for as long as the map is looked at.
-    bind_groups: HashMap<(wgpu::Texture, wgpu::Texture), Arc<wgpu::BindGroup>>,
+    /// Bind groups keyed by monotonic `(dem_id, drape_id)` texture IDs, avoiding
+    /// `wgpu::Texture` clones on hit and stale retention across drops.
+    bind_groups: FxHashMap<(u64, u64), Arc<wgpu::BindGroup>>,
     edge_heights: edge_heights::EdgeHeightTexture,
     msaa: Msaa,
     color_format: wgpu::TextureFormat,
@@ -214,67 +227,28 @@ impl TerrainResources {
                 (0, TerrainDrapeMode::ProceduralRelief(style), None)
             }
         };
-        let mesh = create_terrain_mesh(TERRAIN_MESH_SIZE);
-        let vertex_buffer = queue.create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain mesh vertices"),
-                contents: bytemuck::cast_slice(&mesh.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            },
-        );
-        let index_buffer = queue.create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain mesh indices"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        );
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("terrain tile uniforms"),
-            size: UNIFORM_STRIDE * UNIFORM_CAPACITY,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let gpu = bindings::create_shared_gpu_resources(device, queue);
         let edge_heights = edge_heights::EdgeHeightTexture::new(device);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            // Drapes are seen at grazing angles at the horizon; anisotropy keeps their
-            // detail along the view direction while the mip levels stop the shimmer.
-            anisotropy_clamp: 16,
-            ..Default::default()
-        });
-        // A fresh texture reads as zero, which decodes to sea level with a zero unpack vector.
-        let empty_dem = Texture::new(
-            Some("empty DEM"),
-            device,
-            wgpu::TextureFormat::Rgba8Unorm,
-            1,
-            1,
-            Msaa { samples: 1 },
-            wgpu::TextureUsages::TEXTURE_BINDING,
-        );
         Self {
             pipeline,
-            sampler,
+            sampler: gpu.sampler,
             mipmaps,
-            vertex_buffer,
-            index_buffer,
-            index_count: mesh.indices.len() as u32,
-            uniform_buffer,
-            dem_textures: HashMap::new(),
-            empty_dem,
+            vertex_buffer: gpu.vertex_buffer,
+            index_buffer: gpu.index_buffer,
+            index_count: gpu.index_count,
+            uniform_buffer: gpu.uniform_buffer,
+            last_uploaded_uniforms: None,
+            replay_uniforms_scratch: Vec::new(),
+            dem_textures: FxHashMap::default(),
+            dem_frame_tick: 1,
+            empty_dem: gpu.empty_dem,
+            empty_dem_id: next_texture_id(),
             drapes: DrapeCache::default(),
             drape_view: None,
+            drape_retain_state: FxHashMap::default(),
             drape_scratches: Vec::new(),
             draws: Vec::new(),
-            bind_groups: HashMap::new(),
+            bind_groups: FxHashMap::default(),
             edge_heights,
             msaa,
             color_format,
@@ -299,6 +273,8 @@ impl TerrainResources {
                 self.drape_size = 0;
                 self.drape_scratches.clear();
                 self.drapes = DrapeCache::default();
+                self.drape_retain_state.clear();
+                self.bind_groups.clear();
             }
             TerrainDrapeMode::Draped { edge_px } => {
                 let clamped = edge_px.clamp(MIN_DRAPE_SIZE, max_dim);
@@ -306,6 +282,8 @@ impl TerrainResources {
                     self.drape_size = clamped;
                     self.drape_scratches.clear();
                     self.drapes = DrapeCache::default();
+                    self.drape_retain_state.clear();
+                    self.bind_groups.clear();
                 }
                 self.drape_mode = TerrainDrapeMode::Draped { edge_px: clamped };
                 if self.mipmaps.is_none() {
@@ -412,9 +390,9 @@ impl TerrainResources {
         self.scratch_for_size(self.drape_size)
     }
 
-    /// Writes the per-tile uniform blocks and returns how many fit.
+    /// Writes the per-tile uniform blocks when their bytes changed and returns how many fit.
     pub fn write_uniforms(
-        &self,
+        &mut self,
         queue: &crate::render::upload_queue::UploadQueue,
         uniforms: &[TerrainTileUniforms],
     ) -> usize {
@@ -427,13 +405,16 @@ impl TerrainResources {
                 "more terrain tiles than uniform blocks; distant tiles are skipped"
             );
         }
-        let mut bytes = vec![0_u8; count * UNIFORM_STRIDE as usize];
-        for (index, block) in uniforms.iter().take(count).enumerate() {
-            let start = index * UNIFORM_STRIDE as usize;
-            let raw = bytemuck::bytes_of(block);
-            bytes[start..start + raw.len()].copy_from_slice(raw);
+        if count > 0
+            && let Some(slice) = uniforms.get(..count)
+        {
+            let bytes = bytemuck::cast_slice(slice);
+            let digest = uniform_bytes_digest(bytes);
+            if self.last_uploaded_uniforms != Some(digest) {
+                queue.write_buffer(&self.uniform_buffer, 0, bytes);
+                self.last_uploaded_uniforms = Some(digest);
+            }
         }
-        queue.write_buffer(&self.uniform_buffer, 0, &bytes);
         count
     }
 
@@ -441,17 +422,18 @@ impl TerrainResources {
     pub fn set_draws(&mut self, draws: Vec<TerrainDraw>) {
         self.draws = draws;
         // A bind group keeps its textures alive; only the ones this frame draws with stay.
-        #[allow(
-            clippy::mutable_key_type,
-            reason = "wgpu hashes immutable resource identity, independent of internal synchronization"
-        )]
-        let used: HashSet<wgpu::BindGroup> = self
+        if self.bind_groups.len() <= self.draws.len()
+            && self.bind_groups.values().all(|g| Arc::strong_count(g) > 1)
+        {
+            return;
+        }
+        let used: rustc_hash::FxHashSet<usize> = self
             .draws
             .iter()
-            .map(|draw| draw.bind_group.as_ref().clone())
+            .map(|draw| Arc::as_ptr(&draw.bind_group) as usize)
             .collect();
         self.bind_groups
-            .retain(|_, group| used.contains(group.as_ref()));
+            .retain(|_, group| used.contains(&(Arc::as_ptr(group) as usize)));
     }
 
     /// Terrain draws of the current frame.
@@ -473,4 +455,26 @@ impl Drop for TerrainResources {
         self.index_buffer.destroy();
         self.uniform_buffer.destroy();
     }
+}
+
+fn uniform_bytes_digest(bytes: &[u8]) -> (u64, u64, usize) {
+    let mut h1 = 0x517c_c1b7_2722_0a95_u64;
+    let mut h2 = 0xcbf2_9ce4_8422_2325_u64;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        h1 = h1
+            .rotate_left(5)
+            .wrapping_add(word)
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+        h2 = (h2 ^ word).wrapping_mul(0x0100_0000_01b3).rotate_right(7);
+    }
+    for &byte in rem {
+        h1 = h1
+            .rotate_left(5)
+            .wrapping_add(u64::from(byte))
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+        h2 = (h2 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    (h1, h2, bytes.len())
 }

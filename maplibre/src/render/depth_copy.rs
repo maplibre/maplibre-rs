@@ -5,6 +5,8 @@
 //! depth with a stencil, in whatever format the device favours; this pass copies it into the
 //! `Depth32Float` texture the host provides, after everything has been drawn.
 
+use std::sync::Mutex;
+
 use wgpu::StoreOp;
 
 use crate::{
@@ -16,11 +18,18 @@ use crate::{
     tcs::world::World,
 };
 
+struct CachedDepthBind {
+    source: wgpu::Texture,
+    _view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 /// The pipeline that resolves the map's depth into a single-sample depth texture.
 pub struct DepthCopyPipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     samples: u32,
+    cached_bind: Mutex<Option<CachedDepthBind>>,
 }
 
 impl DepthCopyPipeline {
@@ -48,21 +57,29 @@ impl DepthCopyPipeline {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("depth copy vertex"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/depth_copy.vertex.wgsl").into()),
-        });
-        let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("depth copy fragment"),
-            source: wgpu::ShaderSource::Wgsl(
-                if multisampled {
-                    include_str!("shaders/depth_copy_multisampled.fragment.wgsl")
-                } else {
-                    include_str!("shaders/depth_copy.fragment.wgsl")
-                }
-                .into(),
-            ),
-        });
+        let vertex = crate::render::resource::shader_module::create_shader_module_from_wgsl(
+            device,
+            Some("depth copy vertex"),
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/depth_copy.vertex.wgsl"
+            )),
+        );
+        let fragment = crate::render::resource::shader_module::create_shader_module_from_wgsl(
+            device,
+            Some("depth copy fragment"),
+            if multisampled {
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/depth_copy_multisampled.fragment.wgsl"
+                ))
+            } else {
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/depth_copy.fragment.wgsl"
+                ))
+            },
+        );
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("depth copy"),
             layout: Some(&pipeline_layout),
@@ -94,7 +111,14 @@ impl DepthCopyPipeline {
             pipeline,
             layout,
             samples,
+            cached_bind: Mutex::new(None),
         }
+    }
+
+    /// Drops any cached source depth texture bind group so resized textures are released promptly.
+    pub(crate) fn clear_cached_bind(&self) {
+        let mut cached = crate::platform::lock_unpoisoned(&self.cached_bind);
+        *cached = None;
     }
     /// Resolves the rendered depth into a single-sample target.
     pub(crate) fn copy(
@@ -104,22 +128,35 @@ impl DepthCopyPipeline {
         source_texture: &wgpu::Texture,
         target: &wgpu::TextureView,
     ) {
-        // The map's depth texture carries a stencil; a depth texture binding sees one aspect.
-        let source = source_texture.create_view(&wgpu::TextureViewDescriptor {
-            aspect: wgpu::TextureAspect::DepthOnly,
-            ..Default::default()
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("depth copy"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&source),
-            }],
-        });
+        let bind_group = {
+            let mut cached = crate::platform::lock_unpoisoned(&self.cached_bind);
+            if let Some(entry) = cached.as_ref().filter(|e| e.source == *source_texture) {
+                entry.bind_group.clone()
+            } else {
+                // The map's depth texture carries a stencil; a depth texture binding sees one aspect.
+                let view = source_texture.create_view(&wgpu::TextureViewDescriptor {
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                    ..Default::default()
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("depth copy"),
+                    layout: &self.layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    }],
+                });
+                *cached = Some(CachedDepthBind {
+                    source: source_texture.clone(),
+                    _view: view,
+                    bind_group: bind_group.clone(),
+                });
+                bind_group
+            }
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             multiview_mask: None,
-            label: Some("depth_copy"),
+            label: cfg!(debug_assertions).then_some("depth_copy"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: target,

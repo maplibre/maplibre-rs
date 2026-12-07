@@ -20,7 +20,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{ops::Deref, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use crate::{
     environment::Environment,
@@ -55,6 +55,7 @@ pub(crate) mod systems;
 mod graph_runner;
 pub(crate) mod main_pass;
 pub(crate) use main_pass::{EMPTY_STENCIL_REFERENCE, STENCIL_MARK};
+pub(crate) mod pass_refs;
 pub mod shaders;
 mod translucent_pass;
 
@@ -146,6 +147,18 @@ impl StageLabel for RenderStageLabel {
     fn dyn_clone(&self) -> Box<dyn StageLabel> {
         Box::new(self.clone())
     }
+
+    fn label_name(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(match self {
+            Self::Input => "Input",
+            Self::Request => "Request",
+            Self::Prepare => "Prepare",
+            Self::Queue => "Queue",
+            Self::PhaseSort => "PhaseSort",
+            Self::Render => "Render",
+            Self::Cleanup => "Cleanup",
+        })
+    }
 }
 
 /// Frame attachments and presentation storage prepared by the render resource stage.
@@ -228,6 +241,14 @@ pub struct Renderer {
     pub shared_pipelines: Option<resource::SharedPipelines>,
 }
 
+fn default_instance_flags() -> wgpu::InstanceFlags {
+    if cfg!(debug_assertions) {
+        wgpu::InstanceFlags::from_build_config()
+    } else {
+        wgpu::InstanceFlags::empty()
+    }
+}
+
 #[deny(missing_docs)]
 impl Renderer {
     /// Requests a window-compatible adapter/device and configures the presentation surface.
@@ -244,7 +265,7 @@ impl Renderer {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu_settings.backends.unwrap_or(wgpu::Backends::all()),
             display: window.owned_display_handle(),
-            flags: Default::default(),
+            flags: default_instance_flags(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
@@ -262,9 +283,10 @@ impl Renderer {
         )
         .await?;
 
+        let backend = adapter.get_info().backend;
         let settings = settings
             .with_float_depth_if_supported(device.features())
-            .with_backend_msaa(adapter.get_info().backend);
+            .with_backend_msaa(backend);
         let mut surface = Surface::from_surface(surface, &adapter, window, &settings);
 
         let initial_size = surface.size();
@@ -276,13 +298,13 @@ impl Renderer {
         Ok(Self {
             instance,
             device: share_gpu(device),
-            queue: upload_queue::UploadQueue::with_staging(queue),
+            queue: upload_queue::UploadQueue::for_backend(queue, backend),
             adapter,
             wgpu_settings,
             settings,
             resources: RenderResources::new(surface),
             render_graph: Default::default(),
-            shared_pipelines: Some(resource::SharedPipelines::new()),
+            shared_pipelines: Some(resource::SharedPipelines::new_transient()),
         })
     }
 
@@ -306,7 +328,7 @@ impl Renderer {
     {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu_settings.backends.unwrap_or(wgpu::Backends::all()),
-            flags: Default::default(),
+            flags: default_instance_flags(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
@@ -322,21 +344,22 @@ impl Renderer {
         )
         .await?;
 
+        let backend = adapter.get_info().backend;
         let settings = settings
             .with_float_depth_if_supported(device.features())
-            .with_backend_msaa(adapter.get_info().backend);
+            .with_backend_msaa(backend);
         let surface = Surface::from_image(&device, &adapter, window, &settings);
 
         Ok(Self {
             instance,
             device: share_gpu(device),
-            queue: upload_queue::UploadQueue::with_staging(queue),
+            queue: upload_queue::UploadQueue::for_backend(queue, backend),
             adapter,
             wgpu_settings,
             settings,
             resources: RenderResources::new(surface),
             render_graph: Default::default(),
-            shared_pipelines: Some(resource::SharedPipelines::new()),
+            shared_pipelines: Some(resource::SharedPipelines::new_transient()),
         })
     }
 

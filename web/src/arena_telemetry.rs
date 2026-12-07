@@ -134,7 +134,7 @@ impl MapController {
                 if last_rev != Some(rev) {
                     last_rev = Some(rev);
                     if let Ok(value) = write_js(&CameraState::of(context)) {
-                        let _ = callback.call1(&JsValue::NULL, &value);
+                        drop(callback.call1(&JsValue::NULL, &value));
                     }
                 }
                 None
@@ -161,15 +161,15 @@ impl MapController {
                 let stats = context.last_frame_stats();
                 if stats.frame != 0 && stats.frame != last_frame {
                     last_frame = stats.frame;
-                    let has_arrivals =
-                        AsyncProcedureCall::<WHATWGOffscreenKernelEnvironment>::has_arrivals(
-                            map.kernel().apc(),
-                        );
+                    let has_arrivals = AsyncProcedureCall::<WHATWGOffscreenKernelEnvironment>::has_pending_arrivals(
+                        map.kernel().apc(),
+                    );
                     let reasons = context.redraw_reasons();
                     let loaded = !reasons.loading
                         && !reasons.awaiting_images
                         && !reasons.camera_moved
-                        && !has_arrivals;
+                        && !has_arrivals
+                        && !context.has_scheduled_retries();
                     let (passes, set_vertex_buffers, write_buffer_calls, write_buffer_bytes) =
                         last_gpu_api_stats();
                     let payload = ArenaFrameTelemetry {
@@ -186,7 +186,10 @@ impl MapController {
                         drape_redraws: stats.drape_redraws,
                         prefetch_drapes: stats.prefetch_drapes,
                         loaded,
-                        settled: !reasons.any() && !has_arrivals,
+                        settled: !reasons.any()
+                            && !has_arrivals
+                            && !context.has_pending_drapes()
+                            && !context.has_scheduled_retries(),
                         wasm_memory_bytes: wasm_linear_memory_bytes(),
                         gpu_memory_bytes: live_gpu_buffer_bytes(),
                         pending_requests: u32::try_from(
@@ -214,7 +217,7 @@ impl MapController {
                             .collect(),
                     };
                     if let Ok(value) = write_js(&payload) {
-                        let _ = callback.call1(&JsValue::NULL, &value);
+                        drop(callback.call1(&JsValue::NULL, &value));
                     }
                 }
                 None
@@ -230,7 +233,7 @@ impl MapController {
         let reply = with_controller_handle!(&self.handle, |handle| {
             handle.until(|map| {
                 let has_arrivals =
-                    AsyncProcedureCall::<WHATWGOffscreenKernelEnvironment>::has_arrivals(
+                    AsyncProcedureCall::<WHATWGOffscreenKernelEnvironment>::has_pending_arrivals(
                         map.kernel().apc(),
                     );
                 let context = map.context().ok()?;
@@ -241,6 +244,7 @@ impl MapController {
                     && !reasons.awaiting_images
                     && !reasons.camera_moved
                     && !has_arrivals
+                    && !context.has_scheduled_retries()
                 {
                     Some(CameraState::of(context))
                 } else {
@@ -261,12 +265,17 @@ impl MapController {
         let reply = with_controller_handle!(&self.handle, |handle| {
             handle.until(|map| {
                 let has_arrivals =
-                    AsyncProcedureCall::<WHATWGOffscreenKernelEnvironment>::has_arrivals(
+                    AsyncProcedureCall::<WHATWGOffscreenKernelEnvironment>::has_pending_arrivals(
                         map.kernel().apc(),
                     );
                 let context = map.context().ok()?;
                 let stats = context.last_frame_stats();
-                if stats.frame > 0 && !context.needs_redraw() && !has_arrivals {
+                if stats.frame > 0
+                    && !context.needs_redraw()
+                    && !context.has_pending_drapes()
+                    && !context.has_scheduled_retries()
+                    && !has_arrivals
+                {
                     Some(CameraState::of(context))
                 } else {
                     None

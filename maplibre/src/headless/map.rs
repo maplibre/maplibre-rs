@@ -115,10 +115,10 @@ impl HeadlessMap {
                 .build(&mut schedule, kernel.clone(), &mut world, &mut renderer)
                 .map_err(MapError::Plugin)?;
         }
-        let _ = schedule.add_system_to_stage(
+        drop(schedule.add_system_to_stage(
             crate::render::RenderStageLabel::Input,
             crate::context::style_transition_system,
-        );
+        ));
 
         Ok(Self {
             kernel,
@@ -300,6 +300,11 @@ impl HeadlessMap {
             .get::<crate::render::tracked_pass::RenderStats>()
             .map(crate::render::tracked_pass::RenderStats::take)
             .unwrap_or_default()
+    }
+
+    /// Configures symbol collision cadence and fade duration for subsequent frames.
+    pub fn set_placement_config(&mut self, config: crate::sdf::PlacementConfig) {
+        self.map_context.set_placement_config(config);
     }
 
     /// Whether terrain tiles hang skirts below their edges, as GL JS `terrainSkirtLength`.

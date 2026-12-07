@@ -11,8 +11,14 @@ impl Shader for FillPatternShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
             source: concat!(
-                include_str!("projection.vertex.wgsl"),
-                include_str!("fill_pattern.vertex.wgsl")
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/projection.vertex.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/fill_pattern.vertex.wgsl"
+                ))
             ),
             ..FillShader {
                 format: self.format,
@@ -23,7 +29,10 @@ impl Shader for FillPatternShader {
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("fill_pattern.fragment.wgsl"),
+            source: include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/fill_pattern.fragment.wgsl"
+            )),
             ..FillShader {
                 format: self.format,
             }
@@ -38,12 +47,48 @@ pub struct FillShader {
     pub format: wgpu::TextureFormat,
 }
 
+impl FillShader {
+    /// Returns either the globe-aware vertex descriptor or the lean flat-Mercator variant.
+    pub fn describe_vertex_for_globe(&self, globe: bool) -> VertexState {
+        if globe {
+            self.describe_vertex()
+        } else {
+            VertexState {
+                source: include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/fill_flat.vertex.wgsl"
+                )),
+                ..self.describe_vertex()
+            }
+        }
+    }
+
+    /// Returns the opaque fragment state (`blend: None`) for fills whose alpha is `1.0`, enabling
+    /// Apple Silicon TBDR hardware hidden-surface removal.
+    pub fn describe_fragment_opaque(&self) -> FragmentState {
+        FragmentState {
+            targets: vec![Some(wgpu::ColorTargetState {
+                format: self.format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            ..self.describe_fragment()
+        }
+    }
+}
+
 impl Shader for FillShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
             source: concat!(
-                include_str!("projection.vertex.wgsl"),
-                include_str!("fill.vertex.wgsl")
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/projection.vertex.wgsl"
+                )),
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/wgsl/render/shaders/fill.vertex.wgsl"
+                ))
             ),
             entry_point: "main",
             buffers: vec![
@@ -64,7 +109,7 @@ impl Shader for FillShader {
                 ShaderTileMetadata::basic_layout(),
                 // layer metadata
                 VertexBufferLayout {
-                    array_stride: 0,
+                    array_stride: std::mem::size_of::<super::ShaderLayerMetadata>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: vec![
                         attribute(0, wgpu::VertexFormat::Float32, 10),
@@ -87,7 +132,10 @@ impl Shader for FillShader {
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("fill.fragment.wgsl"),
+            source: include_str!(concat!(
+                env!("OUT_DIR"),
+                "/wgsl/render/shaders/fill.fragment.wgsl"
+            )),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,

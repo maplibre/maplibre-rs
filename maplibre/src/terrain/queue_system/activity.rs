@@ -70,6 +70,10 @@ impl PendingDrapes {
         self.0.get(&view).copied().unwrap_or(0)
     }
 
+    pub(crate) fn any_pending(&self) -> bool {
+        self.0.values().any(|&count| count > 0)
+    }
+
     #[cfg(feature = "headless")]
     pub(crate) fn forget(&mut self, view: Option<ViewSlotId>) {
         self.0.remove(&view);
@@ -102,16 +106,19 @@ pub(super) fn record(world: &mut World, frame: &FrameDrapes<'_>) {
         .resources
         .get::<CurrentViewSlot>()
         .and_then(|slot| slot.0);
-    let cost = world
-        .resources
-        .get::<crate::terrain::drape_timing::DrapeCost>()
-        .copied()
-        .unwrap_or_default();
     world
         .resources
         .get_or_init_mut::<PendingDrapes>()
         .0
         .insert(view, frame.pending());
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
+    let cost = world
+        .resources
+        .get::<crate::terrain::drape_timing::DrapeCost>()
+        .copied()
+        .unwrap_or_default();
     let activity = world.resources.get_or_init_mut::<DrapeActivity>();
     let window = activity.views.entry(view).or_default();
     window.count(frame);
@@ -155,11 +162,20 @@ impl Window {
         self.frames += 1;
         self.targets += frame.specs.len();
         self.budget += frame.budget.0;
-        let targets: Vec<WorldTileCoords> = frame.specs.iter().map(|spec| spec.coords).collect();
+        let targets_changed = self.last_targets.len() != frame.specs.len()
+            || self
+                .last_targets
+                .iter()
+                .zip(frame.specs)
+                .any(|(prev, spec)| *prev != spec.coords);
         if self.frames > 1 || !self.last_targets.is_empty() {
-            self.target_set_changes += u32::from(targets != self.last_targets);
+            self.target_set_changes += u32::from(targets_changed);
         }
-        self.last_targets = targets;
+        if targets_changed {
+            self.last_targets.clear();
+            self.last_targets
+                .extend(frame.specs.iter().map(|spec| spec.coords));
+        }
         let paint_zoom = frame.paint_zoom.to_bits();
         self.paint_zoom_changes +=
             u32::from(self.last_paint_zoom.is_some_and(|last| last != paint_zoom));

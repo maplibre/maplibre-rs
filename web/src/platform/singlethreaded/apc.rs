@@ -22,7 +22,7 @@ use maplibre::{
 use wasm_bindgen::JsValue;
 
 #[cfg(any(test, feature = "renderer"))]
-pub use self::raw_queue::PassingReceiveIter;
+pub use self::raw_decode::PassingReceiveIter;
 pub use self::tag::WebMessageTag;
 #[cfg(test)]
 pub(crate) use self::wire::{encode_call_finished, prepare_message};
@@ -48,6 +48,8 @@ pub struct Received {
     pub(crate) queued: Vec<QueuedMessage>,
     /// Attempts whose calls a worker stopped running.
     pub(crate) finished: Vec<u64>,
+    /// Attempts cancelled on the main thread so late worker replies can be dropped before copying.
+    pub(crate) cancelled: rustc_hash::FxHashSet<u64>,
     /// Main-thread redraw waker invoked when results transition from empty to non-empty.
     pub(crate) waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -61,7 +63,10 @@ pub struct PassingAsyncProcedureCall {
     listeners: Vec<recycle::WorkerMessageClosure>,
 
     buffer: RefCell<Vec<QueuedMessage>>,
+    scratch: RefCell<scratch::ReceiveScratch>,
+    outgoing: RefCell<outgoing::OutgoingCallBatches>,
     batch_open: Cell<bool>,
+    boot_unthrottled: Cell<bool>,
 
     received: Rc<ReceivedType>,
 
@@ -88,24 +93,29 @@ impl PassingAsyncProcedureCall {
             workers,
             listeners,
             buffer: RefCell::new(Vec::default()),
+            scratch: RefCell::default(),
+            outgoing: RefCell::default(),
             batch_open: Cell::new(true),
+            boot_unthrottled: Cell::new(true),
             received,
             assignments: RefCell::default(),
             styles: RefCell::default(),
         })
     }
 
+    fn flush_calls_inner(&self) {
+        let mut assignments = self.assignments.borrow_mut();
+        self.outgoing
+            .borrow_mut()
+            .flush(&self.workers, &mut assignments);
+    }
+
     fn post_style_to_workers(&self, revision: u64, style: &str) -> Result<(), WebError> {
-        let message = worker_message(
-            "style",
-            &[
-                ("revision", &JsValue::from(revision)),
-                ("style", &JsValue::from(style)),
-            ],
-        )?;
-        self.workers
-            .iter()
-            .try_for_each(|worker| worker.post_message(&message).map_err(WebError::from))
+        for (idx, worker) in self.workers.iter().enumerate() {
+            post::post_st_style(worker.as_js_value(), revision, style, idx == 0)
+                .map_err(WebError::from)?;
+        }
+        Ok(())
     }
 
     fn dispatch_tagged(&self, tag: ProcedureTag, input: Input) -> Result<(), CallError> {
@@ -118,23 +128,10 @@ impl PassingAsyncProcedureCall {
             .styles
             .borrow_mut()
             .revision(&input.style, |revision, style| {
+                self.flush_calls_inner();
                 self.post_style_to_workers(revision, style)
             })
             .map_err(|error| CallError::Serialize(Box::new(error)))?;
-        let input = serde_json::to_string(&input).map_err(|e| CallError::Serialize(Box::new(e)))?;
-
-        // The worker reads the attempt without decoding the input, so a cancel can overtake
-        // a call that waits for the worker to start.
-        let message = worker_message(
-            "call",
-            &[
-                ("procedure_tag", &JsValue::from(tag.as_u8())),
-                ("attempt", &JsValue::from(attempt)),
-                ("style_revision", &JsValue::from(style_revision)),
-                ("input", &JsValue::from(input)),
-            ],
-        )
-        .map_err(|error| CallError::Serialize(Box::new(error)))?;
 
         if let Ok(mut received) = self.received.try_borrow_mut() {
             let mut assignments = self.assignments.borrow_mut();
@@ -151,28 +148,98 @@ impl PassingAsyncProcedureCall {
             .get(index)
             .ok_or(CallError::Schedule(ScheduleError::NoWorkers))?;
 
-        worker.post_message(&message).map_err(|error| {
-            CallError::Schedule(ScheduleError::Scheduling(Box::new(WebError::from(error))))
-        })?;
+        if input.only_sources.is_some() {
+            let serialized =
+                serde_json::to_string(&input).map_err(|e| CallError::Serialize(Box::new(e)))?;
+            let message = recycle::worker_message(
+                "call",
+                &[
+                    ("procedure_tag", &JsValue::from(tag.as_u8())),
+                    ("attempt", &JsValue::from(attempt)),
+                    ("style_revision", &JsValue::from(style_revision)),
+                    ("input", &JsValue::from(serialized)),
+                ],
+            )
+            .map_err(|error| CallError::Serialize(Box::new(error)))?;
+            worker.post_message(&message).map_err(|error| {
+                CallError::Schedule(ScheduleError::Scheduling(Box::new(WebError::from(error))))
+            })?;
+        } else {
+            let meta = (tag.as_u8() as u32)
+                | ((u8::from(input.coords.z) as u32) << 8)
+                | ((input.overscaled_zoom as u32) << 16)
+                | (u32::from(input.refetch) << 24);
+            self.outgoing.borrow_mut().push(
+                index,
+                self.workers.len(),
+                outgoing::PackedTileCall {
+                    attempt,
+                    style_revision,
+                    x: input.coords.x,
+                    y: input.coords.y,
+                    meta,
+                    pixel_ratio: input.pixel_ratio,
+                },
+            );
+        }
         self.assignments.borrow_mut().assign(attempt, index);
         Ok(())
     }
 }
 
-/// Builds a worker message `{ type: kind, <key>: value, ... }`.
 #[cfg(any(test, feature = "renderer"))]
-pub(super) fn worker_message(
-    kind: &str,
-    fields: &[(&str, &JsValue)],
-) -> Result<js_sys::Object, WebError> {
-    let entries = js_sys::Array::of1(&js_sys::Array::of2(
-        &JsValue::from("type"),
-        &JsValue::from(kind),
-    ));
-    for (key, value) in fields {
-        entries.push(&js_sys::Array::of2(&JsValue::from(*key), value));
+impl PassingAsyncProcedureCall {
+    fn has_queued_or_buffered(&self) -> bool {
+        self.buffer.try_borrow().is_ok_and(|b| !b.is_empty())
+            || self
+                .received
+                .try_borrow()
+                .is_ok_and(|r| !r.messages.is_empty() || !r.queued.is_empty())
     }
-    js_sys::Object::from_entries(&entries).map_err(WebError::from)
+
+    fn drain_finished(&self, received: &mut Received) {
+        if !received.finished.is_empty() {
+            let mut assignments = self.assignments.borrow_mut();
+            for attempt in received.finished.drain(..) {
+                assignments.finished(attempt);
+            }
+        }
+    }
+
+    fn admit_throttled_queued<F: FnMut(&Message) -> bool>(
+        &self,
+        received: &mut Received,
+        buffer: &mut Vec<QueuedMessage>,
+        ret: &mut Vec<QueuedMessage>,
+        filter: &mut F,
+    ) {
+        let mut scratch = self.scratch.borrow_mut();
+        let scratch = &mut *scratch;
+        scratch.budget.reset_from_buffer(buffer);
+        scratch.attempt_totals.clear();
+        for item in &received.queued {
+            if let Some(id) = item.attempt() {
+                let entry = scratch.attempt_totals.entry(id).or_insert(0);
+                *entry = entry.saturating_add(item.raw_byte_len());
+            }
+        }
+        scratch.deferred.clear();
+        for item in received.queued.drain(..) {
+            if !scratch.budget.try_admit(&item, &scratch.attempt_totals) {
+                scratch.deferred.push(item);
+                continue;
+            }
+            if item.matches(filter) {
+                ret.push(item);
+            } else {
+                buffer.push(item);
+            }
+        }
+        if !scratch.deferred.is_empty() {
+            self.batch_open.set(false);
+        }
+        std::mem::swap(&mut received.queued, &mut scratch.deferred);
+    }
 }
 
 #[cfg(any(test, feature = "renderer"))]
@@ -181,23 +248,28 @@ impl<K: OffscreenKernel> AsyncProcedureCall<K> for PassingAsyncProcedureCall {
     type ReceiveIterator<F: FnMut(&Message) -> bool> = PassingReceiveIter;
 
     fn receive<F: FnMut(&Message) -> bool>(&self, mut filter: F) -> Self::ReceiveIterator<F> {
-        const MAX_RAW_BYTES_PER_BATCH: usize = 4 * 1024 * 1024;
         let mut buffer = self.buffer.borrow_mut();
-        let mut admitted_bytes: usize = buffer.iter().map(QueuedMessage::raw_byte_len).sum();
-        let mut admitted_attempts: std::collections::HashSet<u64> =
-            buffer.iter().filter_map(QueuedMessage::attempt).collect();
+        if buffer.is_empty() {
+            let Ok(mut received) = self.received.try_borrow_mut() else {
+                return PassingReceiveIter::new(Vec::new(), None);
+            };
+            self.drain_finished(&mut received);
+            if received.messages.is_empty()
+                && (received.queued.is_empty() || !self.batch_open.get())
+            {
+                return PassingReceiveIter::new(Vec::new(), None);
+            }
+        }
         // Partial and final tile completions must retain the worker's delivery order.
         let mut ret: Vec<QueuedMessage> = buffer
             .extract_if(.., |item| item.matches(&mut filter))
             .collect();
 
+        let weak = Some(Rc::downgrade(&self.received));
         let Ok(mut received) = self.received.try_borrow_mut() else {
-            return PassingReceiveIter::new(ret);
+            return PassingReceiveIter::new(ret, weak);
         };
-        let mut assignments = self.assignments.borrow_mut();
-        for attempt in received.finished.drain(..) {
-            assignments.finished(attempt);
-        }
+        self.drain_finished(&mut received);
         for message in received.messages.drain(..) {
             if filter(&message) {
                 ret.push(QueuedMessage::Decoded(message));
@@ -205,50 +277,24 @@ impl<K: OffscreenKernel> AsyncProcedureCall<K> for PassingAsyncProcedureCall {
                 buffer.push(QueuedMessage::Decoded(message));
             }
         }
-        if !self.batch_open.get() {
-            return PassingReceiveIter::new(ret);
+        if received.queued.is_empty() {
+            return PassingReceiveIter::new(ret, weak);
         }
-        let mut attempt_totals: std::collections::HashMap<u64, usize> =
-            std::collections::HashMap::new();
-        for item in &received.queued {
-            if let Some(id) = item.attempt() {
-                let entry = attempt_totals.entry(id).or_insert(0);
-                *entry = entry.saturating_add(item.raw_byte_len());
-            }
-        }
-        let mut deferred = Vec::new();
-        for item in received.queued.drain(..) {
-            let attempt = item.attempt();
-            let admit = match attempt {
-                None => admitted_bytes < MAX_RAW_BYTES_PER_BATCH || admitted_attempts.is_empty(),
-                Some(id) => {
-                    admitted_attempts.contains(&id)
-                        || admitted_attempts.is_empty()
-                        || admitted_bytes
-                            .saturating_add(attempt_totals.get(&id).copied().unwrap_or(0))
-                            <= MAX_RAW_BYTES_PER_BATCH
+        if self.batch_open.get() {
+            if self.boot_unthrottled.get() {
+                if self.scratch.borrow_mut().admit_boot_queued(
+                    &mut received.queued,
+                    &mut buffer,
+                    &mut ret,
+                    &mut filter,
+                ) {
+                    self.batch_open.set(false);
                 }
-            };
-            if !admit {
-                deferred.push(item);
-                continue;
-            }
-            if let Some(id) = attempt {
-                admitted_attempts.insert(id);
-            }
-            admitted_bytes = admitted_bytes.saturating_add(item.raw_byte_len());
-            if item.matches(&mut filter) {
-                ret.push(item);
             } else {
-                buffer.push(item);
+                self.admit_throttled_queued(&mut received, &mut buffer, &mut ret, &mut filter);
             }
         }
-        if !deferred.is_empty() {
-            self.batch_open.set(false);
-        }
-        received.queued = deferred;
-
-        PassingReceiveIter::new(ret)
+        PassingReceiveIter::new(ret, weak)
     }
 
     fn call(
@@ -270,6 +316,10 @@ impl<K: OffscreenKernel> AsyncProcedureCall<K> for PassingAsyncProcedureCall {
         self.dispatch_tagged(tag, input)
     }
 
+    fn flush_calls(&self) {
+        self.flush_calls_inner();
+    }
+
     fn supports_prewarm(&self) -> bool {
         true
     }
@@ -282,22 +332,85 @@ impl<K: OffscreenKernel> AsyncProcedureCall<K> for PassingAsyncProcedureCall {
         let Some(index) = self.assignments.borrow_mut().cancel(attempt) else {
             return;
         };
+        if self.outgoing.borrow_mut().remove_pending(index, attempt) {
+            return;
+        }
+        if let Ok(mut received) = self.received.try_borrow_mut() {
+            if received.cancelled.len() > 2048 {
+                received.cancelled.clear();
+            }
+            received.cancelled.insert(attempt);
+        }
         let Some(worker) = self.workers.get(index) else {
             return;
         };
-        let posted = worker_message("cancel", &[("attempt", &JsValue::from(attempt))])
-            .and_then(|message| worker.post_message(&message).map_err(WebError::from));
-        if let Err(error) = posted {
+        if let Err(error) =
+            post::post_st_cancel(worker.as_js_value(), attempt).map_err(WebError::from)
+        {
             // The call finishes and the map ignores its result.
             tracing::warn!(attempt, %error, "cancelling a worker call failed");
         }
     }
 
+    fn cancel_batch(&self, attempts: &[u64]) {
+        if attempts.is_empty() || self.workers.is_empty() {
+            return;
+        }
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.cancel_buckets.len() < self.workers.len() {
+            scratch
+                .cancel_buckets
+                .resize_with(self.workers.len(), Vec::new);
+        }
+        for bucket in &mut scratch.cancel_buckets {
+            bucket.clear();
+        }
+        {
+            let mut outgoing = self.outgoing.borrow_mut();
+            let mut assignments = self.assignments.borrow_mut();
+            let mut received = self.received.try_borrow_mut().ok();
+            for &attempt in attempts {
+                if let Some(index) = assignments.cancel(attempt) {
+                    if outgoing.remove_pending(index, attempt) {
+                        continue;
+                    }
+                    if let Some(ref mut rec) = received {
+                        if rec.cancelled.len() > 2048 {
+                            rec.cancelled.clear();
+                        }
+                        rec.cancelled.insert(attempt);
+                    }
+                    if let Some(bucket) = scratch.cancel_buckets.get_mut(index) {
+                        bucket.push(attempt);
+                    }
+                }
+            }
+        }
+        for (index, bucket) in scratch.cancel_buckets.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let Some(worker) = self.workers.get(index) else {
+                continue;
+            };
+            let res = if let [only] = bucket.as_slice() {
+                post::post_st_cancel(worker.as_js_value(), *only)
+            } else {
+                post::post_st_cancel_batch(worker.as_js_value(), bucket.as_slice())
+            };
+            if let Err(error) = res.map_err(WebError::from) {
+                tracing::warn!(count = bucket.len(), %error, "batch-cancelling worker calls failed");
+            }
+        }
+    }
+
     fn has_arrivals(&self) -> bool {
         self.batch_open.set(true);
-        self.received
-            .try_borrow()
-            .is_ok_and(|received| !received.messages.is_empty() || !received.queued.is_empty())
+        self.has_queued_or_buffered()
+    }
+
+    fn has_pending_arrivals(&self) -> bool {
+        self.has_queued_or_buffered()
     }
 
     fn supports_waker(&self) -> bool {
@@ -314,17 +427,35 @@ impl<K: OffscreenKernel> AsyncProcedureCall<K> for PassingAsyncProcedureCall {
         if self.workers.is_empty() {
             return;
         }
+        self.flush_calls_inner();
         if let Err(error) = self.styles.borrow_mut().warm(style, |revision, json| {
             self.post_style_to_workers(revision, json)
         }) {
             tracing::warn!(%error, "pre-warming worker style failed");
         }
     }
+
+    fn in_flight_calls(&self) -> usize {
+        let Ok(mut assignments) = self.assignments.try_borrow_mut() else {
+            return 1;
+        };
+        if let Ok(mut received) = self.received.try_borrow_mut() {
+            for attempt in received.finished.drain(..) {
+                assignments.finished(attempt);
+            }
+        }
+        assignments.len()
+    }
+
+    fn set_boot_unthrottled(&self, unthrottled: bool) {
+        self.boot_unthrottled.set(unthrottled);
+    }
 }
 
 #[cfg(any(test, feature = "renderer"))]
 impl Drop for PassingAsyncProcedureCall {
     fn drop(&mut self) {
+        self.outgoing.get_mut().clear();
         let mut busy = vec![false; self.workers.len()];
         for (_, idx) in self.assignments.get_mut().drain() {
             if let Some(slot) = busy.get_mut(idx) {
@@ -339,17 +470,27 @@ impl Drop for PassingAsyncProcedureCall {
             received.messages.clear();
             received.queued.clear();
             received.finished.clear();
+            received.cancelled.clear();
             received.waker = None;
         }
+        crate::platform::singlethreaded::transferables::clear_symbol_atlas_cache();
     }
 }
 
 #[cfg(any(test, feature = "renderer"))]
 mod assignments;
 #[cfg(any(test, feature = "renderer"))]
+mod outgoing;
+#[cfg(any(test, feature = "renderer"))]
+mod post;
+#[cfg(any(test, feature = "renderer"))]
+mod raw_decode;
+#[cfg(any(test, feature = "renderer"))]
 mod raw_queue;
 #[cfg(any(test, feature = "renderer"))]
 mod recycle;
+#[cfg(any(test, feature = "renderer"))]
+mod scratch;
 #[cfg(any(test, feature = "renderer"))]
 mod style_revisions;
 pub mod tag;

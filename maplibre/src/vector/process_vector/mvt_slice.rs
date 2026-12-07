@@ -5,104 +5,24 @@ use std::sync::Arc;
 use geozero::{
     error::Result as GeoResult,
     mvt::{process_geom, tile, Message, MvtError},
-    ColumnValue, FeatureProcessor, GeozeroGeometry, ProcessorSink,
+    ColumnValue, FeatureProcessor, ProcessorSink,
 };
-use rustc_hash::FxHashMap;
 
-use super::feature_properties;
+mod props;
+pub(crate) use props::fill_feature_properties;
+pub(super) use props::{decode_layer_properties, decode_layer_properties_bounded};
+
 use crate::{
     style::{
-        expression::{empty_feature_properties, FeatureProperties, Value},
+        expression::FeatureProperties,
         filter::{FeatureContext, Filter, GeometryType},
     },
     vector::tessellation::feature_paint::FeatureStateSyncContext,
 };
 
-/// Pre-decodes every feature's typed properties in `layer` once into `Arc<FeatureProperties>`
-/// (including active `feature-state` entries), memoizing identical MVT tag slices so repeated
-/// attribute combinations share a single heap map. Returns `None` if any feature's tag table is
-/// malformed so callers can fall back to `geozero::mvt::process` error reporting.
-pub(super) fn decode_layer_properties(
-    layer: &tile::Layer,
-    state_ctx: Option<&FeatureStateSyncContext>,
-) -> Option<Vec<Arc<FeatureProperties>>> {
-    let mut out = Vec::with_capacity(layer.features.len());
-    if let Some(ctx) = state_ctx {
-        for feature in &layer.features {
-            if !tags_are_valid(layer, &feature.tags) {
-                return None;
-            }
-            let mut properties = feature_properties(layer, feature);
-            crate::style::feature_state::sync_properties_feature_state(
-                &mut properties,
-                feature.id,
-                ctx.promote_property.as_deref(),
-                ctx.source_state.as_deref(),
-                ctx.source_layer.as_deref(),
-            );
-            if properties.is_empty() {
-                out.push(Arc::clone(empty_feature_properties()));
-            } else {
-                out.push(Arc::new(properties));
-            }
-        }
-        return Some(out);
-    }
-
-    let empty = empty_feature_properties();
-    let mut memo: FxHashMap<&[u32], Arc<FeatureProperties>> = FxHashMap::default();
-    for feature in &layer.features {
-        if feature.tags.is_empty() {
-            out.push(Arc::clone(empty));
-            continue;
-        }
-        if let Some(existing) = memo.get(feature.tags.as_slice()) {
-            out.push(Arc::clone(existing));
-            continue;
-        }
-        if !tags_are_valid(layer, &feature.tags) {
-            return None;
-        }
-        let properties = feature_properties(layer, feature);
-        let arc = if properties.is_empty() {
-            Arc::clone(empty)
-        } else {
-            Arc::new(properties)
-        };
-        memo.insert(feature.tags.as_slice(), Arc::clone(&arc));
-        out.push(arc);
-    }
-    Some(out)
-}
-
-fn tags_are_valid(layer: &tile::Layer, tags: &[u32]) -> bool {
-    let (pairs, remainder) = tags.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return false;
-    }
-    for &[key_idx, val_idx] in pairs {
-        if layer.keys.get(key_idx as usize).is_none() {
-            return false;
-        }
-        let Some(val) = layer.values.get(val_idx as usize) else {
-            return false;
-        };
-        let has_val = val.string_value.is_some()
-            || val.float_value.is_some()
-            || val.double_value.is_some()
-            || val.int_value.is_some()
-            || val.uint_value.is_some()
-            || val.sint_value.is_some()
-            || val.bool_value.is_some();
-        if !has_val {
-            return false;
-        }
-    }
-    true
-}
-
 /// Evaluates `filter` against `layer.features` without cloning or mutating `layer`, reusing
-/// `shared_props` when available and returning matching feature indices in layer order.
+/// `shared_props` when available (or one scratch map otherwise) and returning matching feature
+/// indices in layer order.
 pub(super) fn select_filtered_features(
     layer: &tile::Layer,
     filter: &Filter,
@@ -111,29 +31,33 @@ pub(super) fn select_filtered_features(
     shared_props: Option<&[Arc<FeatureProperties>]>,
 ) -> Vec<usize> {
     let mut selected = Vec::new();
+    let mut scratch = FeatureProperties::default();
     for (index, feature) in layer.features.iter().enumerate() {
-        let owned;
         let props_ref: &FeatureProperties =
             if let Some(shared) = shared_props.and_then(|all| all.get(index)) {
                 shared.as_ref()
             } else {
-                let mut properties = feature_properties(layer, feature);
+                fill_feature_properties(layer, feature, &mut scratch);
                 if let Some(ctx) = state_ctx {
                     crate::style::feature_state::sync_properties_feature_state(
-                        &mut properties,
+                        &mut scratch,
                         feature.id,
                         ctx.promote_property.as_deref(),
                         ctx.source_state.as_deref(),
                         ctx.source_layer.as_deref(),
                     );
                 }
-                owned = properties;
-                &owned
+                &scratch
             };
+        let id = crate::query::resolve_effective_expr_id(
+            feature.id,
+            props_ref,
+            state_ctx.and_then(|c| c.promote_property.as_deref()),
+        );
         if filter.evaluate(&FeatureContext {
             properties: props_ref,
             geometry_type: GeometryType::from_mvt(feature.r#type.unwrap_or_default()),
-            id: feature.id.map(|id| Value::Number(id as f64)),
+            id,
             zoom,
         }) {
             selected.push(index);
@@ -184,13 +108,24 @@ pub(super) fn process_mvt_slice(
     processor: &mut impl FeatureProcessor,
 ) -> GeoResult<()> {
     match (selected, skip_properties) {
-        (None, false) => geozero::mvt::process(layer, processor),
+        (None, false) => {
+            processor.dataset_begin(Some(&layer.name))?;
+            for (out_idx, feature) in layer.features.iter().enumerate() {
+                processor.feature_begin(out_idx as u64)?;
+                process_feature_properties(layer, feature, processor)?;
+                processor.geometry_begin()?;
+                process_geom_safe(feature, processor)?;
+                processor.geometry_end()?;
+                processor.feature_end(out_idx as u64)?;
+            }
+            processor.dataset_end()
+        }
         (None, true) => {
             processor.dataset_begin(Some(&layer.name))?;
             for (out_idx, feature) in layer.features.iter().enumerate() {
                 processor.feature_begin(out_idx as u64)?;
                 processor.geometry_begin()?;
-                process_geom(feature, processor)?;
+                process_geom_safe(feature, processor)?;
                 processor.geometry_end()?;
                 processor.feature_end(out_idx as u64)?;
             }
@@ -207,7 +142,7 @@ pub(super) fn process_mvt_slice(
                     process_feature_properties(layer, feature, processor)?;
                 }
                 processor.geometry_begin()?;
-                process_geom(feature, processor)?;
+                process_geom_safe(feature, processor)?;
                 processor.geometry_end()?;
                 processor.feature_end(out_idx as u64)?;
             }
@@ -256,6 +191,68 @@ pub(super) fn process_feature_properties(
     processor.properties_end()
 }
 
+/// Pre-validates an MVT 2.1 command stream so `geozero-0.15`'s unchecked `geom[3]` / `split_at`
+/// calls cannot panic on malformed or truncated tiles.
+pub(super) fn has_valid_mvt_geometry(feature: &tile::Feature) -> bool {
+    let mut geom: &[u32] = &feature.geometry;
+    if geom.is_empty() {
+        return false;
+    }
+    match feature.r#type {
+        Some(1) => {
+            let Some(&cmd) = geom.first() else {
+                return false;
+            };
+            let count = (cmd >> 3) as usize;
+            (cmd & 0x7) == 1
+                && count > 0
+                && count.checked_mul(2).and_then(|n| n.checked_add(1)) == Some(geom.len())
+        }
+        Some(kind @ (2 | 3)) => {
+            let extra = if kind == 3 { 5 } else { 4 };
+            while !geom.is_empty() {
+                if geom.len() < extra
+                    || geom.first().copied() != Some(1 | (1 << 3))
+                    || geom.get(3).is_none_or(|&w| (w & 0x7) != 2)
+                {
+                    return false;
+                }
+                let Some(&line_cmd) = geom.get(3) else {
+                    return false;
+                };
+                let count = (line_cmd >> 3) as usize;
+                let Some(slice_size) = count.checked_mul(2).and_then(|n| n.checked_add(extra))
+                else {
+                    return false;
+                };
+                if count == 0
+                    || slice_size > geom.len()
+                    || (kind == 3 && geom.get(slice_size - 1).is_none_or(|&w| (w & 0x7) != 7))
+                {
+                    return false;
+                }
+                let Some(rest) = geom.get(slice_size..) else {
+                    return false;
+                };
+                geom = rest;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Decodes `feature`'s MVT geometry via `geozero` after bounds-checking its command stream.
+pub(super) fn process_geom_safe(
+    feature: &tile::Feature,
+    processor: &mut impl geozero::GeomProcessor,
+) -> GeoResult<()> {
+    if !has_valid_mvt_geometry(feature) {
+        return Err(MvtError::GeometryFormat.into());
+    }
+    process_geom(feature, processor)
+}
+
 /// Filters `selected` (or `0..layer.features.len()`) down to features whose geometry decodes
 /// cleanly, returning `(readable_indices, dropped_count)`.
 pub(super) fn retain_readable_indices(
@@ -270,7 +267,7 @@ pub(super) fn retain_readable_indices(
                 if layer
                     .features
                     .get(idx)
-                    .is_some_and(|feature| feature.process_geom(&mut ProcessorSink).is_ok())
+                    .is_some_and(|feature| process_geom_safe(feature, &mut ProcessorSink).is_ok())
                 {
                     readable.push(idx);
                 }
@@ -278,7 +275,7 @@ pub(super) fn retain_readable_indices(
         }
         None => {
             for (idx, feature) in layer.features.iter().enumerate() {
-                if feature.process_geom(&mut ProcessorSink).is_ok() {
+                if process_geom_safe(feature, &mut ProcessorSink).is_ok() {
                     readable.push(idx);
                 }
             }
@@ -301,18 +298,20 @@ pub(super) fn layer_header(layer: &tile::Layer) -> tile::Layer {
 
 /// Decodes raw MVT bytes on demand into tile-local [`crate::io::geometry_index::IndexedGeometry`]
 /// entries for point and box feature queries.
+#[cfg(all(test, feature = "mlt"))]
 pub(crate) fn index_mvt_bytes(
     mvt_bytes: &[u8],
     promote_id: Option<&crate::style::source::PromoteId>,
     feature_state: Option<&Arc<crate::style::feature_state::SourceFeatureState>>,
 ) -> Vec<crate::io::geometry_index::IndexedGeometry<f64>> {
-    #[cfg(feature = "mlt")]
-    if !looks_like_mvt(mvt_bytes) && crate::vector::mlt::is_valid_mlt(mvt_bytes) {
-        return crate::vector::mlt::index_mlt_bytes(mvt_bytes, promote_id, feature_state);
-    }
-    let Ok(tile) = super::decode_tile(mvt_bytes) else {
-        return Vec::new();
-    };
+    super::decode::index_mvt_bytes_rescaled(mvt_bytes, None, promote_id, feature_state)
+}
+
+pub(super) fn index_decoded_mvt_tile(
+    tile: &geozero::mvt::Tile,
+    promote_id: Option<&crate::style::source::PromoteId>,
+    feature_state: Option<&Arc<crate::style::feature_state::SourceFeatureState>>,
+) -> Vec<crate::io::geometry_index::IndexedGeometry<f64>> {
     let mut index = crate::io::geometry_index::IndexProcessor::new();
     for layer in &tile.layers {
         index.set_coordinate_scale(super::extent_scale(layer));
@@ -334,7 +333,7 @@ pub(crate) fn index_mvt_bytes(
         if let Some(props) = shared {
             index.set_shared_properties(props);
         }
-        let _ = process_mvt_slice(layer, None, skip_props, &mut index);
+        drop(process_mvt_slice(layer, None, skip_props, &mut index));
     }
     index.get_geometries()
 }
@@ -347,7 +346,7 @@ pub(crate) fn looks_like_mvt(data: &[u8]) -> bool {
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |idx| idx + 1);
-    let bytes = &data[..end];
+    let bytes = data.get(..end).unwrap_or_default();
     if bytes.is_empty() {
         return true;
     }
@@ -386,6 +385,9 @@ pub(crate) fn looks_like_mvt(data: &[u8]) -> bool {
     saw_mvt_layer
 }
 
+mod filtered;
+pub(super) use filtered::try_decode_mvt_filtered_with_keys_rescaled;
+
 /// Scans raw MVT protobuf wire tags (`Tile.layers = 3`, `Layer.name = 1`) and decodes only layers
 /// matching `keep`, avoiding `prost` allocations for unused source layers. Returns `None` when
 /// `data` is not a multi-layer or non-empty MVT wire stream so `decode_tile` can handle empty,
@@ -398,7 +400,7 @@ pub(super) fn try_decode_mvt_filtered(
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |idx| idx + 1);
-    let bytes = &data[..end];
+    let bytes = data.get(..end)?;
     if bytes.is_empty() {
         return None;
     }

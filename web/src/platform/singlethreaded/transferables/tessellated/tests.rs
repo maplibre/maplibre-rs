@@ -19,7 +19,7 @@ use maplibre::{
         apply_vector_worker_batch,
         feature_paint::{BucketEntryKind, BucketFeatureEntry, TileFeaturePaintComponent},
         tessellation::OverAlignedVertexBuffer,
-        LayerIndexed, LayerTessellated, VectorLayerBucketComponent,
+        LayerIndexed, LayerTessellated, TessellatedLayerPayload, VectorLayerBucketComponent,
     },
 };
 use serde_json::json;
@@ -47,7 +47,7 @@ fn layer_tessellated_preserves_all_shader_vertex_fields_and_feature_paint() {
         values: Vec::new(),
         extent: Some(4096),
     };
-    let mut props = FeatureProperties::new();
+    let mut props = FeatureProperties::default();
     props.insert("admin_level".into(), Value::Number(2.0));
     let entry = BucketFeatureEntry {
         raw_id: Some(7),
@@ -55,18 +55,20 @@ fn layer_tessellated_preserves_all_shader_vertex_fields_and_feature_paint() {
         kind: BucketEntryKind::Feature,
     };
     let mut transferable = <FlatBufferTransferable as LayerTessellated>::build_from_with_paint(
-        WorldTileCoords {
-            x: 2,
-            y: 1,
-            z: ZoomLevel::new(2),
+        TessellatedLayerPayload {
+            coords: WorldTileCoords {
+                x: 2,
+                y: 1,
+                z: ZoomLevel::new(2),
+            },
+            buffer,
+            feature_indices: vec![3],
+            feature_colors: vec![[0.2, 0.4, 0.6, 1.0]],
+            feature_sort_keys: vec![],
+            layer_data: layer,
+            style_layer_id: "countries-boundary".into(),
+            entries: vec![entry],
         },
-        buffer,
-        vec![3],
-        vec![[0.2, 0.4, 0.6, 1.0]],
-        vec![],
-        layer,
-        "countries-boundary".into(),
-        vec![entry],
     );
     let paint = transferable
         .take_feature_paint()
@@ -143,9 +145,9 @@ fn batch_of_two_flatbuffer_messages_prevents_aba_and_shares_decoded_maps_across_
         values: Vec::new(),
         extent: Some(4096),
     };
-    let mut props_alpha = FeatureProperties::new();
+    let mut props_alpha = FeatureProperties::default();
     props_alpha.insert("name".into(), Value::String("alpha".into()));
-    let mut props_beta = FeatureProperties::new();
+    let mut props_beta = FeatureProperties::default();
     props_beta.insert("name".into(), Value::String("beta".into()));
 
     let entries = vec![
@@ -162,24 +164,28 @@ fn batch_of_two_flatbuffer_messages_prevents_aba_and_shares_decoded_maps_across_
     ];
 
     let msg_fill = <FlatBufferTransferable as LayerTessellated>::build_from_with_paint(
-        coords,
-        buffer.clone(),
-        vec![3, 3],
-        vec![[0.0; 4]; 2],
-        vec![],
-        layer.clone(),
-        "countries-fill".into(),
-        entries.clone(),
+        TessellatedLayerPayload {
+            coords,
+            buffer: buffer.clone(),
+            feature_indices: vec![3, 3],
+            feature_colors: vec![[0.0; 4]; 2],
+            feature_sort_keys: vec![],
+            layer_data: layer.clone(),
+            style_layer_id: "countries-fill".into(),
+            entries: entries.clone(),
+        },
     );
     let msg_line = <FlatBufferTransferable as LayerTessellated>::build_from_with_paint(
-        coords,
-        buffer,
-        vec![3, 3],
-        vec![[0.0; 4]; 2],
-        vec![],
-        layer,
-        "countries-line".into(),
-        entries,
+        TessellatedLayerPayload {
+            coords,
+            buffer,
+            feature_indices: vec![3, 3],
+            feature_colors: vec![[0.0; 4]; 2],
+            feature_sort_keys: vec![],
+            layer_data: layer,
+            style_layer_id: "countries-line".into(),
+            entries,
+        },
     );
     let msg_indexed = <FlatBufferTransferable as LayerIndexed>::build_from(
         coords,
@@ -252,4 +258,107 @@ fn batch_of_two_flatbuffer_messages_prevents_aba_and_shares_decoded_maps_across_
             && Arc::ptr_eq(&fill[1].properties, &line[1].properties),
         "decoded FlatBuffer messages must share one FeatureProperties map per feature across style layers"
     );
+}
+
+#[wasm_bindgen_test]
+fn prepacked_wire_round_trips_u16_odd_even_and_u32_dense_fallback() {
+    use maplibre::render::shaders::{GpuShaderVertex, PoolVertex};
+
+    let coords = WorldTileCoords {
+        x: 7,
+        y: 9,
+        z: ZoomLevel::new(4),
+    };
+    let input = ShaderVertex {
+        position: [120.25, 340.5],
+        normal: [0.5, -0.5],
+        distance: 12.0,
+        elevation: -1e30,
+        edge_distance: 0.0,
+        corner_code: 0.0,
+    };
+    let mut expected_gpu = Vec::new();
+    let expected_slice =
+        ShaderVertex::encode_vertices("line", &[input, input, input], &mut expected_gpu).to_vec();
+
+    // 1) Prepacked u16 path with odd usable_indices = 3 (pads wire to 4 u16 elements = 8 bytes)
+    let odd_buf = OverAlignedVertexBuffer::from_iters([input, input, input], [0_u32, 1, 2], 3);
+    let odd_layer = Layer {
+        version: 2,
+        name: "road".into(),
+        ..Default::default()
+    };
+    let mut odd_msg = <FlatBufferTransferable as LayerTessellated>::build_from_with_paint_typed(
+        TessellatedLayerPayload {
+            coords,
+            buffer: odd_buf,
+            feature_indices: vec![3],
+            feature_colors: vec![[0.25, 0.5, 0.75, 1.0]],
+            feature_sort_keys: Vec::new(),
+            layer_data: odd_layer,
+            style_layer_id: "road-primary".into(),
+            entries: vec![BucketFeatureEntry {
+                raw_id: Some(7),
+                properties: Default::default(),
+                kind: BucketEntryKind::Feature,
+            }],
+        },
+        "line",
+        true,
+    );
+    assert!(odd_msg.take_feature_paint().is_some());
+    assert_eq!(odd_msg.style_layer_id(), "road-primary");
+    let odd_bucket = odd_msg.to_bucket();
+    assert!(odd_bucket.buffer.buffer.vertices.is_empty());
+    assert!(odd_bucket.buffer.buffer.indices.is_empty());
+    assert_eq!(odd_bucket.buffer.usable_indices, 3);
+    assert_eq!(odd_bucket.buffer.vertex_count(), 3);
+    assert_eq!(odd_bucket.buffer.cpu_index_len(), 4);
+    let pre_odd = odd_bucket
+        .buffer
+        .prepacked_gpu()
+        .expect("prepacked u16 geometry");
+    assert_eq!(pre_odd.vertices, expected_slice);
+    assert_eq!(pre_odd.indices_u16.as_deref(), Some(&[0_u16, 1, 2, 0][..]));
+
+    // 2) Prepacked u32 fallback when vertex_count > 65_536
+    let dense_verts = vec![input; 65_537];
+    let mut fill_gpu = Vec::new();
+    let fill_expected =
+        <ShaderVertex as PoolVertex>::encode_vertices("fill", &dense_verts[..2], &mut fill_gpu)
+            .to_vec();
+    let dense_buf = OverAlignedVertexBuffer::from_iters(dense_verts, [0_u32, 65_536, 1, 2], 4);
+    let dense_layer = Layer {
+        version: 2,
+        name: "land".into(),
+        ..Default::default()
+    };
+    let dense_msg = <FlatBufferTransferable as LayerTessellated>::build_from_with_paint_typed(
+        TessellatedLayerPayload {
+            coords,
+            buffer: dense_buf,
+            feature_indices: Vec::new(),
+            feature_colors: Vec::new(),
+            feature_sort_keys: Vec::new(),
+            layer_data: dense_layer,
+            style_layer_id: "land-fill".into(),
+            entries: Vec::new(),
+        },
+        "fill",
+        true,
+    );
+    let dense_bucket = dense_msg.to_bucket();
+    let pre_dense = dense_bucket
+        .buffer
+        .prepacked_gpu()
+        .expect("prepacked dense geometry");
+    assert!(pre_dense.indices_u16.is_none());
+    assert_eq!(dense_bucket.buffer.vertex_count(), 65_537);
+    assert_eq!(&pre_dense.vertices[..2], fill_expected.as_slice());
+    assert_eq!(
+        pre_dense.indices_u32.as_deref(),
+        Some(&[0_u32, 65_536, 1, 2][..])
+    );
+    assert!(dense_bucket.buffer.buffer.indices.is_empty());
+    let _: GpuShaderVertex = pre_dense.vertices[0];
 }

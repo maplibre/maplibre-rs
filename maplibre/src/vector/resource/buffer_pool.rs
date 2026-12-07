@@ -54,18 +54,22 @@ pub struct BufferPool<Q, B, V: PoolVertex, I, TM, FM> {
     decoupled_feature_metadata: bool,
     shared_layer_metadata: bool,
     enable_u16_indices: bool,
+    enable_u16_chunks: bool,
     zero_initialized_slabs: bool,
 
     index: RingIndex,
     shared_vertices:
         rustc_hash::FxHashMap<(WorldTileCoords, u16, u64, u8), shared::SharedVertexAlloc>,
-    shared_layer_meta:
-        rustc_hash::FxHashMap<(u16, crate::style::StyleLayerId, u8), shared::SharedLayerMetaAlloc>,
+    shared_layer_meta: rustc_hash::FxHashMap<
+        (u16, crate::style::StyleLayerId, u8),
+        shared_layer_meta::SharedLayerMetaAlloc,
+    >,
     pattern_runs: rustc_hash::FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), PatternRuns>,
     sort_runs: rustc_hash::FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), SortRuns>,
     vertex_scratch: Vec<V::Gpu>,
     u16_index_scratch: Vec<u16>,
     revision: u64,
+    eviction_generation: u64,
     phantom_i: PhantomData<I>,
     phantom_q: PhantomData<Q>,
     phantom_m: PhantomData<TM>,
@@ -157,6 +161,7 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
             decoupled_feature_metadata: false,
             shared_layer_metadata: false,
             enable_u16_indices: false,
+            enable_u16_chunks: false,
             zero_initialized_slabs: false,
             index: RingIndex::new(),
             shared_vertices: Default::default(),
@@ -166,6 +171,7 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
             vertex_scratch: Vec::new(),
             u16_index_scratch: Vec::new(),
             revision: 0,
+            eviction_generation: 0,
             phantom_i: Default::default(),
             phantom_q: Default::default(),
             phantom_m: Default::default(),
@@ -194,6 +200,7 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
             decoupled_feature_metadata: sizes.feature_metadata < sizes.vertices,
             shared_layer_metadata: false,
             enable_u16_indices: false,
+            enable_u16_chunks: false,
             zero_initialized_slabs: false,
             index: RingIndex::new(),
             shared_vertices: Default::default(),
@@ -203,6 +210,7 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
             vertex_scratch: Vec::new(),
             u16_index_scratch: Vec::new(),
             revision: 0,
+            eviction_generation: 0,
             phantom_i: Default::default(),
             phantom_q: Default::default(),
             phantom_m: Default::default(),
@@ -233,6 +241,21 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
 
     /// Releases GPU geometry for `coords`, cancelling staged writes on reclaimed empty slabs.
     pub fn remove_tile_with_queue(&mut self, coords: WorldTileCoords, queue: Option<&Q>) {
+        self.remove_tile_inner(coords, queue, true);
+    }
+
+    /// Releases GPU geometry for an already-evicted tile whose `World` entity has been removed,
+    /// preserving `eviction_generation` so surviving tiles keep their `uploaded_stamp` fast path.
+    pub fn remove_evicted_tile_with_queue(&mut self, coords: WorldTileCoords, queue: Option<&Q>) {
+        self.remove_tile_inner(coords, queue, false);
+    }
+
+    fn remove_tile_inner(
+        &mut self,
+        coords: WorldTileCoords,
+        queue: Option<&Q>,
+        bump_eviction: bool,
+    ) {
         self.pattern_runs.retain(|(tile, _), _| *tile != coords);
         self.sort_runs.retain(|(tile, _), _| *tile != coords);
         let removed = self.index.remove_tile(coords);
@@ -243,6 +266,9 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
             let keep_spare = usize::from(!cfg!(target_arch = "wasm32"));
             self.reclaim_empty_pages_with_queue(keep_spare, queue);
             self.revision = self.revision.wrapping_add(1);
+            if bump_eviction {
+                self.eviction_generation = self.eviction_generation.wrapping_add(1);
+            }
         }
     }
 
@@ -259,6 +285,7 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
             let keep_spare = usize::from(!cfg!(target_arch = "wasm32"));
             self.reclaim_empty_pages(keep_spare);
             self.revision = self.revision.wrapping_add(1);
+            self.eviction_generation = self.eviction_generation.wrapping_add(1);
         }
     }
 
@@ -271,8 +298,15 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
     ) {
         let layer_id = crate::style::StyleLayerId::intern(id);
         match runs {
-            Some(runs) => self.pattern_runs.insert((coords, layer_id), runs),
-            None => self.pattern_runs.remove(&(coords, layer_id)),
+            Some(runs) => {
+                if self.pattern_runs.get(&(coords, layer_id)) == Some(&runs) {
+                    return;
+                }
+                self.pattern_runs.insert((coords, layer_id), runs);
+            }
+            None => {
+                self.pattern_runs.remove(&(coords, layer_id));
+            }
         };
     }
 
@@ -280,8 +314,15 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
     pub fn set_sort_runs(&mut self, coords: WorldTileCoords, id: &str, runs: Option<SortRuns>) {
         let layer_id = crate::style::StyleLayerId::intern(id);
         match runs {
-            Some(runs) => self.sort_runs.insert((coords, layer_id), runs),
-            None => self.sort_runs.remove(&(coords, layer_id)),
+            Some(runs) => {
+                if self.sort_runs.get(&(coords, layer_id)) == Some(&runs) {
+                    return;
+                }
+                self.sort_runs.insert((coords, layer_id), runs);
+            }
+            None => {
+                self.sort_runs.remove(&(coords, layer_id));
+            }
         };
     }
 
@@ -315,12 +356,20 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V
         coords: WorldTileCoords,
         id: crate::style::StyleLayerId,
     ) -> Option<&[(u32, Range<u32>)]> {
+        if self.pattern_runs.is_empty() {
+            return None;
+        }
         self.pattern_runs.get(&(coords, id)).map(Vec::as_slice)
     }
 
     /// Number of allocations so far; changes whenever the geometry held changes.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Monotonic counter incremented whenever resident GPU layers are evicted or removed.
+    pub fn eviction_generation(&self) -> u64 {
+        self.eviction_generation
     }
 
     /// Returns `true` when all backing sub-allocation capacities are zero.
@@ -414,10 +463,14 @@ impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> HasTile
     }
 }
 
-#[allow(clippy::expect_used)]
+#[expect(
+    clippy::expect_used,
+    reason = "live IndexEntry always references an allocated slab"
+)]
 fn live_slab<T>(slabs: &[Option<T>], page: u16) -> &T {
-    slabs[usize::from(page)]
-        .as_ref()
+    slabs
+        .get(usize::from(page))
+        .and_then(Option::as_ref)
         .expect("live IndexEntry always references an allocated slab")
 }
 
@@ -427,11 +480,15 @@ mod device;
 mod growth;
 mod index;
 mod page;
+mod prepacked;
 mod reclaim;
 mod shared;
+mod shared_layer_meta;
+mod u16_chunks;
 mod updates;
 mod upload;
 pub use allocation_error::AllocationError;
 pub use index::{IndexEntry, RingIndex};
+pub use upload::{LayerGeometryUpload, UniformLayerUpload};
 #[cfg(test)]
 mod tests;

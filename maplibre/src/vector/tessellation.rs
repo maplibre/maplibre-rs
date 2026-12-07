@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-pub use buffer::OverAlignedVertexBuffer;
+pub use buffer::{OverAlignedVertexBuffer, PrepackedGpuGeometry};
 pub use circle::{pack_circle_colors as circle_pack_colors, CircleOptions, CIRCLE_QUAD_INDICES};
 use geozero::{error::GeozeroError, ColumnValue, FeatureProcessor, PropertyProcessor};
 use lyon::{
@@ -14,7 +14,7 @@ use lyon::{
 };
 
 use crate::{
-    projection::globe::subdivision::subdivide_triangles,
+    projection::globe::subdivision::{subdivide_triangles, subdivide_triangles_from},
     render::ShaderVertex,
     style::expression::{FeatureProperties, Value},
 };
@@ -32,6 +32,7 @@ pub use line_elevation::LineElevationOptions;
 pub use line_style::{LineFeatureStyle, PackedLine};
 mod extrusion;
 mod outline;
+mod prepack;
 mod sharp_corners;
 pub use sharp_corners::offset_for as sharp_corner_offset;
 mod sort_key;
@@ -61,6 +62,7 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     path_builder: RefCell<Builder>,
     path_open: bool,
     is_point: bool,
+    in_polygon: bool,
     contour_start: Option<[f32; 2]>,
     contour_last: Option<[f32; 2]>,
     subdivision_granularity: u32,
@@ -110,6 +112,10 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     pub feature_colors: Vec<[f32; 4]>,
     /// Skips per-feature `feature_colors` evaluation/storage when layer paint is uniform on web.
     pub(crate) omit_feature_colors: bool,
+    /// Records whether each entry in `feature_indices` is an outline (`true`) or main fill (`false`).
+    pub(crate) record_outline_entries: bool,
+    /// Parallel to `feature_indices` when `record_outline_entries` is set.
+    pub(crate) outline_entries: Vec<bool>,
     /// Color used when no color property is supplied or its evaluation fails.
     pub fallback_color: [f32; 4],
     /// Color expression evaluated against each feature's attributes at `zoom`.
@@ -125,6 +131,8 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     pub outline_property: Option<crate::style::layer::StyleProperty<csscolorparser::Color>>,
     /// The outline of the feature being processed, drawn after its fill.
     outline: VertexBuffers<ShaderVertex, I>,
+    /// Pre-encoded outline vertices accumulated per-polygon when `streaming_prepack` is active.
+    pub(super) outline_prepack: Vec<crate::render::shaders::GpuShaderVertex>,
     /// Orders features by `*-sort-key`, so the greater keys draw on top.
     pub sort_key: SortKeys,
     /// The sort key of each entry of `feature_indices`, set by `apply_sort_keys`.
@@ -145,6 +153,8 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     /// What each retained entry keeps for this layer's paint.
     pub(crate) feature_paint_retention: crate::vector::feature_paint::FeaturePaintRetention,
     current_index: usize,
+    streaming_prepack: Option<prepack::StreamingPrepack>,
+    current_extrusion_heights: Option<extrusion::ExtrusionHeights>,
     earcut: earcut_fill::PolygonEarcut,
     fill_tessellator: FillTessellator,
     stroke_tessellator: StrokeTessellator,
@@ -158,10 +168,12 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             path_builder: RefCell::new(Path::builder()),
             buffer: VertexBuffers::new(),
             feature_indices: Vec::new(),
-            feature_properties: FeatureProperties::new(),
+            feature_properties: FeatureProperties::default(),
             zoom: 0.0,
             feature_colors: Vec::new(),
             omit_feature_colors: false,
+            record_outline_entries: false,
+            outline_entries: Vec::new(),
             fallback_color: [0.0, 0.0, 0.0, 1.0],
             style_property: None,
             is_line_layer: false,
@@ -178,6 +190,7 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             current_index: 0,
             path_open: false,
             is_point: false,
+            in_polygon: false,
             contour_start: None,
             contour_last: None,
             subdivision_granularity: 1,
@@ -191,6 +204,7 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             feature_opacity: None,
             outline_property: None,
             outline: VertexBuffers::new(),
+            outline_prepack: Vec::new(),
             sort_key: Default::default(),
             entry_sort_keys: Vec::new(),
             source_ids: Vec::new(),
@@ -202,6 +216,8 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             feature_paint: Vec::new(),
             slot_kind_properties: Arc::default(),
             feature_paint_retention: crate::vector::feature_paint::FeaturePaintRetention::None,
+            streaming_prepack: None,
+            current_extrusion_heights: None,
             earcut: earcut_fill::PolygonEarcut::default(),
             fill_tessellator: FillTessellator::new(),
             stroke_tessellator: StrokeTessellator::new(),
@@ -246,8 +262,60 @@ where
         self
     }
 
+    /// Streams geometry directly into compact/encoded GPU vertex storage after each polygon or stroke
+    /// when `style_type` and layer paint flags support prepacking.
+    pub(crate) fn maybe_enable_streaming_prepack(&mut self, style_type: &str) {
+        if self.pattern_property.is_none() && !self.sort_key.is_keyed() {
+            let allow_compact = self.omit_feature_colors
+                && self.feature_paint_retention
+                    == crate::vector::feature_paint::FeaturePaintRetention::None
+                && style_type == "fill-extrusion"
+                && self.extrusion.as_ref().is_some_and(|e| !e.has_pattern);
+            self.enable_streaming_prepack(style_type, allow_compact);
+        }
+    }
+
+    /// Streams geometry directly into compact/encoded GPU vertex storage after each polygon or stroke.
+    pub(crate) fn enable_streaming_prepack(
+        &mut self,
+        style_type: &str,
+        allow_compact_extrusion: bool,
+    ) {
+        self.streaming_prepack =
+            prepack::StreamingPrepack::new(style_type, allow_compact_extrusion);
+    }
+
+    #[inline]
+    fn total_vertex_count(&self) -> usize {
+        self.streaming_prepack
+            .as_ref()
+            .map_or(0, prepack::StreamingPrepack::logical_len)
+            + self.buffer.vertices.len()
+    }
+
+    fn flush_streaming_prepack(&mut self, index_start: usize) {
+        let Some(prepack) = &mut self.streaming_prepack else {
+            return;
+        };
+        if self.buffer.vertices.is_empty() {
+            return;
+        }
+        let base = prepack.logical_len();
+        if base > 0
+            && let Some(indices) = self.buffer.indices.get_mut(index_start..)
+        {
+            for idx in indices {
+                *idx = I::from(lyon::tessellation::VertexId::from_usize(
+                    base + (*idx).into() as usize,
+                ));
+            }
+        }
+        prepack.push_vertices(&self.buffer.vertices);
+        self.buffer.vertices.clear();
+    }
+
     fn update_feature_indices(&mut self) {
-        let next_index = self.buffer.vertices.len();
+        let next_index = self.total_vertex_count();
         let indices = (next_index - self.current_index) as u32;
         self.feature_indices.push(indices);
         self.current_index = next_index;
@@ -267,11 +335,19 @@ where
     }
 
     fn tessellate_extrusion(&mut self, options: &ExtrusionOptions) -> GeoResult<()> {
+        let index_start = self.buffer.indices.len();
         let mut path = self.path_builder.replace(Path::builder()).build();
         if let Some(buffer) = options.clip_buffer {
             path = extrusion::clipped(&path, buffer);
         }
-        let heights = extrusion::ExtrusionHeights::for_feature(options, self.props(), self.zoom);
+        let heights = if let Some(cached) = self.current_extrusion_heights {
+            cached
+        } else {
+            let evaluated =
+                extrusion::ExtrusionHeights::for_feature(options, self.props(), self.zoom);
+            self.current_extrusion_heights = Some(evaluated);
+            evaluated
+        };
         let subdivision = crate::projection::globe::subdivision::FillSubdivisionOptions {
             granularity: self.subdivision_granularity,
             clip_x_to_tile: self.clip_x_to_tile,
@@ -292,6 +368,7 @@ where
             ),
         )
         .map_err(GeozeroError::Geometry)?;
+        self.flush_streaming_prepack(index_start);
         // Each polygon of a multipolygon is a building of its own, standing on its own ground.
         self.update_feature_indices();
         self.polygon_entries += 1;
@@ -303,6 +380,7 @@ where
             return self.tessellate_extrusion(&options);
         }
         let path_builder = self.path_builder.replace(Path::builder());
+        let vertex_start = self.buffer.vertices.len();
         let index_start = self.buffer.indices.len();
         let path = path_builder.build();
         if self.outline_property.is_some() {
@@ -323,6 +401,7 @@ where
                 outline_index_start,
                 outline::MAX_OUTLINE_NORMAL,
             );
+            self.flush_polygon_outline_prepack(outline_index_start);
         }
 
         if !self
@@ -339,8 +418,9 @@ where
                 )
                 .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
         }
-        subdivide_triangles(
+        subdivide_triangles_from(
             &mut self.buffer,
+            vertex_start,
             index_start,
             crate::projection::globe::subdivision::FillSubdivisionOptions {
                 granularity: self.subdivision_granularity,
@@ -349,7 +429,9 @@ where
                 extend_to_south_pole: self.extend_to_south_pole,
             },
         )
-        .map_err(|error| GeozeroError::Geometry(error.to_string()))
+        .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
+        self.flush_streaming_prepack(index_start);
+        Ok(())
     }
 }
 
