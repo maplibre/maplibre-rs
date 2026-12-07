@@ -13,7 +13,7 @@ jobs:
     name: Build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
         uses: ./.github/actions/setup
       - name: Install mdbook
@@ -28,37 +28,104 @@ jobs:
         run: |
           ./generate-summary.sh
           mdbook build
+      # The public API, as a host reads it, with and without the headless map.
+      - name: API documentation lints
+        shell: bash
+        env:
+          RUSTDOCFLAGS: -D missing_docs -D rustdoc::broken_intra_doc_links
+        run: |
+          cargo doc -p maplibre --no-deps --lib
+          cargo doc -p maplibre --no-deps --lib --features headless,thread-safe-futures
       - name: API Documentation
         shell: bash
         run: cargo doc -p maplibre --no-deps --lib --document-private-items
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-docs
           path: target/doc/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: book
           path: docs/book/
+  build-demo:
+    if: inputs.deploy
+    name: Build Demo WASM
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          nightly: true
+          targets: wasm32-unknown-unknown
+      - name: Install Dependencies
+        uses: ./.github/actions/install-system-dependencies
+      - name: Install flatbuffers
+        uses: ./.github/actions/install-flatbuffers
+      - name: Install wasm-bindgen
+        uses: ./.github/actions/cargo-install
+        with:
+          name: wasm-bindgen-cli@0.2.130
+      - name: Build lib
+        shell: bash
+        run: just web-lib build --release
+      - name: Build demo
+        shell: bash
+        run: just web-demo build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-web-demo
+          path: web/demo/dist/assets/
   deploy-docs:
-    needs: build-docs
+    needs: [build-docs, build-demo]
     if: inputs.deploy
     name: Deploy
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download api-docs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: api-docs
-          path: artifacts/api
+          path: artifacts/docs/api
       - name: Download book
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: book
-          path: artifacts/book
+          path: artifacts/docs/book
+      - name: Download docs-web-demo
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-web-demo
+          path: artifacts/demo-assets
+      - name: Sync freshly built WASM demo into book
+        shell: bash
+        run: |
+          rm -f artifacts/docs/book/examples/demo/maplibre_bg-*.wasm
+          cp artifacts/demo-assets/index-*.js artifacts/docs/book/examples/demo/index.js
+          cp artifacts/demo-assets/maplibre_bg-*.wasm artifacts/docs/book/examples/demo/
+          rm -rf artifacts/demo-assets
+      - name: Prepare root redirect and docs aliases
+        shell: bash
+        run: |
+          cp -rn artifacts/docs/book/. artifacts/docs/
+          cat <<'EOF' > artifacts/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta http-equiv="refresh" content="0; url=./docs/book/" />
+            <title>MapLibre Rust Documentation</title>
+            <script>location.replace("./docs/book/");</script>
+          </head>
+          <body>
+            <p>Redirecting to <a href="./docs/book/">MapLibre Rust Documentation</a>...</p>
+          </body>
+          </html>
+          EOF
       - name: Deploy
-        uses: JamesIves/github-pages-deploy-action@v4.6.8
+        uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # v4.9.0
         with:
           branch: gh-pages
           folder: artifacts
-          target-folder: docs
+          clean: true

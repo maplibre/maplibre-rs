@@ -11,6 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 authors.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 sqlite = ["rusqlite"]
 
@@ -21,3 +24,4 @@ log.workspace = true
 rusqlite = { workspace = true, optional = true }
 serde_json.workspace = true
 flate2.workspace = true
+thiserror.workspace = true

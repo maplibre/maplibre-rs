@@ -1,53 +1,29 @@
 # Supported Platforms
 
-For development the following platforms are recommended:
+`maplibre` runs across desktop, browser, mobile, spatial/XR, and headless server environments on top of `wgpu`.
 
-* Linux X11/Wayland
-* MacOS
-* Latest Firefox Nightly/Chrome Canary with WebGPU (Because WebGPU is a living spec, sometimes a bleeding-edge browser
-  release is required)
+## Platform Matrix
 
-## Short-term Obstacles
+| Platform | Crate / Target | Graphics Backend | Async & Worker Model | CI Status |
+| --- | --- | --- | --- | --- |
+| **Linux** | `maplibre-winit`, `maplibre-demo` (`x86_64` / `aarch64`) | Vulkan, OpenGL ES (`wgpu`) | Multi-threaded Tokio + `reqwest` (`SharedLoader`) | Tested on every PR (Vulkan + validation layers + Lavapipe conformance) |
+| **macOS** | `maplibre-winit`, `maplibre-demo`, `apple` (`aarch64` / `x86_64`) | Metal | Multi-threaded Tokio + `reqwest` (`SharedLoader`) | Tested on every PR (`macos-15` with Metal shader & debug validation) |
+| **Windows** | `maplibre-winit`, `maplibre-demo` (`x86_64`) | DirectX 12, Vulkan | Multi-threaded Tokio + `reqwest` (`SharedLoader`) | Built and tested in CI |
+| **Web (Wasm)** | `web` (`wasm32-unknown-unknown`) | WebGPU (default) and WebGL2 (`--features web-webgl`) | Browser `fetch` + dedicated Web Workers (`FlatBufferTransferable` or shared-memory atomics) | Built, dependency-audited (`check-wasm-deps.py`), and tested in headless browsers |
+| **iOS** | `apple` (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) | Metal (`.xcframework`) | Multi-threaded Tokio + `reqwest` | Built in `library-apple` workflow |
+| **Android** | `android` (`aarch64-linux-android` / `arm64-v8a`, `x86_64-linux-android` / `x86_64`; `minSdk 23`) | Vulkan, OpenGL ES 3.1+ (`ndk` / JNI) | Multi-threaded Tokio + `reqwest` | Built in Android packaging workflow |
+| **Headless / Server** | `maplibre` (`--features headless`) | Offscreen Vulkan (including Mesa Lavapipe software rasterizer), Metal, DX12, or shared `HostGpu` | Deterministic settle loop + optional `SharedMapAssets` across worlds | 6-shard unit + integration suite and 1,701-case MapLibre render/query conformance gate |
 
-| Platform       | Obstacles                                                                                                                                                |
-|----------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Linux X11      |                                                                                                                                                          |
-| Linux Wayland  |                                                                                                                                                          |
-| Windows        |                                                                                                                                                          |
-| MacOS          |                                                                                                                                                          |
-| Android        | * Unable to get window size before resume                                                                                                                |
-| iOS            | * Touches are crashing the app on real devices <br/> * Instanced indices drawing is not supported <br/> * Drawing zero-length indices is prohibited<br/> |
-| Firefox        | * Shared Memory is currently not working because it a parallel web worker corrupts memory                                                                |
-| Chrome         |                                                                                                                                                          |
-| Safari         |                                                                                                                                                          |
-| Mobile Firefox |                                                                                                                                                          |
-| Mobile Chrome  |                                                                                                                                                          |
-| Mobile Safari  |                                                                                                                                                          |
+## Feature Flags (`maplibre`)
 
-## Long-term Goals
+The core `maplibre` crate keeps platform I/O and optional subsystems modular so embedded, WebAssembly, and custom-loader hosts pull only what they need:
 
-[WebGPU](https://caniuse.com/webgpu) is not enabled by default for all platforms.
-
-WebGPU Status:
-
-* [Firefox](https://github.com/gpuweb/gpuweb/wiki/Implementation-Status#firefox-and-servo)
-* [Chrome](https://chromestatus.com/feature/6213121689518080)
-* [WebKit](https://webkit.org/status/#specification-webgpu)
-
-| Platform       | Linux & Android | Graphics API           | Note                                                                                                                                                                                                                           |
-|----------------|-----------------|------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Linux X11      | ✅               | Vulkan                 |                                                                                                                                                                                                                                |
-| Linux Wayland  | ✅               | Vulkan                 |                                                                                                                                                                                                                                |
-| Windows        | ❓               | ❓                      |                                                                                                                                                                                                                                |
-| MacOS          | ✅               | ❓                      |                                                                                                                                                                                                                                |
-| Android        | ✅               | Vulkan/OpenGL ES/Angle | Not tested, but should work on all devices if [Angle](https://github.com/gfx-rs/wgpu/blob/master/README.md#supported-platforms) is used. [Vulkan](https://developer.android.com/about/dashboards) is not yet supported widely. |
-| iOS            | ✅               | Metal                  | Not tested.                                                                                                                                                                                                                    |
-| Firefox        | ✅               | WebGL/WebGPU           |                                                                                                                                                                                                                                |
-| Chrome         | ✅               | WebGL/WebGPU           | WebGPU is significantly faster because WASM output is smaller.                                                                                                                                                                 |
-| Safari         | 🛠️             | WebGL/WebGPU           | Safari does not yet support [Shared Array Buffer](https://caniuse.com/sharedarraybuffer)                                                                                                                                       |
-| Mobile Firefox | 🆗              | WebGL/WebGPU           |                                                                                                                                                                                                                                |
-| Mobile Chrome  | 🆗              | WebGL                  | [WebGPU](https://caniuse.com/webgpu) is not implemented.                                                                                                                                                                       |
-| Mobile Safari  | 🛠️             | WebGL                  | [WebGPU](https://caniuse.com/webgpu) is not implemented. Safari does not yet support [Shared Array Buffer](https://caniuse.com/sharedarraybuffer)                                                                              |
-
-✅ = First Class Support — 🆗= Best Effort Support — 🛠️  = Unsupported, but support
-in progress
+- `native-io` *(enabled by default)* — enables Tokio (`platform/noweb`), `reqwest`, `reqwest-middleware`, and HTTP disk caching (`http-cache-reqwest`). Disabling default features (`--no-default-features`) compiles `maplibre` cleanly without native socket or TLS crates.
+- `raster` *(enabled by default)* — enables raster imagery tile decoding, upload, and rendering (`RasterPlugin`).
+- `geojson` *(enabled by default)* — enables inline/URL GeoJSON source parsing, clustering, and tessellation (`GeoJsonPlugin`).
+- `mlt` *(enabled by default)* — decodes MapLibre Tiles (`.mlt`) alongside classic Mapbox Vector Tiles (`.mvt` / `.pbf`).
+- `headless` — enables `maplibre::headless` (`HeadlessMap`, `HostGpu`, `SharedMapAssets`, `MultiViewFrame`, and PNG readback). Works both with `native-io` and with `--no-default-features --features headless` using a custom `ResourceLoader`.
+- `web-webgl` — configures `wgpu` limits and downlevel compatibility for WebGL2 contexts on `wasm32-unknown-unknown`.
+- `thread-safe-futures` — requires `Send` bounds on `Scheduler` and `HttpClient` futures for multi-threaded native hosts (omitted on single-threaded `wasm32`).
+- `pmtiles` — supports HTTP range-request reading from single-file `.pmtiles` archives.
+- `trace` — emits `tracing` spans per schedule stage and render pass for profiling.

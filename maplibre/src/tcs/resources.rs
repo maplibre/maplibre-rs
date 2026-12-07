@@ -1,229 +1,203 @@
-use std::{any, any::TypeId, cell::UnsafeCell, collections::HashMap};
+//! One owned map-wide value per concrete Rust type, with checked tuple borrowing.
+
+use std::{any::TypeId, collections::HashMap};
 
 use downcast_rs::{impl_downcast, Downcast};
 
-use crate::tcs::{EphemeralQueryState, GlobalQueryState, QueryState};
+use crate::tcs::disjoint::DisjointSliceBorrow;
 
+/// A map-wide value that can be recovered by its concrete type.
+/// Every `'static` type implements this trait; resources need not be `Send` or `Sync`.
 pub trait Resource: Downcast + 'static {}
 impl_downcast!(Resource);
 
 impl<T> Resource for T where T: 'static {}
 
+/// Owns resources until replacement, removal, or store destruction.
+/// Returned references borrow the store, preventing insertion while those references are used.
 #[derive(Default)]
 pub struct Resources {
-    resources: Vec<UnsafeCell<Box<dyn Resource>>>,
+    resources: Vec<Box<dyn Resource>>,
+    types: Vec<TypeId>,
     index: HashMap<TypeId, usize>,
 }
 
 impl Resources {
+    /// Installs a default value, replacing and dropping any existing value of the same type.
     pub fn init<R: Resource + Default>(&mut self) {
         self.insert(R::default());
     }
 
+    /// Borrows the existing value, installing its default only when the type is absent.
     pub fn get_or_init_mut<R: Resource + Default>(&mut self) -> &mut R {
-        if self.exists::<R>() {
-            self.get_mut::<R>()
-                .expect("unable get get just initialized resource")
-        } else {
-            self.init::<R>();
-            self.get_mut()
-                .expect("unable get get just initialized resource")
+        let type_id = TypeId::of::<R>();
+        let index = match self.index.get(&type_id).copied() {
+            Some(index) if index < self.resources.len() => index,
+            _ => {
+                let index = self.resources.len();
+                self.resources.push(Box::new(R::default()));
+                self.types.push(type_id);
+                self.index.insert(type_id, index);
+                index
+            }
+        };
+        if !self.resources[index].is::<R>() {
+            self.resources[index] = Box::new(R::default());
+            self.types[index] = type_id;
+        }
+        let Some(value) = self.resources[index].downcast_mut::<R>() else {
+            unreachable!("slot initialized with R")
+        };
+        value
+    }
+
+    /// Stores a resource, dropping the one of the same type stored before. Systems store
+    /// per-frame resources this way, so appending instead of replacing would keep every
+    /// frame's value, and its GPU buffers, for the life of the map.
+    pub fn insert<R: Resource>(&mut self, resource: R) {
+        let type_id = TypeId::of::<R>();
+        let boxed: Box<dyn Resource> = Box::new(resource);
+        match self.index.get(&type_id).copied() {
+            Some(index) => {
+                self.resources[index] = boxed;
+                self.types[index] = type_id;
+            }
+            None => {
+                let index = self.resources.len();
+                self.resources.push(boxed);
+                self.types.push(type_id);
+                self.index.insert(type_id, index);
+            }
         }
     }
 
-    pub fn insert<R: Resource>(&mut self, resource: R) {
-        let index = self.resources.len();
-        self.resources.push(UnsafeCell::new(Box::new(resource)));
-        self.index.insert(TypeId::of::<R>(), index);
+    /// Removes and returns the stored value of this concrete type, or `None` when absent.
+    pub fn remove<R: Resource>(&mut self) -> Option<R> {
+        let index = self.index.remove(&TypeId::of::<R>())?;
+        let removed = self.resources.swap_remove(index);
+        self.types.swap_remove(index);
+        if let Some(&moved_type_id) = self.types.get(index) {
+            self.index.insert(moved_type_id, index);
+        }
+        removed.downcast::<R>().ok().map(|boxed| *boxed)
     }
 
+    /// Whether a value of exactly this concrete type is stored.
     pub fn exists<R: Resource>(&self) -> bool {
         self.index.contains_key(&TypeId::of::<R>())
     }
 
+    /// Borrows a value by concrete type, or returns `None` when absent.
     pub fn get<R: Resource>(&self) -> Option<&R> {
-        if let Some(index) = self.index.get(&TypeId::of::<R>()) {
-            unsafe {
-                return Some(
-                    self.resources[*index]
-                        // FIXME tcs: Is this safe? We cast directly to & instead of &mut
-                        .get()
-                        .as_ref()
-                        .unwrap()
-                        .downcast_ref()
-                        .expect("inserted resource has wrong TypeId"),
-                );
-            }
-        }
-        None
+        let index = *self.index.get(&TypeId::of::<R>())?;
+        self.resources.get(index)?.downcast_ref()
     }
 
+    /// Exclusively borrows a value by concrete type, or returns `None` when absent.
     pub fn get_mut<R: Resource>(&mut self) -> Option<&mut R> {
-        if let Some(index) = self.index.get(&TypeId::of::<R>()) {
-            return Some(
-                self.resources[*index]
-                    .get_mut()
-                    .downcast_mut()
-                    .expect("inserted resource has wrong TypeId"),
-            );
-        }
-        None
+        let index = *self.index.get(&TypeId::of::<R>())?;
+        self.resources.get_mut(index)?.downcast_mut()
     }
 
+    /// Borrows `&R` or tuples of one through six shared resource references.
+    /// Built-in queries return `None` when any requested type is absent.
     pub fn query<Q: ResourceQuery>(&self) -> Option<Q::Item<'_>> {
-        let mut global_state = GlobalQueryState::default();
-        let state = <Q::State<'_> as QueryState>::create(&mut global_state);
-        Q::query(self, state)
+        Q::query(self)
     }
 
+    /// Borrows the requested resources, or returns `None` for a missing resource or alias
+    /// conflict. Repeated shared references are allowed; mutable references must be disjoint.
     pub fn query_mut<Q: ResourceQueryMut>(&mut self) -> Option<Q::MutItem<'_>> {
-        let mut global_state = GlobalQueryState::default();
-        let state = <Q::State<'_> as QueryState>::create(&mut global_state);
-        Q::query_mut(self, state)
+        Q::query_mut(self)
     }
 }
 
-// ResourceQuery
-
+/// Shared resource lookup; built-in queries are references and tuples of up to six members.
 pub trait ResourceQuery {
+    /// Value returned with a lifetime bounded by the resource store.
     type Item<'r>;
 
-    type State<'s>: QueryState<'s>;
-
-    fn query<'r, 's>(resources: &'r Resources, state: Self::State<'s>) -> Option<Self::Item<'r>>;
+    /// Looks up resources in `resources`.
+    fn query(resources: &Resources) -> Option<Self::Item<'_>>;
 }
 
-impl<'a, R: Resource> ResourceQuery for &'a R {
+impl<R: Resource> ResourceQuery for &R {
     type Item<'r> = &'r R;
-    type State<'s> = EphemeralQueryState<'s>;
 
-    fn query<'r, 's>(resources: &'r Resources, _state: Self::State<'s>) -> Option<Self::Item<'r>> {
+    fn query(resources: &Resources) -> Option<Self::Item<'_>> {
         resources.get::<R>()
     }
 }
 
-// ResourceQueryMut
-
+/// Resource lookup with exclusive access to the store while constructing the result.
+/// Built-in tuples may mix shared and mutable references to disjoint resource types.
 pub trait ResourceQueryMut {
+    /// Value returned with a lifetime bounded by the exclusive store borrow.
     type MutItem<'r>;
 
-    type State<'s>: QueryState<'s>;
-
-    fn query_mut<'r, 's>(
-        resources: &'r mut Resources,
-        state: Self::State<'s>,
+    /// Borrows this query's item(s) from the store's index and disjoint slice borrow.
+    fn borrow<'r>(
+        index: &HashMap<TypeId, usize>,
+        slice: &mut DisjointSliceBorrow<'r, Box<dyn Resource>>,
     ) -> Option<Self::MutItem<'r>>;
-}
 
-impl<'a, R: Resource> ResourceQueryMut for &'a R {
-    type MutItem<'r> = &'r R;
-    type State<'s> = EphemeralQueryState<'s>;
-
-    fn query_mut<'r, 's>(
-        resources: &'r mut Resources,
-        state: Self::State<'s>,
-    ) -> Option<Self::MutItem<'r>> {
-        <&R as ResourceQuery>::query(resources, state)
+    /// Looks up resources; built-in queries return `None` on absence or conflicting access.
+    fn query_mut(resources: &mut Resources) -> Option<Self::MutItem<'_>> {
+        let mut slice = DisjointSliceBorrow::new(&mut resources.resources);
+        Self::borrow(&resources.index, &mut slice)
     }
 }
 
-impl<'a, R: Resource> ResourceQueryMut for &'a mut R {
-    type MutItem<'r> = &'r mut R;
-    type State<'s> = EphemeralQueryState<'s>;
+impl<R: Resource> ResourceQueryMut for &R {
+    type MutItem<'r> = &'r R;
 
-    fn query_mut<'r, 's>(
-        resources: &'r mut Resources,
-        _state: Self::State<'s>,
+    fn borrow<'r>(
+        index: &HashMap<TypeId, usize>,
+        slice: &mut DisjointSliceBorrow<'r, Box<dyn Resource>>,
     ) -> Option<Self::MutItem<'r>> {
+        let slot = *index.get(&TypeId::of::<R>())?;
+        slice.borrow_shared(slot)?.downcast_ref()
+    }
+
+    fn query_mut(resources: &mut Resources) -> Option<Self::MutItem<'_>> {
+        resources.get::<R>()
+    }
+}
+
+impl<R: Resource> ResourceQueryMut for &mut R {
+    type MutItem<'r> = &'r mut R;
+
+    fn borrow<'r>(
+        index: &HashMap<TypeId, usize>,
+        slice: &mut DisjointSliceBorrow<'r, Box<dyn Resource>>,
+    ) -> Option<Self::MutItem<'r>> {
+        let slot = *index.get(&TypeId::of::<R>())?;
+        slice.borrow_mut(slot)?.downcast_mut()
+    }
+
+    fn query_mut(resources: &mut Resources) -> Option<Self::MutItem<'_>> {
         resources.get_mut::<R>()
     }
 }
-
-// ResourceQueryUnsafe
-
-pub trait ResourceQueryUnsafe: ResourceQueryMut {
-    unsafe fn query_unsafe<'r, 's>(
-        resources: &'r Resources,
-        state: Self::State<'s>,
-    ) -> Option<Self::MutItem<'r>>;
-}
-
-impl<'a, R: Resource> ResourceQueryUnsafe for &'a R {
-    unsafe fn query_unsafe<'r, 's>(
-        resources: &'r Resources,
-        state: Self::State<'s>,
-    ) -> Option<Self::MutItem<'r>> {
-        <&R as ResourceQuery>::query(resources, state)
-    }
-}
-
-impl<'a, R: Resource> ResourceQueryUnsafe for &'a mut R {
-    /// SAFETY: Safe if tiles is borrowed mutably.
-    // FIXME tcs: check if really safe
-    unsafe fn query_unsafe<'r, 's>(
-        resources: &'r Resources,
-        state: Self::State<'s>,
-    ) -> Option<Self::MutItem<'r>> {
-        let id = TypeId::of::<R>();
-        let borrowed = &mut state.state.mutably_borrowed;
-
-        if borrowed.contains(&id) {
-            panic!(
-                "tried to borrow an {} more than once mutably",
-                any::type_name::<R>()
-            )
-        }
-
-        borrowed.insert(id);
-
-        if let Some(index) = resources.index.get(&TypeId::of::<R>()) {
-            return Some(
-                resources.resources[*index]
-                    .get()
-                    .as_mut()
-                    .unwrap()
-                    .downcast_mut()
-                    .expect("inserted resource has wrong TypeId"),
-            );
-        }
-
-        None
-    }
-}
-
-// Lift to tuples
 
 macro_rules! impl_resource_query {
     ($($param: ident),*) => {
         impl<$($param: ResourceQuery),*> ResourceQuery for ($($param,)*) {
             type Item<'r> = ($($param::Item<'r>,)*);
-            type State<'s> = EphemeralQueryState<'s>;
 
-            fn query<'r, 's>(resources: &'r Resources, mut state: Self::State<'s>) -> Option<Self::Item<'r>> {
-                Some(
-                    (
-                        $($param::query(resources, state.clone_to::<$param::State<'_>>())?,)*
-                    )
-                )
+            fn query(resources: &Resources) -> Option<Self::Item<'_>> {
+                Some(($($param::query(resources)?,)*))
             }
         }
 
-        impl<$($param: ResourceQueryMut + ResourceQueryUnsafe + 'static),*> ResourceQueryMut for ($($param,)*)
-        {
+        impl<$($param: ResourceQueryMut),*> ResourceQueryMut for ($($param,)*) {
             type MutItem<'r> = ($($param::MutItem<'r>,)*);
-            type State<'s> = EphemeralQueryState<'s>;
 
-            fn query_mut<'r, 's>(
-                resources: &'r mut Resources,
-                mut state: Self::State<'s>,
+            fn borrow<'r>(
+                index: &HashMap<TypeId, usize>,
+                slice: &mut DisjointSliceBorrow<'r, Box<dyn Resource>>,
             ) -> Option<Self::MutItem<'r>> {
-                unsafe {
-                    Some(
-                        (
-                            $(<$param as ResourceQueryUnsafe>::query_unsafe(resources, state.clone_to::<$param::State<'_>>())?,)*
-                        )
-                    )
-                }
+                Some(($($param::borrow(index, slice)?,)*))
             }
         }
     };
@@ -235,3 +209,6 @@ impl_resource_query!(R1, R2, R3);
 impl_resource_query!(R1, R2, R3, R4);
 impl_resource_query!(R1, R2, R3, R4, R5);
 impl_resource_query!(R1, R2, R3, R4, R5, R6);
+
+#[cfg(test)]
+mod tests;

@@ -1,20 +1,61 @@
-//! Tessellation for lines and polygons is implemented here.
+//! Tile-space geometry tessellation with per-feature paint and GPU upload padding.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, sync::Arc};
 
-use bytemuck::Pod;
-use geozero::{ColumnValue, FeatureProcessor, GeomProcessor, PropertyProcessor};
+pub use buffer::OverAlignedVertexBuffer;
+pub use circle::{pack_circle_colors as circle_pack_colors, CircleOptions, CIRCLE_QUAD_INDICES};
+use geozero::{error::GeozeroError, ColumnValue, FeatureProcessor, PropertyProcessor};
 use lyon::{
-    geom,
     path::{path::Builder, Path},
     tessellation::{
         geometry_builder::MaxIndex, BuffersBuilder, FillOptions, FillRule, FillTessellator,
-        FillVertex, FillVertexConstructor, StrokeOptions, StrokeTessellator, StrokeVertex,
-        StrokeVertexConstructor, VertexBuffers,
+        FillVertex, FillVertexConstructor, StrokeOptions, StrokeTessellator, VertexBuffers,
     },
 };
 
-use crate::render::ShaderVertex;
+use crate::{
+    projection::globe::subdivision::subdivide_triangles,
+    render::ShaderVertex,
+    style::{
+        expression::{FeatureProperties, Value},
+        line_stroke::{LineCap, LineJoin},
+    },
+};
+
+/// The length of the path's segments in tile units.
+fn path_length(path: &Path) -> f32 {
+    path.iter()
+        .map(|event| match event {
+            lyon::path::Event::Line { from, to } => (to - from).length(),
+            lyon::path::Event::End {
+                last,
+                first,
+                close: true,
+            } => (first - last).length(),
+            _ => 0.0,
+        })
+        .sum()
+}
+
+mod buffer;
+mod circle;
+mod concave_join;
+mod earcut_fill;
+pub(crate) mod feature_paint;
+mod geometry;
+mod line_elevation;
+mod line_origin;
+mod line_style;
+pub use line_elevation::LineElevationOptions;
+pub use line_style::{LineFeatureStyle, PackedLine};
+mod extrusion;
+mod outline;
+mod sharp_corners;
+pub use sharp_corners::offset_for as sharp_corner_offset;
+mod sort_key;
+mod stroke_grid;
+pub use extrusion::{pack_extrusion_code, unpack_datum_pair, ExtrusionOptions};
+pub use sort_key::{sort_key_name, sort_key_of, SortKeys};
 
 const DEFAULT_TOLERANCE: f32 = 0.02;
 
@@ -32,111 +73,96 @@ impl FillVertexConstructor<ShaderVertex> for VertexConstructor {
     }
 }
 
-impl StrokeVertexConstructor<ShaderVertex> for VertexConstructor {
-    fn new_vertex(&mut self, vertex: StrokeVertex) -> ShaderVertex {
-        ShaderVertex::new(
-            vertex.position_on_path().to_array(),
-            vertex.normal().to_array(),
-        )
-    }
-}
-
-/// Vertex buffer which includes additional padding to fulfill the `wgpu::COPY_BUFFER_ALIGNMENT`.
-#[derive(Clone)]
-pub struct OverAlignedVertexBuffer<V, I> {
-    pub buffer: VertexBuffers<V, I>,
-    pub usable_indices: u32,
-}
-
-impl<V, I> OverAlignedVertexBuffer<V, I> {
-    pub fn empty() -> Self {
-        Self {
-            buffer: VertexBuffers::with_capacity(0, 0),
-            usable_indices: 0,
-        }
-    }
-
-    pub fn from_iters<IV, II>(vertices: IV, indices: II, usable_indices: u32) -> Self
-    where
-        IV: IntoIterator<Item = V>,
-        II: IntoIterator<Item = I>,
-        IV::IntoIter: ExactSizeIterator,
-        II::IntoIter: ExactSizeIterator,
-    {
-        let vertices = vertices.into_iter();
-        let indices = indices.into_iter();
-        let mut buffers = VertexBuffers::with_capacity(vertices.len(), indices.len());
-        buffers.vertices.extend(vertices);
-        buffers.indices.extend(indices);
-        Self {
-            buffer: buffers,
-            usable_indices,
-        }
-    }
-}
-
-impl<V: Pod, I: Pod> From<VertexBuffers<V, I>> for OverAlignedVertexBuffer<V, I> {
-    fn from(mut buffer: VertexBuffers<V, I>) -> Self {
-        let usable_indices = buffer.indices.len() as u32;
-        buffer.align_vertices();
-        buffer.align_indices();
-        Self {
-            buffer,
-            usable_indices,
-        }
-    }
-}
-
-trait Align<V: Pod, I: Pod> {
-    fn align_vertices(&mut self);
-    fn align_indices(&mut self);
-}
-
-impl<V: Pod, I: Pod> Align<V, I> for VertexBuffers<V, I> {
-    fn align_vertices(&mut self) {
-        let align = wgpu::COPY_BUFFER_ALIGNMENT;
-        let stride = std::mem::size_of::<V>() as wgpu::BufferAddress;
-        let unpadded_bytes = self.vertices.len() as wgpu::BufferAddress * stride;
-        let padding_bytes = (align - unpadded_bytes % align) % align;
-
-        if padding_bytes != 0 {
-            panic!(
-                "vertices are always aligned to wgpu::COPY_BUFFER_ALIGNMENT \
-                    because GpuVertexUniform is aligned"
-            )
-        }
-    }
-
-    fn align_indices(&mut self) {
-        let align = wgpu::COPY_BUFFER_ALIGNMENT;
-        let stride = std::mem::size_of::<I>() as wgpu::BufferAddress;
-        let unpadded_bytes = self.indices.len() as wgpu::BufferAddress * stride;
-        let padding_bytes = (align - unpadded_bytes % align) % align;
-        let overpad = (padding_bytes + stride - 1) / stride; // Divide by stride but round up
-
-        for _ in 0..overpad {
-            self.indices.push(I::zeroed());
-        }
-    }
-}
-
 /// Build tessellations with vectors.
 pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> {
     path_builder: RefCell<Builder>,
     path_open: bool,
     is_point: bool,
+    contour_start: Option<[f32; 2]>,
+    contour_last: Option<[f32; 2]>,
+    subdivision_granularity: u32,
+    /// Whether strokes also split along the diagonals of the subdivision grid.
+    terrain_grid: bool,
+    clip_x_to_tile: bool,
+    extend_to_north_pole: bool,
+    extend_to_south_pole: bool,
+    /// Factor from the source layer's coordinate extent to the 4096 tile grid.
+    pub coordinate_scale: f64,
+    /// When set, every coordinate becomes a circle quad and no path is built.
+    circle: Option<CircleOptions>,
+    /// When set, polygons become walls and a roof at the feature's height.
+    extrusion: Option<ExtrusionOptions>,
+    /// The layer's opacity property and the zoom it is evaluated at, multiplied into every
+    /// feature's colour alpha.
+    feature_opacity: Option<(crate::style::layer::StyleProperty<f32>, f64)>,
 
+    /// When set, a line feature's colour is its length in tile units and its opacity, which the
+    /// shader turns into a position along the gradient ramp.
+    pub line_gradient: bool,
+    /// Cap and join of stroked lines.
+    pub stroke: crate::style::line_stroke::LineStroke,
+    /// Entries added for the polygons of the feature being tessellated, when each is a building.
+    polygon_entries: usize,
+    /// Whether a sharp corner gets a vertex either side, for lines driven by distance.
+    pub split_corners: bool,
+    /// Tile units from a sharp corner at which a split line gets its own vertex.
+    pub sharp_corner_offset: f32,
+    /// A pattern that varies by feature, whose key each feature's colour carries.
+    pub pattern_property:
+        Option<crate::style::layer::StyleProperty<crate::style::layer::PatternName>>,
+    /// A `line-join` that varies by feature, which replaces the stroke's own.
+    pub join_property: Option<crate::style::layer::StyleProperty<String>>,
+    line_length: f32,
+
+    /// Accumulated tile-space vertices and indices, without upload padding.
     pub buffer: VertexBuffers<ShaderVertex, I>,
 
+    /// Vertex count contributed by each completed feature, in processing order.
     pub feature_indices: Vec<u32>,
-    pub feature_properties: HashMap<String, String>,
+    /// Attributes of the feature being processed; cleared after its color is evaluated.
+    pub feature_properties: FeatureProperties,
+    /// Zoom of the tile, at which zoom-driven properties are evaluated.
+    pub zoom: f64,
+    /// Encoded-sRGB colors with straight alpha for completed features, including feature opacity.
     pub feature_colors: Vec<[f32; 4]>,
+    /// Color used when no color property is supplied or its evaluation fails.
     pub fallback_color: [f32; 4],
+    /// Color expression evaluated against each feature's attributes at `zoom`.
     pub style_property: Option<crate::style::layer::StyleProperty<csscolorparser::Color>>,
     /// When true, polygon geometry is tessellated as strokes (outlines) instead of fills.
     /// This is used when a line-type style layer references polygon source geometry.
     pub is_line_layer: bool,
+    /// Set when a line's width or offset varies by feature; packed into each stroke vertex.
+    pub line_feature_style: Option<LineFeatureStyle>,
+    /// Set when `line-elevation` lifts stroked paths to 3D altitudes in metres.
+    pub line_elevation: Option<LineElevationOptions>,
+    /// Colour of a one-pixel outline drawn along the edges of each filled polygon.
+    pub outline_property: Option<crate::style::layer::StyleProperty<csscolorparser::Color>>,
+    /// The outline of the feature being processed, drawn after its fill.
+    outline: VertexBuffers<ShaderVertex, I>,
+    /// Orders features by `*-sort-key`, so the greater keys draw on top.
+    pub sort_key: SortKeys,
+    /// The sort key of each entry of `feature_indices`, set by `apply_sort_keys`.
+    pub entry_sort_keys: Vec<f32>,
+    /// Source feature IDs indexed by position in the layer's feature stream.
+    pub(crate) source_ids: Vec<Option<u64>>,
+    /// Pre-decoded shared feature property maps indexed by position in the feature stream.
+    pub(crate) shared_properties: Vec<Arc<FeatureProperties>>,
+    current_shared_props: Option<Arc<FeatureProperties>>,
+    /// Source `promoteId` and active runtime `feature-state` snapshot for this layer.
+    pub(crate) feature_state_ctx: Option<feature_paint::FeatureStateSyncContext>,
+    current_raw_id: Option<u64>,
+    state_synced: bool,
+    /// Retained per-entry feature identity and attributes for in-place GPU paint refresh.
+    pub(crate) feature_paint: Vec<crate::vector::feature_paint::BucketFeatureEntry>,
+    /// The one empty property map every slot-kind entry of this bucket shares.
+    slot_kind_properties: Arc<FeatureProperties>,
+    /// What each retained entry keeps for this layer's paint.
+    pub(crate) feature_paint_retention: crate::vector::feature_paint::FeaturePaintRetention,
     current_index: usize,
+    earcut: earcut_fill::PolygonEarcut,
+    fill_tessellator: FillTessellator,
+    stroke_tessellator: StrokeTessellator,
 }
 
 impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
@@ -147,21 +173,93 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             path_builder: RefCell::new(Path::builder()),
             buffer: VertexBuffers::new(),
             feature_indices: Vec::new(),
-            feature_properties: HashMap::new(),
+            feature_properties: FeatureProperties::new(),
+            zoom: 0.0,
             feature_colors: Vec::new(),
             fallback_color: [0.0, 0.0, 0.0, 1.0],
             style_property: None,
             is_line_layer: false,
+            line_feature_style: None,
+            line_elevation: None,
+            line_gradient: false,
+            stroke: Default::default(),
+            join_property: None,
+            split_corners: false,
+            sharp_corner_offset: sharp_corners::UNMAGNIFIED_OFFSET,
+            polygon_entries: 0,
+            pattern_property: None,
+            line_length: 0.0,
             current_index: 0,
             path_open: false,
             is_point: false,
+            contour_start: None,
+            contour_last: None,
+            subdivision_granularity: 1,
+            terrain_grid: false,
+            clip_x_to_tile: false,
+            extend_to_north_pole: false,
+            extend_to_south_pole: false,
+            coordinate_scale: 1.0,
+            circle: None,
+            extrusion: None,
+            feature_opacity: None,
+            outline_property: None,
+            outline: VertexBuffers::new(),
+            sort_key: Default::default(),
+            entry_sort_keys: Vec::new(),
+            source_ids: Vec::new(),
+            shared_properties: Vec::new(),
+            current_shared_props: None,
+            feature_state_ctx: None,
+            current_raw_id: None,
+            state_synced: false,
+            feature_paint: Vec::new(),
+            slot_kind_properties: Arc::default(),
+            feature_paint_retention: crate::vector::feature_paint::FeaturePaintRetention::None,
+            earcut: earcut_fill::PolygonEarcut::default(),
+            fill_tessellator: FillTessellator::new(),
+            stroke_tessellator: StrokeTessellator::new(),
         }
     }
 }
 
-impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> ZeroTessellator<I> {
-    /// Stores current indices to the output. That way we know which vertices correspond to which
-    /// feature in the output.
+impl<I> ZeroTessellator<I>
+where
+    I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex + Copy + Into<u32>,
+{
+    /// Multiplies the layer's opacity property, evaluated per feature at `zoom`, into every
+    /// feature colour, as GL JS folds `fill-opacity`, `line-opacity` and `circle-opacity`.
+    pub fn with_feature_opacity(
+        mut self,
+        opacity: Option<crate::style::layer::StyleProperty<f32>>,
+        zoom: f64,
+    ) -> Self {
+        self.feature_opacity = opacity.map(|opacity| (opacity, zoom));
+        self.zoom = zoom;
+        self
+    }
+
+    /// Raises polygons to the feature's height instead of filling them flat.
+    pub fn with_extrusion(mut self, options: ExtrusionOptions) -> Self {
+        self.extrusion = Some(options);
+        self
+    }
+
+    /// Configures geometry subdivision for a globe tile.
+    pub fn with_globe_subdivision(
+        mut self,
+        granularity: u32,
+        clip_x_to_tile: bool,
+        extend_to_north_pole: bool,
+        extend_to_south_pole: bool,
+    ) -> Self {
+        self.subdivision_granularity = granularity.max(1);
+        self.clip_x_to_tile = clip_x_to_tile;
+        self.extend_to_north_pole = extend_to_north_pole;
+        self.extend_to_south_pole = extend_to_south_pole;
+        self
+    }
+
     fn update_feature_indices(&mut self) {
         let next_index = self.buffer.vertices.len();
         let indices = (next_index - self.current_index) as u32;
@@ -169,141 +267,176 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> ZeroTesse
         self.current_index = next_index;
     }
 
-    fn tessellate_strokes(&mut self) {
-        let path_builder = self.path_builder.replace(Path::builder());
+    fn tessellate_strokes(&mut self) -> GeoResult<()> {
+        let mut path = self.path_builder.replace(Path::builder()).build();
+        if self.line_elevation.is_some() {
+            path = line_elevation::clip_elevated_path(&path);
+        }
+        if self.split_corners {
+            path = sharp_corners::split(&path, self.sharp_corner_offset);
+        }
+        self.line_length = self.line_length.max(path_length(&path));
+        // A gradient measures its progress along the whole line, not from the tile.
+        let constructor = line_origin::StrokeOrigins {
+            origins: if self.line_gradient {
+                Vec::new()
+            } else {
+                line_origin::entry_distances(&path)
+            },
+            packed: self
+                .line_feature_style
+                .as_ref()
+                .map_or(PackedLine::LAYER, |style| style.pack(self.props())),
+        };
 
-        StrokeTessellator::new()
+        let join = self.feature_join();
+        let vertex_start = self.buffer.vertices.len();
+        let stroke_index_start = self.buffer.indices.len();
+        self.stroke_tessellator
             .tessellate_path(
-                &path_builder.build(),
-                &StrokeOptions::tolerance(DEFAULT_TOLERANCE),
-                &mut BuffersBuilder::new(&mut self.buffer, VertexConstructor {}),
+                &path,
+                &StrokeOptions::tolerance(DEFAULT_TOLERANCE)
+                    .with_line_cap(match self.stroke.cap {
+                        LineCap::Butt => lyon::tessellation::LineCap::Butt,
+                        LineCap::Round => lyon::tessellation::LineCap::Round,
+                        LineCap::Square => lyon::tessellation::LineCap::Square,
+                    })
+                    .with_line_join(match join {
+                        LineJoin::Miter => lyon::tessellation::LineJoin::Miter,
+                        LineJoin::Bevel => lyon::tessellation::LineJoin::Bevel,
+                        LineJoin::Round => lyon::tessellation::LineJoin::Round,
+                    })
+                    .with_miter_limit(self.stroke.miter_limit),
+                &mut BuffersBuilder::new(&mut self.buffer, constructor),
             )
-            .unwrap(); // TODO: Remove unwrap
+            .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
+        let max_normal = match join {
+            // Lyon's `miter_limit_is_exceeded` compares `|normal|` against `2.0 * miter_limit`.
+            LineJoin::Miter => (self.stroke.miter_limit * 2.0).max(2.0),
+            LineJoin::Bevel | LineJoin::Round => 2.0,
+        };
+        concave_join::split_unclipped_concave_joins(
+            &mut self.buffer,
+            vertex_start,
+            stroke_index_start,
+            max_normal,
+        );
+        if let Some(options) = &self.line_elevation {
+            let (metres, datum) = options.evaluate(self.props());
+            line_elevation::apply_elevation(
+                &mut self.buffer.vertices[vertex_start..],
+                metres,
+                datum,
+            );
+        }
+        Ok(())
     }
 
-    fn end(&mut self, close: bool) {
+    fn feature_join(&self) -> LineJoin {
+        self.join_property
+            .as_ref()
+            .and_then(|property| property.evaluate_for(self.props(), self.zoom))
+            .and_then(|name| crate::style::line_stroke::LineStroke::join_named(&name))
+            .unwrap_or(self.stroke.join)
+    }
+
+    fn end(&mut self, close: bool) -> GeoResult<()> {
         if self.path_open {
+            if close {
+                self.subdivide_closing_segment()?;
+            }
             self.path_builder.borrow_mut().end(close);
             self.path_open = false;
         }
+        self.contour_start = None;
+        self.contour_last = None;
+        Ok(())
     }
 
-    fn tessellate_fill(&mut self) {
+    fn tessellate_extrusion(&mut self, options: &ExtrusionOptions) -> GeoResult<()> {
+        let mut path = self.path_builder.replace(Path::builder()).build();
+        if let Some(buffer) = options.clip_buffer {
+            path = extrusion::clipped(&path, buffer);
+        }
+        let heights = extrusion::ExtrusionHeights::for_feature(options, self.props(), self.zoom);
+        let subdivision = crate::projection::globe::subdivision::FillSubdivisionOptions {
+            granularity: self.subdivision_granularity,
+            clip_x_to_tile: self.clip_x_to_tile,
+            extend_to_north_pole: self.extend_to_north_pole,
+            extend_to_south_pole: self.extend_to_south_pole,
+        };
+        extrusion::extrude_with_tessellator(
+            (&mut self.fill_tessellator, &mut self.earcut),
+            &path,
+            heights,
+            &mut self.buffer,
+            (
+                DEFAULT_TOLERANCE,
+                |buffer: &mut VertexBuffers<ShaderVertex, I>, start| {
+                    subdivide_triangles(buffer, start, subdivision)
+                        .map_err(|error| error.to_string())
+                },
+            ),
+        )
+        .map_err(GeozeroError::Geometry)?;
+        // Each polygon of a multipolygon is a building of its own, standing on its own ground.
+        self.update_feature_indices();
+        self.polygon_entries += 1;
+        Ok(())
+    }
+
+    fn tessellate_fill(&mut self) -> GeoResult<()> {
+        if let Some(options) = self.extrusion.clone() {
+            return self.tessellate_extrusion(&options);
+        }
         let path_builder = self.path_builder.replace(Path::builder());
-
-        FillTessellator::new()
-            .tessellate_path(
-                &path_builder.build(),
-                &FillOptions::tolerance(DEFAULT_TOLERANCE).with_fill_rule(FillRule::NonZero),
-                &mut BuffersBuilder::new(&mut self.buffer, VertexConstructor {}),
-            )
-            .unwrap(); // TODO: Remove unwrap
-    }
-}
-
-impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> GeomProcessor
-    for ZeroTessellator<I>
-{
-    fn xy(&mut self, x: f64, y: f64, _idx: usize) -> GeoResult<()> {
-        // log::info!("xy");
-
-        if self.is_point {
-            // log::info!("point");
-        } else if !self.path_open {
-            self.path_builder
-                .borrow_mut()
-                .begin(geom::point(x as f32, y as f32));
-            self.path_open = true;
-        } else {
-            self.path_builder
-                .borrow_mut()
-                .line_to(geom::point(x as f32, y as f32));
+        let index_start = self.buffer.indices.len();
+        let path = path_builder.build();
+        if self.outline_property.is_some() {
+            let outline_vertex_start = self.outline.vertices.len();
+            let outline_index_start = self.outline.indices.len();
+            self.stroke_tessellator
+                .tessellate_path(
+                    &path,
+                    &StrokeOptions::tolerance(DEFAULT_TOLERANCE)
+                        .with_line_width(outline::OUTLINE_WIDTH)
+                        .with_miter_limit(outline::OUTLINE_MITER_LIMIT),
+                    &mut BuffersBuilder::new(&mut self.outline, VertexConstructor {}),
+                )
+                .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
+            concave_join::split_unclipped_concave_joins(
+                &mut self.outline,
+                outline_vertex_start,
+                outline_index_start,
+                outline::MAX_OUTLINE_NORMAL,
+            );
         }
-        Ok(())
-    }
 
-    fn point_begin(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("point_begin");
-        self.is_point = true;
-        Ok(())
-    }
-
-    fn point_end(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("point_end");
-        self.is_point = false;
-        Ok(())
-    }
-
-    fn multipoint_begin(&mut self, _size: usize, _idx: usize) -> GeoResult<()> {
-        // log::info!("multipoint_begin");
-        Ok(())
-    }
-
-    fn multipoint_end(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("multipoint_end");
-        Ok(())
-    }
-
-    fn linestring_begin(&mut self, _tagged: bool, _size: usize, _idx: usize) -> GeoResult<()> {
-        // log::info!("linestring_begin");
-        Ok(())
-    }
-
-    fn linestring_end(&mut self, tagged: bool, _idx: usize) -> GeoResult<()> {
-        // log::info!("linestring_end");
-
-        self.end(false);
-
-        if tagged {
-            self.tessellate_strokes();
+        if !self
+            .earcut
+            .try_triangulate(&path, false, &mut self.buffer, |pos| {
+                ShaderVertex::new(pos, [0.0, 0.0])
+            })
+        {
+            self.fill_tessellator
+                .tessellate_path(
+                    &path,
+                    &FillOptions::tolerance(DEFAULT_TOLERANCE).with_fill_rule(FillRule::NonZero),
+                    &mut BuffersBuilder::new(&mut self.buffer, VertexConstructor {}),
+                )
+                .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
         }
-        Ok(())
-    }
-
-    fn multilinestring_begin(&mut self, _size: usize, _idx: usize) -> GeoResult<()> {
-        // log::info!("multilinestring_begin");
-        Ok(())
-    }
-
-    fn multilinestring_end(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("multilinestring_end");
-        self.tessellate_strokes();
-        Ok(())
-    }
-
-    fn polygon_begin(&mut self, _tagged: bool, _size: usize, _idx: usize) -> GeoResult<()> {
-        // log::info!("polygon_begin");
-        Ok(())
-    }
-
-    fn polygon_end(&mut self, tagged: bool, _idx: usize) -> GeoResult<()> {
-        // log::info!("polygon_end");
-
-        self.end(true);
-        if tagged {
-            if self.is_line_layer {
-                self.tessellate_strokes();
-            } else {
-                self.tessellate_fill();
-            }
-        }
-        Ok(())
-    }
-
-    fn multipolygon_begin(&mut self, _size: usize, _idx: usize) -> GeoResult<()> {
-        // log::info!("multipolygon_begin");
-        Ok(())
-    }
-
-    fn multipolygon_end(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("multipolygon_end");
-
-        if self.is_line_layer {
-            self.tessellate_strokes();
-        } else {
-            self.tessellate_fill();
-        }
-        Ok(())
+        subdivide_triangles(
+            &mut self.buffer,
+            index_start,
+            crate::projection::globe::subdivision::FillSubdivisionOptions {
+                granularity: self.subdivision_granularity,
+                clip_x_to_tile: self.clip_x_to_tile,
+                extend_to_north_pole: self.extend_to_north_pole,
+                extend_to_south_pole: self.extend_to_south_pole,
+            },
+        )
+        .map_err(|error| GeozeroError::Geometry(error.to_string()))
     }
 }
 
@@ -316,34 +449,37 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> PropertyP
         name: &str,
         value: &ColumnValue,
     ) -> geozero::error::Result<bool> {
-        self.feature_properties
-            .insert(name.to_string(), value.to_string());
+        if self.current_shared_props.is_none() {
+            if let Some(value) = property_value(value) {
+                self.feature_properties.insert(name.to_string(), value);
+            }
+        }
         Ok(false)
     }
 }
 
-impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> FeatureProcessor
-    for ZeroTessellator<I>
+impl<I> FeatureProcessor for ZeroTessellator<I>
+where
+    I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex + Copy + Into<u32>,
 {
-    fn feature_end(&mut self, _idx: u64) -> geozero::error::Result<()> {
-        self.update_feature_indices();
-        let color = if let Some(style) = &self.style_property {
-            if let Some(c) = style.evaluate(&self.feature_properties) {
-                [c.r as f32, c.g as f32, c.b as f32, c.a as f32]
-            } else {
-                tracing::debug!(
-                    "Style evaluation failed for feature properties: {:?}, style: {:?}",
-                    self.feature_properties,
-                    style
-                );
-                self.fallback_color
-            }
-        } else {
-            self.fallback_color
-        };
+    fn feature_begin(&mut self, idx: u64) -> geozero::error::Result<()> {
+        self.begin_feature(idx);
+        Ok(())
+    }
 
-        self.feature_colors.push(color);
-        self.feature_properties.clear();
+    fn geometry_begin(&mut self) -> geozero::error::Result<()> {
+        self.ensure_feature_state_synced();
+        Ok(())
+    }
+
+    fn feature_end(&mut self, _idx: u64) -> geozero::error::Result<()> {
+        self.finish_feature();
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+mod property;
+pub(crate) use property::property_value;
