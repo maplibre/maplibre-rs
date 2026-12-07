@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use cgmath::Vector2;
-use maplibre::context::MapContext;
+use maplibre::{context::MapContext, terrain::interaction::keep_camera_above_terrain};
 use winit::event::{DeviceEvent, KeyEvent, TouchPhase, WindowEvent};
 
 use crate::input::{
@@ -14,12 +14,15 @@ use crate::input::{
 
 mod camera_handler;
 mod debug_handler;
+mod inertia;
 mod pan_handler;
 mod pinch_handler;
+pub mod projection;
 mod query_handler;
 mod shift_handler;
 mod zoom_handler;
 
+/// Accumulates window gestures and applies camera changes when the next frame updates.
 pub struct InputController {
     pinch_handler: PinchHandler,
     pan_handler: PanHandler,
@@ -31,16 +34,7 @@ pub struct InputController {
 }
 
 impl InputController {
-    /// Creates a new input controller.
-    ///
-    /// # Arguments
-    ///
-    /// * `speed`: How fast animation should go. Default is 1.0. 2.0 is a speedup of 2.
-    /// * `sensitivity`: How much impact an action has. Default is 10px for pressing the forward
-    /// key for example.
-    ///
-    /// returns: InputController
-    ///
+    /// Sets movement speed, camera/keyboard sensitivity and wheel zoom sensitivity.
     pub fn new(speed: f64, sensitivity: f64, zoom_sensitivity: f64) -> Self {
         Self {
             pinch_handler: PinchHandler::default(),
@@ -53,6 +47,7 @@ impl InputController {
         }
     }
 
+    /// Leaves raw device events unconsumed; navigation is driven by window events.
     pub fn device_input(&mut self, _event: &DeviceEvent) -> bool {
         false
     }
@@ -121,12 +116,15 @@ impl InputController {
     }
 }
 
+/// Applies accumulated input and time-dependent motion to the map frame.
 pub trait UpdateState {
+    /// Advances input effects by the elapsed time since the preceding frame.
     fn update_state(&mut self, state: &mut MapContext, dt: Duration);
 }
 
 impl UpdateState for InputController {
     fn update_state(&mut self, map_context: &mut MapContext, dt: Duration) {
+        let before = view_snapshot(map_context);
         self.pan_handler.update_state(map_context, dt);
         self.pinch_handler.update_state(map_context, dt);
         self.zoom_handler.update_state(map_context, dt);
@@ -134,5 +132,30 @@ impl UpdateState for InputController {
         self.shift_handler.update_state(map_context, dt);
         self.query_handler.update_state(map_context, dt);
         self.debug_handler.update_state(map_context, dt);
+
+        // Only a view the handlers moved is lifted out of the terrain, as GL JS applies its
+        // camera update after a handler changed the transform; elevation data arriving under a
+        // resting camera leaves it where it is.
+        if view_snapshot(map_context) != before {
+            let MapContext {
+                style,
+                view_state,
+                world,
+                ..
+            } = map_context;
+            keep_camera_above_terrain(style, view_state, world);
+        }
     }
+}
+
+/// The parts of the view the input handlers change.
+fn view_snapshot(map_context: &MapContext) -> (Vector2<f64>, f64, f64, f64) {
+    let camera = map_context.view_state.camera();
+    let position = camera.position();
+    (
+        Vector2::new(position.x, position.y),
+        camera.get_pitch().0,
+        camera.get_bearing().0,
+        map_context.view_state.zoom().value(),
+    )
 }

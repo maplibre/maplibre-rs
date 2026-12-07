@@ -1,53 +1,143 @@
-//! Vector tile data utilities.
+//! Named vector, image, elevation and GeoJSON source definitions.
+
+use std::{
+    collections::{hash_map::RandomState, HashMap},
+    hash::{BuildHasher, Hasher},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 
-/// String url to a tile.
+/// Tile URL template, which may contain `{z}`, `{x}` and `{y}` placeholders.
 pub type TileUrl = String;
 
-/// String url to a JSON tile.
+/// URL of a TileJSON metadata document, distinct from an individual tile URL.
 pub type TileJSONUrl = String;
 
 /// Tiles can be positioned using either the xyz coordinates or the TMS (Tile Map Service) protocol.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TileAddressingScheme {
+    /// Rows start at the north edge of the world.
     #[serde(rename = "xyz")]
+    #[default]
     XYZ,
+    /// Rows start at the south edge; the tile loader flips the Y coordinate.
     #[serde(rename = "tms")]
     TMS,
-}
-
-impl Default for TileAddressingScheme {
-    fn default() -> Self {
-        TileAddressingScheme::XYZ
-    }
 }
 
 /// GeoJSON data — either an inline JSON value or a URL pointing to a GeoJSON file.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum GeoJsonData {
+    /// Address of a GeoJSON document.
     Url(String),
-    Inline(serde_json::Value),
+    /// Embedded feature, feature collection or geometry JSON, shared by every request.
+    Inline(Arc<serde_json::Value>),
 }
 
-/// Source properties for a GeoJSON source.
+/// Feature property that replaces the feature id, as the style specification's `promoteId`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PromoteId {
+    /// One property for every layer of the source.
+    Property(String),
+    /// A property for each source layer; GeoJSON has the single layer `_geojson`.
+    PerLayer(HashMap<String, String>),
+}
+
+/// The vector tile layer name GeoJSON features are tiled into, as GL JS names it.
+pub const GEOJSON_LAYER: &str = "_geojson";
+
+/// GeoJSON source declaration; workers fetch URL data, index it once per generation and tile it.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GeoJsonSource {
+    /// Embedded geometry or a document URL.
     pub data: GeoJsonData,
+    /// Upper zoom the source is tiled at; deeper views overzoom it. GL JS defaults to 18.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maxzoom: Option<u8>,
+    /// Pixels of a 512-pixel tile that the geometry of a tile extends past its edge. GL JS
+    /// defaults to 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<u32>,
+    /// Lower source zoom; nothing is tiled below it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minzoom: Option<u8>,
+    /// Property whose value becomes the feature id.
+    #[serde(rename = "promoteId", default, skip_serializing_if = "Option::is_none")]
+    pub promote_id: Option<PromoteId>,
+    /// Numbers features without an id by their position in the document.
+    #[serde(rename = "generateId", default, skip_serializing_if = "is_false")]
+    pub generate_id: bool,
+    /// Groups nearby points into clusters that carry `cluster`, `point_count` and
+    /// `point_count_abbreviated`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cluster: bool,
+    /// Pixel radius, on a 512-pixel tile, within which points cluster; 50 when absent.
+    #[serde(
+        rename = "clusterRadius",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_radius: Option<f64>,
+    /// Highest zoom that clusters; one below `maxzoom` when absent.
+    #[serde(
+        rename = "clusterMaxZoom",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_max_zoom: Option<u8>,
+    /// Fewest points that make a cluster; 2 when absent.
+    #[serde(
+        rename = "clusterMinPoints",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_min_points: Option<usize>,
+    /// Properties aggregated over the points of each cluster: a name for each
+    /// `[operator, map expression]`.
+    #[serde(
+        rename = "clusterProperties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_properties: Option<serde_json::Value>,
+    /// Keeps only the features this filter accepts, before any clustering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
+    /// Identifies this version of the data. It is unique per parsed style and per change, so
+    /// workers that share one cache never mix up two documents of the same source name, and a
+    /// changed value makes them load and index the data again. It is serialized, so the tile
+    /// requests a worker receives as messages keep the value and share one cached index.
+    #[serde(default = "fresh_generation")]
+    pub generation: u64,
 }
 
-/// Source properties for tiles or rasters.
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// A generation no other source version has, without any global counter.
+pub fn fresh_generation() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
+/// The GL JS default for a GeoJSON source's `maxzoom`.
+pub const GEOJSON_DEFAULT_MAXZOOM: u8 = 18;
+
+/// The deepest zoom GeoJSON is tiled at. Features are not clipped, so deeper tiles would place
+/// vertices beyond the vector tile grid's integer range; deeper views overzoom this level.
+pub const GEOJSON_MAX_TILED_ZOOM: u8 = 18;
+
+/// TileJSON-compatible addressing shared by vector and raster image sources.
+/// Raster sources additionally use `tile_size` to choose their visible tile zoom.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VectorSource {
     /// String which contains attribution information for the used tiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attribution: Option<String>,
-    /// The bounds in which tiles are available.
+    /// Declared availability bounds as `(west, south, east, north)` in geographic degrees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<(f64, f64, f64, f64)>,
     /// Max zoom level at which tiles are available.
@@ -56,24 +146,137 @@ pub struct VectorSource {
     /// Min zoom level at which tiles are available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minzoom: Option<u8>,
-    // TODO: promoteId
+    /// Y-axis convention for tile URL expansion; omission uses XYZ.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<TileAddressingScheme>,
     /// Array of URLs which can contain place holders like {x}, {y}, {z}.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiles: Option<Vec<TileUrl>>,
-    // url: Option<TileJSONUrl>,
-    // TODO volatile
+    /// Edge length in pixels of one tile; raster sources are often 256, the default is 512.
+    #[serde(rename = "tileSize", skip_serializing_if = "Option::is_none")]
+    pub tile_size: Option<u32>,
+    /// URL of a TileJSON document that supplies the tile URLs and zoom range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<TileJSONUrl>,
 }
 
+/// How elevation in meters is packed into 8-bit RGB channels of a `raster-dem` tile.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DemEncoding {
+    /// Mapbox Terrain-RGB: `(R * 256 * 256 + G * 256 + B) / 10 - 10000`.
+    #[default]
+    #[serde(rename = "mapbox")]
+    Mapbox,
+    /// Terrarium: `R * 256 + G + B / 256 - 32768`.
+    #[serde(rename = "terrarium")]
+    Terrarium,
+    /// Channel factors and base shift taken from the source definition.
+    #[serde(rename = "custom")]
+    Custom,
+}
+
+/// Source properties for elevation tiles.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct RasterDemSource {
+    /// String which contains attribution information for the used tiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
+    /// Declared availability bounds as `(west, south, east, north)` in geographic degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<(f64, f64, f64, f64)>,
+    /// Max zoom level at which tiles are available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maxzoom: Option<u8>,
+    /// Min zoom level at which tiles are available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minzoom: Option<u8>,
+    /// Array of URLs which can contain place holders like {x}, {y}, {z}.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles: Option<Vec<TileUrl>>,
+    /// URL of a TileJSON document that supplies the tile URLs and zoom range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<TileJSONUrl>,
+    /// Nominal tile size in pixels used for zoom selection; omission defaults to 512.
+    #[serde(rename = "tileSize", default = "default_dem_tile_size")]
+    pub tile_size: u32,
+    /// Elevation packing of the tile pixels.
+    #[serde(default)]
+    pub encoding: DemEncoding,
+    /// Red channel factor for the `custom` encoding.
+    #[serde(rename = "redFactor", default = "default_channel_factor")]
+    pub red_factor: f64,
+    /// Green channel factor for the `custom` encoding.
+    #[serde(rename = "greenFactor", default = "default_channel_factor")]
+    pub green_factor: f64,
+    /// Blue channel factor for the `custom` encoding.
+    #[serde(rename = "blueFactor", default = "default_channel_factor")]
+    pub blue_factor: f64,
+    /// Value subtracted after channel weighting for the `custom` encoding.
+    #[serde(rename = "baseShift", default)]
+    pub base_shift: f64,
+}
+
+fn default_dem_tile_size() -> u32 {
+    512
+}
+
+fn default_channel_factor() -> f64 {
+    1.0
+}
+
+impl RasterDemSource {
+    /// Returns `[red, green, blue, base_shift]` such that
+    /// `elevation = R * red + G * green + B * blue - base_shift` for 0..=255 channel values.
+    pub fn unpack_vector(&self) -> [f64; 4] {
+        match self.encoding {
+            DemEncoding::Mapbox => [6553.6, 25.6, 0.1, 10000.0],
+            DemEncoding::Terrarium => [256.0, 1.0, 1.0 / 256.0, 32768.0],
+            DemEncoding::Custom => [
+                self.red_factor,
+                self.green_factor,
+                self.blue_factor,
+                self.base_shift,
+            ],
+        }
+    }
+}
+
+/// Data source selected by the JSON `type` field.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type")]
 pub enum Source {
+    /// Vector tile geometry and feature properties.
     #[serde(rename = "vector")]
     Vector(VectorSource),
+    /// Raster image tiles, using the same URL and TileJSON fields as vector sources.
     #[serde(rename = "raster")]
-    Raster(VectorSource), // FIXME: Does it make sense that a raster have a VectorSource?
+    Raster(VectorSource),
+    /// Packed elevation images consumed by terrain, hillshade and relief rendering.
+    #[serde(rename = "raster-dem")]
+    RasterDem(RasterDemSource),
+    /// GeoJSON features declared inline or by document URL.
     #[serde(rename = "geojson")]
     GeoJson(GeoJsonSource),
+    /// One image stretched over four geographic corners.
+    #[serde(rename = "image")]
+    Image(ImageSource),
 }
+
+/// An image placed on the map by the longitude and latitude of its corners.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ImageSource {
+    /// Location of the image file.
+    pub url: String,
+    /// `[longitude, latitude]` of the top left, top right, bottom right and bottom left
+    /// corners of the image.
+    pub coordinates: [[f64; 2]; 4],
+    /// Identifies this version of the picture: a new one, even from the same URL, is fetched
+    /// again, as GL JS `updateImage` loads it again. Serialized so workers that receive the
+    /// style as a message share the cached picture.
+    #[serde(default = "fresh_generation")]
+    pub generation: u64,
+}
+
+#[cfg(test)]
+mod tests;

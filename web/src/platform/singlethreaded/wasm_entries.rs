@@ -2,37 +2,37 @@ use std::{mem, rc::Rc, sync::OnceLock};
 
 use maplibre::{
     benchmarking::io::{
-        apc::{AsyncProcedure, Input, Message},
+        apc::{AsyncProcedure, Input},
         source_client::{HttpSourceClient, SourceClient},
     },
-    environment::OffscreenKernel,
+    environment::{OffscreenKernel, OffscreenKernelConfig},
     io::apc::CallError,
 };
-use thiserror::Error;
 use wasm_bindgen::prelude::*;
 use web_sys::DedicatedWorkerGlobalScope;
 
 use crate::{
     error::JSError,
     platform::{
+        http_client::WHATWGFetchHttpClient,
         singlethreaded::{
             apc::{ReceivedType, WebMessageTag},
-            transferables::FlatBufferTransferable,
             PassingContext, UsedContext,
         },
         UsedOffscreenKernelEnvironment,
     },
-    WHATWGFetchHttpClient,
 };
 
-static CONFIG: OnceLock<String> = OnceLock::new();
+/// Parsed once so every call this worker serves shares the configuration's asset cache.
+static CONFIG: OnceLock<OffscreenKernelConfig> = OnceLock::new();
 
-fn kernel_config() -> &'static str {
-    CONFIG.get().map(move |t| t.as_str()).unwrap_or("{}")
+fn kernel_config() -> OffscreenKernelConfig {
+    CONFIG.get().cloned().unwrap_or_default()
 }
 
 #[wasm_bindgen]
 pub fn set_kernel_config(config: String) {
+    let config = serde_json::from_str(&config).expect("invalid kernel config");
     CONFIG.set(config).expect("failed to set kernel config")
 }
 
@@ -48,7 +48,7 @@ pub async fn singlethreaded_process_data(procedure_ptr: u32, input: String) -> R
     })?;
 
     let context = PassingContext {
-        source_client: SourceClient::new(HttpSourceClient::new(WHATWGFetchHttpClient::default())),
+        source_client: SourceClient::new(HttpSourceClient::new(WHATWGFetchHttpClient)),
     };
 
     if let Ok(global) = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>() {
@@ -66,16 +66,12 @@ pub async fn singlethreaded_process_data(procedure_ptr: u32, input: String) -> R
     procedure(
         input,
         context,
-        UsedOffscreenKernelEnvironment::create(serde_json::from_str(&kernel_config()).unwrap()),
+        UsedOffscreenKernelEnvironment::create(kernel_config()),
     )
     .await?;
 
     Ok(())
 }
-
-#[derive(Error, Debug)]
-#[error("unable to deserialize message sent by postMessage()")]
-pub struct DeserializeMessage;
 
 /// Entry point invoked by the main thread. Receives data on the main thread and makes it available
 /// to the renderer.
@@ -92,10 +88,7 @@ pub fn singlethreaded_receive_data(
         buffer.byte_length()
     );
 
-    let message = Message::new(
-        tag.to_static(),
-        Box::new(FlatBufferTransferable::from_array_buffer(tag, buffer)),
-    );
+    let message = super::apc::decode_message(tag, buffer)?;
 
     // FIXME: Can we make this call safe? check if it was cloned before?
     let received: Rc<ReceivedType> = unsafe { Rc::from_raw(received_ptr) };

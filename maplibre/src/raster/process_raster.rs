@@ -1,3 +1,7 @@
+//! Raster image decoding and worker result delivery.
+
+#![deny(missing_docs)]
+
 use std::marker::PhantomData;
 
 use image::RgbaImage;
@@ -5,40 +9,60 @@ use thiserror::Error;
 
 use crate::{
     coords::WorldTileCoords,
-    io::apc::Context,
-    raster::transferables::{LayerRaster, RasterTransferables},
+    io::apc::{Context, SendError},
+    raster::{
+        transferables::{LayerRaster, RasterTransferables},
+        RasterSourceId,
+    },
 };
 
+/// Failure decoding image bytes or returning pixels to the caller.
 #[derive(Error, Debug)]
 pub enum ProcessRasterError {
-    /// Error during processing of the pipeline
-    #[error("processing data in pipeline failed")]
-    Processing(Box<dyn std::error::Error>),
+    /// Source bytes could not be decoded as an image.
+    #[error("decoding raster tile failed")]
+    Decoding {
+        /// Underlying image decoder error.
+        #[source]
+        source: image::ImageError,
+    },
+    /// The caller could not receive the decoded image.
+    #[error("sending raster result failed")]
+    Send(#[source] SendError),
 }
 
+/// Grid location associated with one source image.
 pub struct RasterTileRequest {
+    /// Tile whose image is being decoded.
     pub coords: WorldTileCoords,
+    /// Source whose image is being decoded.
+    pub source: RasterSourceId,
 }
 
+/// Decodes source bytes into RGBA8 pixels and sends them through the reply context.
+/// Decoder and transport failures retain their original causes.
 pub fn process_raster_tile<T: RasterTransferables, C: Context>(
     data: &[u8],
     tile_request: RasterTileRequest,
     context: &mut ProcessRasterContext<T, C>,
 ) -> Result<(), ProcessRasterError> {
     let coords = &tile_request.coords;
-    let img = image::load_from_memory(data).unwrap();
+    let img =
+        image::load_from_memory(data).map_err(|source| ProcessRasterError::Decoding { source })?;
     let rgba = img.to_rgba8();
 
-    context.layer_raster_finished(coords, "raster".to_string(), rgba)?;
+    context.layer_raster_finished(coords, tile_request.source, rgba)?;
 
     Ok(())
 }
+/// Reply endpoint for decoded raster layers.
 pub struct ProcessRasterContext<T: RasterTransferables, C: Context> {
     context: C,
     phantom_t: PhantomData<T>,
 }
 
 impl<T: RasterTransferables, C: Context> ProcessRasterContext<T, C> {
+    /// Uses the supplied endpoint for each decoded layer.
     pub fn new(context: C) -> Self {
         Self {
             context,
@@ -51,36 +75,11 @@ impl<T: RasterTransferables, C: Context> ProcessRasterContext<T, C> {
     fn layer_raster_finished(
         &mut self,
         coords: &WorldTileCoords,
-        layer_name: String,
+        source: RasterSourceId,
         image_data: RgbaImage,
     ) -> Result<(), ProcessRasterError> {
         self.context
-            .send_back(T::LayerRaster::build_from(*coords, layer_name, image_data))
-            .map_err(|e| ProcessRasterError::Processing(Box::new(e)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::process_raster_tile;
-    use crate::{
-        coords::ZoomLevel,
-        io::apc::tests::DummyContext,
-        raster::{
-            process_raster::{ProcessRasterContext, RasterTileRequest},
-            DefaultRasterTransferables,
-        },
-    };
-
-    #[test] // TODO: Add proper tile byte array
-    #[ignore]
-    fn test() {
-        let _output = process_raster_tile(
-            &[0],
-            RasterTileRequest {
-                coords: (0, 0, ZoomLevel::default()).into(),
-            },
-            &mut ProcessRasterContext::<DefaultRasterTransferables, _>::new(DummyContext),
-        );
+            .send_back(T::LayerRaster::build_from(*coords, source, image_data))
+            .map_err(ProcessRasterError::Send)
     }
 }

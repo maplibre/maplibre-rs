@@ -1,40 +1,52 @@
-//! Specifies the instructions which are going to be sent to the GPU. Render commands can be concatenated
-//! into a new render command which executes multiple instruction sets.
+//! Fill, line and circle commands that skip draws until GPU geometry and paint are ready.
 use crate::{
     render::{
         eventually::{Eventually, Eventually::Initialized},
+        projection::ProjectionGpuResources,
         render_phase::{LayerItem, PhaseItem, RenderCommand, RenderCommandResult},
-        resource::TrackedRenderPass,
         tile_view_pattern::WgpuTileViewPattern,
-        INDEX_FORMAT,
     },
     tcs::world::World,
-    vector::{LinePipeline, VectorBufferPool, VectorPipeline},
+    vector::{CirclePipeline, ExtrusionPipeline, LinePipeline, VectorBufferPool, VectorPipeline},
 };
 
+/// Binds the polygon-fill pipeline and the item's view or flat projection.
 pub struct SetVectorTilePipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetVectorTilePipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        item: &P,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(Initialized(pipeline)) = world.resources.get::<Eventually<VectorPipeline>>()
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<VectorPipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
         else {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_render_pipeline(pipeline);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
         RenderCommandResult::Success
     }
 }
 
-pub struct DrawVectorTile;
-impl RenderCommand<LayerItem> for DrawVectorTile {
+/// Draws the tile's matching style-layer geometry with tile, layer and feature metadata.
+///
+/// With `RUNS`, a layer whose pattern varies by feature is drawn one run of features at a
+/// time, each with the image its pattern names bound at the second bind group.
+pub struct DrawVectorTile<const RUNS: bool = false>;
+impl<const RUNS: bool> RenderCommand<LayerItem> for DrawVectorTile<RUNS> {
     fn render<'w>(
         world: &'w World,
         item: &LayerItem,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(buffer_pool), Initialized(tile_view_pattern))) =
             world.resources.query::<(
@@ -58,7 +70,6 @@ impl RenderCommand<LayerItem> for DrawVectorTile {
 
         let source_shape = &item.source_shape;
 
-        // Uses stencil value of requested tile and the shape of the requested tile
         let reference = source_shape.coords().stencil_reference_value_3d() as u32;
 
         tracing::trace!(
@@ -76,14 +87,14 @@ impl RenderCommand<LayerItem> for DrawVectorTile {
 
         pass.set_stencil_reference(reference);
 
-        pass.set_index_buffer(buffer_pool.indices().slice(index_range), INDEX_FORMAT);
-        pass.set_vertex_buffer(
-            0,
-            buffer_pool.vertices().slice(entry.vertices_buffer_range()),
-        );
-        let tile_view_pattern_buffer = source_shape
-            .buffer_range()
-            .expect("tile_view_pattern needs to be uploaded first"); // FIXME tcs
+        let whole = world
+            .resources
+            .get::<crate::render::tracked_pass::DrawCapabilities>()
+            .is_some_and(|capabilities| capabilities.base_vertex);
+        let (first, base_vertex) = buffer_pool.bind_layer(pass, entry, (3, whole));
+        let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
+            return RenderCommandResult::Failure;
+        };
         pass.set_vertex_buffer(
             1,
             tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
@@ -94,33 +105,244 @@ impl RenderCommand<LayerItem> for DrawVectorTile {
                 .metadata()
                 .slice(entry.layer_metadata_buffer_range()),
         );
-        pass.set_vertex_buffer(
-            3,
-            buffer_pool
-                .feature_metadata()
-                .slice(entry.feature_metadata_buffer_range()),
-        );
-        pass.draw_indexed(entry.indices_range(), 0, 0..1);
+        if let Some(run) = &item.run {
+            pass.draw_indexed(
+                first + run.range.start..first + run.range.end,
+                base_vertex,
+                0..1,
+            );
+            return RenderCommandResult::Success;
+        }
+        let runs = RUNS
+            .then(|| buffer_pool.pattern_runs(item.tile.coords, &item.style_layer))
+            .flatten();
+        let Some(runs) = runs else {
+            pass.draw_indexed(
+                first..first + entry.indices_range().len() as u32,
+                base_vertex,
+                0..1,
+            );
+            return RenderCommandResult::Success;
+        };
+        let patterns = world.resources.get::<super::pattern::PatternResources>();
+        let dashes = world.resources.get::<super::line_dash::LineDashResources>();
+        let is_line = entry.style_layer.type_ == "line";
+        for (key, range) in runs {
+            let image = if is_line {
+                dashes.and_then(|dashes| dashes.image_binding(*key))
+            } else {
+                patterns.and_then(|patterns| patterns.image_binding(*key))
+            };
+            let Some(image) = image else {
+                continue;
+            };
+            pass.set_bind_group(1, image, &[]);
+            pass.draw_indexed(first + range.start..first + range.end, base_vertex, 0..1);
+        }
 
         RenderCommandResult::Success
     }
 }
 
+/// Binds the line pipeline and dash atlas; elevated structures use depth-aware drawing on terrain.
 pub struct SetLineTilePipeline;
-impl<P: PhaseItem> RenderCommand<P> for SetLineTilePipeline {
+impl RenderCommand<LayerItem> for SetLineTilePipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(Initialized(pipeline)) = world.resources.get::<Eventually<LinePipeline>>() else {
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<LinePipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
+        else {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_render_pipeline(pipeline);
+        let spatial = world
+            .resources
+            .get::<crate::terrain::TerrainFrame>()
+            .is_some_and(|frame| frame.active)
+            && world
+                .resources
+                .get::<Eventually<VectorBufferPool>>()
+                .and_then(|pool| match pool {
+                    Initialized(pool) => pool.index().get_layers(item.tile.coords),
+                    _ => None,
+                })
+                .and_then(|layers| {
+                    layers
+                        .iter()
+                        .find(|entry| entry.style_layer.id == item.style_layer)
+                })
+                .is_some_and(|entry| super::structures::kind(&entry.style_layer).is_some());
+        pass.set_pipeline(if spatial { &pipeline.1 } else { &pipeline.0 });
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
+        let Some(dashes) = world.resources.get::<super::line_dash::LineDashResources>() else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_bind_group(1, dashes.binding(&item.style_layer), &[]);
         RenderCommandResult::Success
     }
 }
 
+/// Binds the circle pipeline and the item's view or flat projection.
+pub struct SetCircleTilePipeline;
+impl<P: PhaseItem> RenderCommand<P> for SetCircleTilePipeline {
+    fn render<'w>(
+        world: &'w World,
+        item: &P,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<CirclePipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
+        else {
+            return RenderCommandResult::Failure;
+        };
+
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
+        RenderCommandResult::Success
+    }
+}
+
+/// Binds the pattern pipeline and the pattern of the item's layer.
+pub struct SetPatternTilePipeline;
+impl RenderCommand<LayerItem> for SetPatternTilePipeline {
+    fn render<'w>(
+        world: &'w World,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let (Some(patterns), Some(Initialized(projection_resources))) = (
+            world.resources.get::<super::pattern::PatternResources>(),
+            world.resources.get::<Eventually<ProjectionGpuResources>>(),
+        ) else {
+            return RenderCommandResult::Failure;
+        };
+        let binding = patterns.binding(&item.style_layer);
+        if binding.is_none() && !patterns.is_per_feature(&item.style_layer) {
+            return RenderCommandResult::Failure;
+        }
+        let Some(pipeline) = patterns.pipeline() else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
+        if let Some(binding) = binding {
+            pass.set_bind_group(1, binding, &[]);
+        }
+        RenderCommandResult::Success
+    }
+}
+
+/// Binds one pass of the extrusion pipeline and the item's view or flat projection.
+pub struct SetExtrusionPipeline<const PASS: u8>;
+/// The pass an extrusion draw belongs to.
+pub mod extrusion_pass {
+    /// Depth only.
+    pub const DEPTH: u8 = 0;
+    /// Colour once per pixel.
+    pub const COLOR: u8 = 1;
+    /// Stencil reset.
+    pub const CLEAR: u8 = 2;
+    /// Colour from an image, once per pixel.
+    pub const PATTERN: u8 = 3;
+}
+
+impl<P: PhaseItem, const PASS: u8> RenderCommand<P> for SetExtrusionPipeline<PASS> {
+    fn render<'w>(
+        world: &'w World,
+        item: &P,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<ExtrusionPipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
+        else {
+            return RenderCommandResult::Failure;
+        };
+
+        pass.set_pipeline(match PASS {
+            extrusion_pass::DEPTH => &pipeline.depth,
+            extrusion_pass::COLOR => &pipeline.color,
+            extrusion_pass::PATTERN => &pipeline.pattern,
+            _ => &pipeline.clear,
+        });
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
+        RenderCommandResult::Success
+    }
+}
+
+/// Binds and draws a polygon bucket filled with a repeating image.
+pub type DrawPatternTiles = (SetPatternTilePipeline, DrawVectorTile<true>);
+/// Binds the image of the item's layer at the second bind group.
+pub struct SetPatternBindGroup;
+impl RenderCommand<LayerItem> for SetPatternBindGroup {
+    fn render<'w>(
+        world: &'w World,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some(patterns) = world.resources.get::<super::pattern::PatternResources>() else {
+            return RenderCommandResult::Failure;
+        };
+        match patterns.binding(&item.style_layer) {
+            Some(binding) => pass.set_bind_group(1, binding, &[]),
+            None if patterns.is_per_feature(&item.style_layer) => {}
+            None => return RenderCommandResult::Failure,
+        }
+        RenderCommandResult::Success
+    }
+}
+
+/// Draws an extruded bucket into depth only.
+pub type DrawExtrusionDepth = (
+    SetExtrusionPipeline<{ extrusion_pass::DEPTH }>,
+    DrawVectorTile,
+);
+/// Draws an extruded bucket where its depth pass left the nearest surface, once per pixel.
+pub type DrawExtrusionColor = (
+    SetExtrusionPipeline<{ extrusion_pass::COLOR }>,
+    DrawVectorTile,
+);
+/// Draws an extruded bucket from an image, once per pixel.
+pub type DrawExtrusionPatternColor = (
+    SetExtrusionPipeline<{ extrusion_pass::PATTERN }>,
+    SetPatternBindGroup,
+    DrawVectorTile<true>,
+);
+/// Resets the stencil bit the colour draw marked.
+pub type DrawExtrusionClear = (
+    SetExtrusionPipeline<{ extrusion_pass::CLEAR }>,
+    DrawVectorTile,
+);
+/// Binds and draws a polygon-fill bucket when both commands succeed.
 pub type DrawVectorTiles = (SetVectorTilePipeline, DrawVectorTile);
-pub type DrawLineTiles = (SetLineTilePipeline, DrawVectorTile);
+/// Binds and draws a stroked-line bucket when both commands succeed.
+pub type DrawLineTiles = (SetLineTilePipeline, DrawVectorTile<true>);
+/// Binds and draws a circle bucket when both commands succeed.
+pub type DrawCircleTiles = (SetCircleTilePipeline, DrawVectorTile);

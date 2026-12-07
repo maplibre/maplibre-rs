@@ -1,9 +1,16 @@
+//! Background paint, sky and atmosphere drawing for flat and globe views.
+
+#![deny(missing_docs)]
+
 use crate::{environment::Environment, plugin::Plugin};
 
+pub(crate) mod pattern;
 pub mod queue_system;
 pub mod render_commands;
 pub mod resource_system;
 
+/// Registers background GPU resources and queue systems after the render stages exist.
+/// The render plugin must be built before this plugin.
 pub struct BackgroundPlugin;
 
 impl Default for BackgroundPlugin {
@@ -23,6 +30,21 @@ impl<E: Environment> Plugin<E> for BackgroundPlugin {
         world.resources.insert(
             crate::render::eventually::Eventually::<
                 crate::background::resource_system::BackgroundRenderPipeline,
+            >::Uninitialized,
+        );
+        world.resources.insert(
+            crate::render::eventually::Eventually::<
+                crate::background::resource_system::GlobeBackgroundRenderPipeline,
+            >::Uninitialized,
+        );
+        world.resources.insert(
+            crate::render::eventually::Eventually::<
+                crate::background::resource_system::AtmosphereRenderPipeline,
+            >::Uninitialized,
+        );
+        world.resources.insert(
+            crate::render::eventually::Eventually::<
+                crate::background::resource_system::SkyRenderPipeline,
             >::Uninitialized,
         );
 

@@ -1,8 +1,8 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    marker::PhantomData,
-};
+//! Vector decoding, style evaluation and worker result production.
+
+#![deny(missing_docs)]
+
+use std::{collections::HashSet, marker::PhantomData};
 
 use geozero::{
     mvt::{tile, Message},
@@ -11,19 +11,24 @@ use geozero::{
 use thiserror::Error;
 
 use crate::{
-    coords::WorldTileCoords,
+    coords::{WorldTileCoords, EXTENT},
     io::{
         apc::{Context, SendError},
         geometry_index::{IndexProcessor, IndexedGeometry, TileIndex},
     },
-    render::{
-        shaders::{ShaderSymbolVertex, ShaderSymbolVertexNew},
-        ShaderVertex,
+    projection::{globe::subdivision::granularity_for_zoom, ProjectionType},
+    render::ShaderVertex,
+    sdf::{assets::SymbolAssetError, tessellation::TextTessellator},
+    style::{
+        expression::{FeatureProperties, Value},
+        filter::{FeatureContext, Filter, GeometryType},
+        layer::{LayerPaint, StyleLayer},
     },
-    sdf::{tessellation::TextTessellator, tessellation_new::TextTessellatorNew, Feature},
-    style::layer::{LayerPaint, StyleLayer},
     vector::{
-        tessellation::{IndexDataType, OverAlignedVertexBuffer, ZeroTessellator},
+        tessellation::{
+            CircleOptions, ExtrusionOptions, IndexDataType, OverAlignedVertexBuffer,
+            ZeroTessellator,
+        },
         transferables::{
             LayerIndexed, LayerMissing, LayerTessellated, SymbolLayerTessellated, TileTessellated,
             VectorTransferables,
@@ -31,299 +36,264 @@ use crate::{
     },
 };
 
+/// Failure decoding vector tile bytes or returning processed results.
 #[derive(Error, Debug)]
 pub enum ProcessVectorError {
     /// Sending of results failed
     #[error("sending data back through context failed")]
-    SendError(SendError),
-    /// Error when decoding e.g. the protobuf file
-    #[error("decoding failed")]
-    Decoding(Cow<'static, str>),
+    SendError(#[source] SendError),
+    /// The source bytes are not a decodable vector tile.
+    #[error("decoding vector tile {coords} failed: {source}")]
+    Decoding {
+        /// Tile whose protocol buffer could not be decoded.
+        coords: WorldTileCoords,
+        /// Underlying protocol-buffer decoder failure.
+        #[source]
+        source: Box<dyn std::error::Error>,
+    },
+    /// A glyph range or sprite could not be fetched, so the tile's symbols would be incomplete.
+    #[error("loading symbol assets failed")]
+    SymbolAssets(#[source] SymbolAssetError),
+}
+
+/// Scale from a layer's declared coordinate extent to the 4096 grid the shaders expect, so a
+/// producer emitting 8192 keeps its precision instead of landing twice as far from the origin.
+pub fn extent_scale(layer: &tile::Layer) -> f64 {
+    match layer.extent {
+        Some(extent) if extent > 0 => EXTENT / f64::from(extent),
+        _ => 1.0,
+    }
 }
 
 /// A request for a tile at the given coordinates and in the given layers.
 pub struct VectorTileRequest {
+    /// Tile grid used to scale its geometry and index.
     pub coords: WorldTileCoords,
+    /// Style entries to evaluate against the source layers.
     pub layers: HashSet<StyleLayer>,
+    /// Projection controlling globe subdivision of tile geometry.
+    pub projection: ProjectionType,
+    /// The zoom the tile is drawn at when that is past the last zoom of its source, so its
+    /// geometry is magnified; zero when the tile is drawn at its own zoom.
+    pub overscaled_zoom: u8,
 }
 
-/// Resolve the properties of an MVT feature into a HashMap of string key-value pairs,
-/// using the layer's keys/values dictionaries.
-fn resolve_feature_properties(
+impl VectorTileRequest {
+    /// The zoom style expressions are evaluated at: the zoom the tile is magnified to, which is
+    /// the tile's own when it is not.
+    pub fn style_zoom(&self) -> f64 {
+        f64::from(self.overscaled_zoom.max(u8::from(self.coords.z)))
+    }
+
+    /// How many times the tile is magnified past its source's last zoom.
+    pub fn overscaling(&self) -> f64 {
+        let own = u8::from(self.coords.z);
+        2_f64.powi(i32::from(self.overscaled_zoom.saturating_sub(own)))
+    }
+}
+
+/// Reads an MVT feature's tags into typed filter values through the layer's key and value
+/// tables.
+pub(crate) fn feature_properties(
     layer: &tile::Layer,
     feature: &tile::Feature,
-) -> HashMap<String, String> {
-    let mut props = HashMap::new();
+) -> FeatureProperties {
+    let mut properties = FeatureProperties::new();
     for pair in feature.tags.chunks(2) {
-        let [key_idx, value_idx] = [pair[0], pair[1]];
-        let Some(key) = layer.keys.get(key_idx as usize) else {
+        let [key_index, value_index] = pair else {
             continue;
         };
-        let Some(value) = layer.values.get(value_idx as usize) else {
+        let (Some(key), Some(value)) = (
+            layer.keys.get(*key_index as usize),
+            layer.values.get(*value_index as usize),
+        ) else {
             continue;
         };
-        let val_str = if let Some(ref v) = value.string_value {
-            v.clone()
-        } else if let Some(v) = value.float_value {
-            v.to_string()
-        } else if let Some(v) = value.double_value {
-            v.to_string()
-        } else if let Some(v) = value.int_value {
-            v.to_string()
-        } else if let Some(v) = value.uint_value {
-            v.to_string()
-        } else if let Some(v) = value.sint_value {
-            v.to_string()
-        } else if let Some(v) = value.bool_value {
-            v.to_string()
+        let value = if let Some(text) = &value.string_value {
+            Value::String(text.clone())
+        } else if let Some(number) = value.float_value {
+            Value::Number(f64::from(number))
+        } else if let Some(number) = value.double_value {
+            Value::Number(number)
+        } else if let Some(number) = value.int_value {
+            Value::Number(number as f64)
+        } else if let Some(number) = value.uint_value {
+            Value::Number(number as f64)
+        } else if let Some(number) = value.sint_value {
+            Value::Number(number as f64)
+        } else if let Some(flag) = value.bool_value {
+            Value::Bool(flag)
         } else {
             continue;
         };
-        props.insert(key.clone(), val_str);
+        properties.insert(key.clone(), value);
     }
-    props
+    properties
 }
 
-/// Evaluate a MapLibre GL JS legacy filter expression against feature properties.
-/// Supports: ["all", ...], ["any", ...], ["==", key, val], ["!=", key, val],
-/// ["has", key], ["!has", key], ["in", key, v1, v2, ...], ["!in", key, v1, v2, ...]
-fn evaluate_filter(filter: &serde_json::Value, props: &HashMap<String, String>) -> bool {
-    let Some(arr) = filter.as_array() else {
-        return true; // non-array filter passes everything
-    };
-    let Some(op) = arr.first().and_then(|v| v.as_str()) else {
-        return true;
-    };
-    match op {
-        "all" => arr[1..].iter().all(|f| evaluate_filter(f, props)),
-        "any" => arr[1..].iter().any(|f| evaluate_filter(f, props)),
-        "none" => !arr[1..].iter().any(|f| evaluate_filter(f, props)),
-        "==" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let expected = arr[2].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-                // Handle numeric comparisons
-                arr[2].as_f64().map(|n| n.to_string()).unwrap_or_default()
-            });
-            props.get(key).map(|v| v == &expected).unwrap_or(false)
-        }
-        "!=" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let expected = arr[2]
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| arr[2].as_f64().map(|n| n.to_string()).unwrap_or_default());
-            props.get(key).map(|v| v != &expected).unwrap_or(true)
-        }
-        "has" if arr.len() >= 2 => {
-            let key = arr[1].as_str().unwrap_or("");
-            props.contains_key(key)
-        }
-        "!has" if arr.len() >= 2 => {
-            let key = arr[1].as_str().unwrap_or("");
-            !props.contains_key(key)
-        }
-        "in" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let Some(val) = props.get(key) else {
-                return false;
-            };
-            arr[2..]
-                .iter()
-                .any(|v| v.as_str().map(|s| s == val).unwrap_or(false))
-        }
-        "!in" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let Some(val) = props.get(key) else {
-                return true;
-            };
-            !arr[2..]
-                .iter()
-                .any(|v| v.as_str().map(|s| s == val).unwrap_or(false))
-        }
-        _ => {
-            log::warn!("unsupported filter operator: {op}");
-            true
-        }
-    }
-}
-
-/// Filter an MVT layer's features in-place according to a style filter expression.
-fn apply_filter_to_layer(layer: &mut tile::Layer, filter: &serde_json::Value) {
-    // Collect which features pass the filter (can't borrow layer immutably
-    // inside retain because retain borrows features mutably).
+/// Keeps only the features of an MVT layer that pass the filter.
+fn apply_filter_to_layer(layer: &mut tile::Layer, filter: &Filter, zoom: f64) {
     let keep: Vec<bool> = layer
         .features
         .iter()
         .map(|feature| {
-            let props = resolve_feature_properties(layer, feature);
-            evaluate_filter(filter, &props)
+            let properties = feature_properties(layer, feature);
+            filter.evaluate(&FeatureContext {
+                properties: &properties,
+                geometry_type: GeometryType::from_mvt(feature.r#type.unwrap_or_default()),
+                id: feature.id.map(|id| Value::Number(id as f64)),
+                zoom,
+            })
         })
         .collect();
-    let mut idx = 0;
-    layer.features.retain(|_| {
-        let pass = keep[idx];
-        idx += 1;
-        pass
-    });
+    let mut keep = keep.into_iter();
+    layer.features.retain(|_| keep.next().unwrap_or(false));
 }
 
+/// Decodes and processes a tile with the built-in fallback symbol atlas.
+/// Results stream through the context; decoding and delivery failures retain their causes.
 pub fn process_vector_tile<T: VectorTransferables, C: Context>(
     data: &[u8],
     tile_request: VectorTileRequest,
     context: &mut ProcessVectorContext<T, C>,
 ) -> Result<(), ProcessVectorError> {
-    let mut tile = geozero::mvt::Tile::decode(data)
-        .map_err(|e| ProcessVectorError::Decoding(e.to_string().into()))?;
+    process_vector_tile_with_assets(
+        data,
+        tile_request,
+        context,
+        crate::sdf::assets::fallback_atlas(),
+    )
+}
 
-    // Report available layers
-    let coords = &tile_request.coords;
+mod geometry_tags;
+mod processing;
 
-    for style_layer in &tile_request.layers {
-        let id = &style_layer.id;
-        if let (Some(paint), Some(source_layer)) = (&style_layer.paint, &style_layer.source_layer) {
-            if let Some(layer) = tile
-                .layers
-                .iter_mut()
-                .find(|layer| &layer.name == source_layer)
-            {
-                // Clone the layer so filtering doesn't affect other style layers
-                // that reference the same source layer.
-                let mut filtered_layer = layer.clone();
+/// Decodes a tile, tolerating the zero padding some tile servers append: a zero tag is not a
+/// field, so a strict decoder rejects a tile that GL JS reads.
+pub(super) fn decode_tile(data: &[u8]) -> Result<geozero::mvt::Tile, Box<dyn std::error::Error>> {
+    // A payload that is not a protobuf tile with layers is tried as a MapLibre Tile.
+    #[cfg(feature = "mlt")]
+    match decode_mvt(data) {
+        Ok(tile) if !tile.layers.is_empty() => Ok(tile),
+        Ok(tile) => Ok(super::mlt::decode(data).unwrap_or(tile)),
+        Err(error) => super::mlt::decode(data).map_err(|_| error),
+    }
+    #[cfg(not(feature = "mlt"))]
+    decode_mvt(data)
+}
 
-                // Apply style filter to exclude non-matching features
-                if let Some(filter) = &style_layer.filter {
-                    apply_filter_to_layer(&mut filtered_layer, filter);
-                }
+fn decode_mvt(data: &[u8]) -> Result<geozero::mvt::Tile, Box<dyn std::error::Error>> {
+    geozero::mvt::Tile::decode(data).or_else(|error| {
+        let end = data
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |i| i + 1);
+        if end == data.len() {
+            return Err(error.into());
+        }
+        geozero::mvt::Tile::decode(&data[..end]).map_err(|_| error.into())
+    })
+}
 
-                let original_layer = filtered_layer.clone();
-                let layer = &mut filtered_layer;
-
-                match paint {
-                    LayerPaint::Line(_) | LayerPaint::Fill(_) => {
-                        let mut tessellator = ZeroTessellator::<IndexDataType>::default();
-                        match paint {
-                            LayerPaint::Fill(p) => {
-                                tessellator.style_property = p.fill_color.clone()
-                            }
-                            LayerPaint::Line(p) => {
-                                tessellator.style_property = p.line_color.clone();
-                                tessellator.is_line_layer = true;
-                            }
-                            LayerPaint::Background(p) => {
-                                tessellator.style_property = p.background_color.clone()
-                            }
-                            _ => {}
-                        }
-
-                        if let Err(e) = layer.process(&mut tessellator) {
-                            context.layer_missing(coords, &source_layer)?;
-
-                            tracing::error!("tessellation for layer source {source_layer} at {coords} failed {e:?}");
-                        } else {
-                            context.layer_tessellation_finished(
-                                coords,
-                                tessellator.buffer.into(),
-                                tessellator.feature_indices,
-                                tessellator.feature_colors,
-                                original_layer,
-                                id.clone(),
-                            )?;
-                        }
-                    }
-                    LayerPaint::Symbol(symbol_paint) => {
-                        let mut tessellator = TextTessellator::<IndexDataType>::default();
-                        let text_field = symbol_paint
-                            .text_field
-                            .clone()
-                            .unwrap_or_else(|| "name".to_string());
-                        let mut tessellator_new = TextTessellatorNew::new(text_field);
-
-                        if let Err(e) = layer.process(&mut tessellator_new) {
-                            context.layer_missing(coords, &source_layer)?;
-
-                            tracing::error!("tessellation for layer source {source_layer} at {coords} failed {e:?}");
-                        } else {
-                            tessellator_new.finish();
-                            context.symbol_layer_tessellation_finished(
-                                coords,
-                                tessellator.quad_buffer.into(),
-                                tessellator_new.quad_buffer.into(),
-                                tessellator_new.features,
-                                original_layer,
-                                id.clone(),
-                            )?;
-                        }
-                    }
-                    _ => {
-                        log::warn!("unhandled style layer type in {id}");
-                    }
-                }
-            } else {
-                log::warn!("layer source {source_layer} not found in vector tile");
-            }
-        } else {
-            log::error!("vector style layer {id} misses a required attribute");
+pub(crate) fn process_vector_tile_with_assets<T: VectorTransferables, C: Context>(
+    data: &[u8],
+    tile_request: VectorTileRequest,
+    context: &mut ProcessVectorContext<T, C>,
+    atlas: std::sync::Arc<crate::sdf::assets::SymbolAtlas>,
+) -> Result<(), ProcessVectorError> {
+    let mut tile = decode_tile(data).map_err(|source| ProcessVectorError::Decoding {
+        coords: tile_request.coords,
+        source,
+    })?;
+    for style in &tile_request.layers {
+        let (Some(_), Some(name)) = (&style.paint, &style.source_layer) else {
+            tracing::error!(layer = %style.id, "vector style layer misses a required attribute");
+            continue;
+        };
+        // Omitted source layers must clear successful replacements just like empty geometry.
+        let layer = tile
+            .layers
+            .iter()
+            .find(|layer| &layer.name == name)
+            .cloned()
+            .unwrap_or_else(|| tile::Layer {
+                version: 2,
+                name: name.clone(),
+                extent: Some(4096),
+                ..Default::default()
+            });
+        processing::process_layer(layer, style, &tile_request, context, atlas.clone())?;
+    }
+    let mut index = IndexProcessor::new();
+    for layer in &mut tile.layers {
+        index.set_coordinate_scale(extent_scale(layer));
+        index.begin_layer(
+            &layer.name,
+            layer.features.iter().map(|feature| feature.id).collect(),
+        );
+        // Query decoding cannot make successfully rendered geometry unavailable.
+        if let Err(error) = layer.process(&mut index) {
+            tracing::warn!(coords = %tile_request.coords, layer = %layer.name, ?error, "skipping query index for layer");
         }
     }
-
-    // Report missing layers
-    let coords = &tile_request.coords;
-    let available_layers: HashSet<_> = tile
+    let source = tile_request
         .layers
         .iter()
-        .map(|layer| layer.name.clone())
-        .collect::<HashSet<_>>();
-
-    for layer in tile_request.layers {
-        if let Some(source_layer) = layer.source_layer {
-            if !available_layers.contains(&source_layer) {
-                context.layer_missing(coords, &source_layer)?;
-                tracing::info!(
-                    "requested source layer {source_layer} at {coords} not found in tile"
-                );
-            }
-        }
-    }
-
-    // Report index for layer
-    let mut index = IndexProcessor::new();
-
-    for layer in &mut tile.layers {
-        layer.process(&mut index).unwrap();
-    }
-
-    context.layer_indexing_finished(&tile_request.coords, index.get_geometries())?;
-
-    // Report end
-    tracing::info!("tile tessellated at {coords} finished");
-    context.tile_finished(coords)?;
-
+        .find_map(|layer| layer.source.clone());
+    context.layer_indexing_finished(&tile_request.coords, source, index.get_geometries())?;
+    context.tile_finished(&tile_request.coords)?;
     Ok(())
 }
 
+enum Completion {
+    Deferred,
+    PendingSymbols,
+    Finished,
+}
+
+/// Reply context and completion mode used while processing vector layers.
 pub struct ProcessVectorContext<T: VectorTransferables, C: Context> {
     context: C,
+    completion: Completion,
     phantom_t: PhantomData<T>,
 }
 
 impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
+    /// Uses the supplied reply endpoint and completes the tile after this processing batch.
     pub fn new(context: C) -> Self {
         Self {
             context,
+            completion: Completion::Finished,
             phantom_t: Default::default(),
         }
     }
 }
 
 impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
+    pub(crate) fn with_pending_symbols(mut self) -> Self {
+        self.completion = Completion::PendingSymbols;
+        self
+    }
+
+    pub(crate) fn without_completion(mut self) -> Self {
+        self.completion = Completion::Deferred;
+        self
+    }
+
+    /// Returns the owned reply endpoint after processing.
     pub fn take_context(self) -> C {
         self.context
     }
 
     fn tile_finished(&mut self, coords: &WorldTileCoords) -> Result<(), ProcessVectorError> {
+        let message = match self.completion {
+            Completion::Deferred => return Ok(()),
+            Completion::PendingSymbols => T::TileTessellated::build_partial(*coords),
+            Completion::Finished => T::TileTessellated::build_from(*coords),
+        };
         self.context
-            .send_back(T::TileTessellated::build_from(*coords))
-            .map_err(|e| ProcessVectorError::SendError(e))
+            .send_back(message)
+            .map_err(ProcessVectorError::SendError)
     }
 
     fn layer_missing(
@@ -333,7 +303,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
     ) -> Result<(), ProcessVectorError> {
         self.context
             .send_back(T::LayerMissing::build_from(*coords, layer_name.to_owned()))
-            .map_err(|e| ProcessVectorError::SendError(e))
+            .map_err(ProcessVectorError::SendError)
     }
 
     fn layer_tessellation_finished(
@@ -341,7 +311,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
         coords: &WorldTileCoords,
         buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
         feature_indices: Vec<u32>,
-        feature_colors: Vec<[f32; 4]>,
+        (feature_colors, feature_sort_keys): (Vec<[f32; 4]>, Vec<f32>),
         layer_data: tile::Layer,
         style_layer_id: String,
     ) -> Result<(), ProcessVectorError> {
@@ -351,69 +321,44 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
                 buffer,
                 feature_indices,
                 feature_colors,
+                feature_sort_keys,
                 layer_data,
                 style_layer_id,
             ))
-            .map_err(|e| ProcessVectorError::SendError(e))
+            .map_err(ProcessVectorError::SendError)
     }
 
     fn symbol_layer_tessellation_finished(
         &mut self,
-        coords: &WorldTileCoords,
-        buffer: OverAlignedVertexBuffer<ShaderSymbolVertex, IndexDataType>,
-        new_buffer: OverAlignedVertexBuffer<ShaderSymbolVertexNew, IndexDataType>,
-        features: Vec<Feature>,
-        layer_data: tile::Layer,
-        style_layer_id: String,
+        layer: crate::vector::transferables::DefaultSymbolLayerTessellated,
     ) -> Result<(), ProcessVectorError> {
         self.context
             .send_back(T::SymbolLayerTessellated::build_from(
-                *coords,
-                buffer,
-                new_buffer,
-                features,
-                layer_data,
-                style_layer_id,
+                layer.coords,
+                layer.buffer,
+                layer.features,
+                layer.atlas,
+                layer.layer_data,
+                layer.style_layer_id,
             ))
-            .map_err(|e| ProcessVectorError::SendError(e))
+            .map_err(ProcessVectorError::SendError)
     }
 
     fn layer_indexing_finished(
         &mut self,
         coords: &WorldTileCoords,
+        source: Option<String>,
         geometries: Vec<IndexedGeometry<f64>>,
     ) -> Result<(), ProcessVectorError> {
         self.context
             .send_back(T::LayerIndexed::build_from(
                 *coords,
+                source,
                 TileIndex::Linear { list: geometries },
             ))
-            .map_err(|e| ProcessVectorError::SendError(e))
+            .map_err(ProcessVectorError::SendError)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ProcessVectorContext;
-    use crate::{
-        coords::ZoomLevel,
-        io::apc::tests::DummyContext,
-        vector::{
-            process_vector::{process_vector_tile, VectorTileRequest},
-            DefaultVectorTransferables,
-        },
-    };
-
-    #[test] // TODO: Add proper tile byte array
-    #[ignore]
-    fn test() {
-        let _output = process_vector_tile(
-            &[0],
-            VectorTileRequest {
-                coords: (0, 0, ZoomLevel::default()).into(),
-                layers: Default::default(),
-            },
-            &mut ProcessVectorContext::<DefaultVectorTransferables, _>::new(DummyContext),
-        );
-    }
-}
+mod tests;
