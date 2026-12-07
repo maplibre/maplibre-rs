@@ -150,6 +150,22 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
 mod geometry_tags;
 mod mvt_slice;
 mod processing;
+mod shared_geometry;
+pub(crate) use mvt_slice::index_mvt_bytes;
+#[cfg(feature = "mlt")]
+pub(crate) use mvt_slice::looks_like_mvt;
+#[cfg(feature = "mlt")]
+pub(crate) use processing::{
+    process_layer as process_layer_from_mvt, tessellator as build_zero_tessellator,
+};
+
+/// Pre-decoded MVT protobuf or validated zero-copy MLT columnar byte slice shared across base and
+/// symbol passes of a tile worker.
+pub(crate) enum DecodedVectorTile {
+    Mvt(geozero::mvt::Tile),
+    #[cfg(feature = "mlt")]
+    Mlt(std::sync::Arc<[u8]>),
+}
 
 /// Decodes a tile, tolerating the zero padding some tile servers append: a zero tag is not a
 /// field, so a strict decoder rejects a tile that GL JS reads.
@@ -180,55 +196,93 @@ fn decode_mvt(data: &[u8]) -> Result<geozero::mvt::Tile, Box<dyn std::error::Err
     })
 }
 
+/// Decodes only the layers of `data` whose names satisfy `keep`, falling back to [`decode_tile`]
+/// when `data` uses non-MVT framing (such as MapLibre Tiles) or needs full wire error reporting.
+pub(crate) fn decode_tile_for_layers(
+    data: &[u8],
+    keep: impl Fn(&str) -> bool,
+) -> Result<geozero::mvt::Tile, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(tile) = mvt_slice::try_decode_mvt_filtered(data, &keep) {
+        return Ok(tile);
+    }
+    let mut tile = decode_tile(data)?;
+    tile.layers.retain(|mvt| keep(mvt.name.as_str()));
+    Ok(tile)
+}
+
 pub(crate) fn process_vector_tile_with_assets<T: VectorTransferables, C: Context>(
     data: &[u8],
     tile_request: VectorTileRequest,
     context: &mut ProcessVectorContext<T, C>,
     atlas: std::sync::Arc<crate::sdf::assets::SymbolAtlas>,
 ) -> Result<(), ProcessVectorError> {
-    let tile = decode_tile(data).map_err(|source| ProcessVectorError::Decoding {
+    #[cfg(feature = "mlt")]
+    if !looks_like_mvt(data) && super::mlt::is_valid_mlt(data) {
+        return super::mlt::process_mlt_tile_with_assets(data, tile_request, context, atlas);
+    }
+    let decode_res = if context.index_geometry && T::LayerIndexed::requires_geometry_index() {
+        decode_tile(data)
+    } else {
+        decode_tile_for_layers(data, |name| {
+            tile_request
+                .layers
+                .iter()
+                .any(|sl| sl.source_layer.as_deref() == Some(name))
+        })
+    };
+    let tile = decode_res.map_err(|source| ProcessVectorError::Decoding {
         coords: tile_request.coords,
         source,
     })?;
-    process_decoded_vector_tile_with_assets(&tile, tile_request, context, atlas)
+    process_mvt_tile_with_assets(&tile, tile_request, context, atlas)
 }
 
 pub(crate) fn process_decoded_vector_tile_with_assets<T: VectorTransferables, C: Context>(
+    decoded: &DecodedVectorTile,
+    tile_request: VectorTileRequest,
+    context: &mut ProcessVectorContext<T, C>,
+    atlas: std::sync::Arc<crate::sdf::assets::SymbolAtlas>,
+) -> Result<(), ProcessVectorError> {
+    match decoded {
+        DecodedVectorTile::Mvt(tile) => {
+            process_mvt_tile_with_assets(tile, tile_request, context, atlas)
+        }
+        #[cfg(feature = "mlt")]
+        DecodedVectorTile::Mlt(bytes) => {
+            super::mlt::process_mlt_tile_with_assets(bytes, tile_request, context, atlas)
+        }
+    }
+}
+
+fn process_mvt_tile_with_assets<T: VectorTransferables, C: Context>(
     tile: &geozero::mvt::Tile,
     tile_request: VectorTileRequest,
     context: &mut ProcessVectorContext<T, C>,
     atlas: std::sync::Arc<crate::sdf::assets::SymbolAtlas>,
 ) -> Result<(), ProcessVectorError> {
+    let gpu_atlas = atlas.gpu_upload_handle();
+    let index_uses_props = context.index_geometry && T::LayerIndexed::requires_geometry_index();
+    let mut ordered_layers: Vec<&StyleLayer> = tile_request.layers.iter().collect();
+    ordered_layers.sort_by(|a, b| {
+        a.source_layer
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.source_layer.as_deref().unwrap_or(""))
+            .then_with(|| a.index.cmp(&b.index))
+    });
     let mut shared_layer_props: rustc_hash::FxHashMap<
         &str,
         Option<Vec<std::sync::Arc<FeatureProperties>>>,
     > = rustc_hash::FxHashMap::default();
-    for style in &tile_request.layers {
-        let (Some(_), Some(name)) = (&style.paint, &style.source_layer) else {
-            tracing::error!(layer = %style.id, "vector style layer misses a required attribute");
-            continue;
-        };
-        // Omitted source layers still emit an empty layer result to clear stale replacements.
-        let source_layer = tile.layers.iter().find(|layer| &layer.name == name);
-        let shared_props = source_layer.and_then(|layer| {
-            shared_layer_props
-                .entry(layer.name.as_str())
-                .or_insert_with(|| {
-                    let state_ctx = context.state_context_for_layer(&layer.name);
-                    mvt_slice::decode_layer_properties(layer, state_ctx.as_ref())
-                })
-                .as_deref()
-        });
-        processing::process_layer(
-            source_layer,
-            name,
-            shared_props,
-            style,
-            &tile_request,
-            context,
-            atlas.clone(),
-        )?;
-    }
+    shared_geometry::process_ordered_layers(
+        tile,
+        &ordered_layers,
+        index_uses_props,
+        &tile_request,
+        context,
+        (&atlas, &gpu_atlas),
+        &mut shared_layer_props,
+    )?;
     if context.index_geometry {
         let geometries = if T::LayerIndexed::requires_geometry_index() {
             let mut index = IndexProcessor::new();
@@ -346,12 +400,20 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
         self
     }
 
+    #[cfg(feature = "mlt")]
+    pub(crate) fn index_geometry(&self) -> bool {
+        self.index_geometry
+    }
+
     /// Returns the owned reply endpoint after processing.
     pub fn take_context(self) -> C {
         self.context
     }
 
-    fn tile_finished(&mut self, coords: &WorldTileCoords) -> Result<(), ProcessVectorError> {
+    pub(crate) fn tile_finished(
+        &mut self,
+        coords: &WorldTileCoords,
+    ) -> Result<(), ProcessVectorError> {
         let message = match self.completion {
             Completion::Deferred => return Ok(()),
             Completion::PendingSymbols => T::TileTessellated::build_partial(*coords),
@@ -362,7 +424,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
             .map_err(ProcessVectorError::SendError)
     }
 
-    fn layer_missing(
+    pub(crate) fn layer_missing(
         &mut self,
         coords: &WorldTileCoords,
         layer_name: &str,
@@ -372,7 +434,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
             .map_err(ProcessVectorError::SendError)
     }
 
-    fn layer_tessellation_finished(
+    pub(crate) fn layer_tessellation_finished(
         &mut self,
         coords: &WorldTileCoords,
         buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
@@ -399,7 +461,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
             .map_err(ProcessVectorError::SendError)
     }
 
-    fn symbol_layer_tessellation_finished(
+    pub(crate) fn symbol_layer_tessellation_finished(
         &mut self,
         layer: crate::vector::transferables::DefaultSymbolLayerTessellated,
     ) -> Result<(), ProcessVectorError> {
@@ -415,7 +477,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
             .map_err(ProcessVectorError::SendError)
     }
 
-    fn layer_indexing_finished(
+    pub(crate) fn layer_indexing_finished(
         &mut self,
         coords: &WorldTileCoords,
         source: Option<String>,

@@ -2,11 +2,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
     marker::PhantomData,
 };
 
 use crate::{
-    coords::{ViewRegion, WorldTileCoords, Zoom, ZoomLevel},
+    coords::{ViewRegion, WorldTileCoords, Zoom},
     io::tile_sources::{RasterSourceId, TileKind},
     projection::renderer_data::tile_mercator_coordinates,
     render::{
@@ -46,9 +47,22 @@ impl<B> BackingBuffer<B> {
 pub struct TileViewPattern<Q, B> {
     view_tiles: Vec<ViewTile>,
     view_tiles_buffer: BackingBuffer<B>,
+    buffer_destroyer: Option<fn(&B)>,
     /// Occupied entries, including appended metadata; a view-pattern upload starts a new frame.
     uploaded: u64,
+    /// Hash of the latest uploaded shape topology, buffer ranges, and stencil assignments.
+    last_topology_hash: u64,
+    /// Monotonic counter incremented when tile shapes, buffer ranges, or stencil refs change.
+    topology_generation: u64,
     phantom_q: PhantomData<Q>,
+}
+
+impl<Q, B> Drop for TileViewPattern<Q, B> {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.buffer_destroyer {
+            destroy(&self.view_tiles_buffer.inner);
+        }
+    }
 }
 
 /// The metadata buffer cannot hold every requested entry.
@@ -70,9 +84,24 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 view_tiles_buffer.buffer,
                 view_tiles_buffer.inner_size,
             ),
+            buffer_destroyer: None,
             uploaded: 0,
+            last_topology_hash: 0,
+            topology_generation: 0,
             phantom_q: Default::default(),
         }
+    }
+
+    /// Monotonic generation incremented whenever tile shapes, buffer ranges, or stencil refs change.
+    #[inline]
+    pub fn topology_generation(&self) -> u64 {
+        self.topology_generation
+    }
+
+    /// Registers a destructor invoked on the backing metadata buffer when dropped.
+    pub fn with_buffer_destroyer(mut self, destroyer: fn(&B)) -> Self {
+        self.buffer_destroyer = Some(destroyer);
+        self
     }
 
     /// Number of metadata entries still available in this frame.
@@ -228,6 +257,9 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
             as usize;
         let mut buffer = Vec::with_capacity(self.view_tiles.len());
         let mut skipped = 0_usize;
+        let mut stencil_ids: HashMap<(i32, WorldTileCoords), u8> =
+            HashMap::with_capacity(self.view_tiles.len());
+        let mut next_stencil = 0_u8;
 
         let mut add_to_buffer = |shape: &mut TileShape| {
             if buffer.len() >= capacity {
@@ -237,6 +269,19 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 skipped += 1;
                 return;
             }
+            let stencil_coords = shape.stencil_coords();
+            let stencil_ref = *stencil_ids
+                .entry((shape.wrap, stencil_coords))
+                .or_insert_with(|| {
+                    if next_stencil < 124 {
+                        let assigned = next_stencil;
+                        next_stencil += 1;
+                        assigned
+                    } else {
+                        stencil_coords.stencil_reference_value_3d()
+                    }
+                });
+            shape.set_stencil_reference(stencil_ref);
             shape.set_buffer_range(buffer.len() as u64);
             let transform = view_proj
                 .to_model_view_projection(shape.transform)
@@ -265,11 +310,33 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
             });
         };
 
+        let mut topo_hasher = rustc_hash::FxHasher::default();
+        self.view_tiles.len().hash(&mut topo_hasher);
         for view_tile in &mut self.view_tiles {
-            view_tile.vector.for_each_mut(&mut add_to_buffer);
-            for (_, shapes) in &mut view_tile.raster {
-                shapes.for_each_mut(&mut add_to_buffer);
+            view_tile.target.hash(&mut topo_hasher);
+            let mut v_count = 0usize;
+            view_tile.vector.for_each_mut(&mut |shape| {
+                add_to_buffer(shape);
+                v_count += 1;
+                hash_shape_topology(shape, &mut topo_hasher);
+            });
+            v_count.hash(&mut topo_hasher);
+            view_tile.raster.len().hash(&mut topo_hasher);
+            for (source_id, shapes) in &mut view_tile.raster {
+                source_id.hash(&mut topo_hasher);
+                let mut r_count = 0usize;
+                shapes.for_each_mut(&mut |shape| {
+                    add_to_buffer(shape);
+                    r_count += 1;
+                    hash_shape_topology(shape, &mut topo_hasher);
+                });
+                r_count.hash(&mut topo_hasher);
             }
+        }
+        let topology_hash = topo_hasher.finish();
+        if self.topology_generation == 0 || topology_hash != self.last_topology_hash {
+            self.last_topology_hash = topology_hash;
+            self.topology_generation = self.topology_generation.wrapping_add(1);
         }
 
         if skipped > 0 {
@@ -283,6 +350,14 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
         let raw_buffer = bytemuck::cast_slice(buffer.as_slice());
         queue.write_buffer(&self.view_tiles_buffer.inner, 0, raw_buffer);
     }
+}
+
+fn hash_shape_topology(shape: &TileShape, hasher: &mut rustc_hash::FxHasher) {
+    shape.coords().hash(hasher);
+    shape.wrap.hash(hasher);
+    shape.is_drawn_within_another().hash(hasher);
+    shape.stencil_reference().hash(hasher);
+    shape.buffer_range().hash(hasher);
 }
 
 /// The shown tiles with the loaded descendants their source is fading out drawn over each of
@@ -313,7 +388,7 @@ fn with_departing<T: HasTile>(
             .copied()
             .filter(|departed| {
                 departed.z > tile.z
-                    && ancestor_at(*departed, tile.z) == Some(tile)
+                    && cover::ancestor_at(*departed, tile.z) == Some(tile)
                     && availability.has_tile(*departed, world)
             })
             .collect();
@@ -365,128 +440,6 @@ fn raster_shapes<T: HasTile>(
     }
 }
 
-/// The loaded shapes nearest to `coords` in the pyramid: the tile itself, complete children,
-/// a parent, or whatever children exist. A parent already standing in for another view tile
-/// is not drawn twice.
-fn source_shapes<T: HasTile>(
-    container: &T,
-    coords: WorldTileCoords,
-    zoom: Zoom,
-    world: &World,
-    used_parents: &mut HashSet<WorldTileCoords>,
-) -> SourceShapes {
-    source_shapes_bounded(container, coords, zoom, world, used_parents, None)
-}
-
-fn source_shapes_bounded<T: HasTile>(
-    container: &T,
-    coords: WorldTileCoords,
-    zoom: Zoom,
-    world: &World,
-    used_parents: &mut HashSet<WorldTileCoords>,
-    max_zoom: Option<u8>,
-) -> SourceShapes {
-    let max_child_depth = max_zoom.map_or(usize::MAX, |max_z| {
-        usize::from(max_z.saturating_sub(u8::from(coords.z)))
-    });
-    let cover = if container.has_tile(coords, world) {
-        Some(vec![coords])
-    } else {
-        container
-            .get_complete_children(
-                coords,
-                world,
-                COMPLETE_CHILDREN_SEARCH_DEPTH.min(max_child_depth),
-            )
-            .or_else(|| {
-                container
-                    .get_available_parent(coords, world)
-                    .map(|parent| vec![parent])
-            })
-    };
-    match cover.or_else(|| {
-        container.get_available_children(coords, world, CHILDREN_SEARCH_DEPTH.min(max_child_depth))
-    }) {
-        Some(tiles) => selected_shapes(coords, tiles, zoom, used_parents),
-        None => SourceShapes::None,
-    }
-}
-
-fn selected_shapes(
-    coords: WorldTileCoords,
-    tiles: Vec<WorldTileCoords>,
-    zoom: Zoom,
-    used_parents: &mut HashSet<WorldTileCoords>,
-) -> SourceShapes {
-    if let [parent] = tiles.as_slice() {
-        // Adjacent view tiles sharing an ancestor must not blend that ancestor repeatedly.
-        if parent.z < coords.z && !used_parents.insert(*parent) {
-            return SourceShapes::None;
-        }
-    }
-    shapes_from_tiles(coords, tiles, zoom)
-}
-
-/// Shapes for covering tiles that overlap `coords`: the tile itself, its descendants, or the
-/// one ancestor standing in for it.
-fn shapes_from_tiles(
-    coords: WorldTileCoords,
-    tiles: Vec<WorldTileCoords>,
-    zoom: Zoom,
-) -> SourceShapes {
-    match tiles.as_slice() {
-        [tile] if *tile == coords => SourceShapes::SourceEqTarget(TileShape::new(coords, zoom)),
-        [tile] if tile.z < coords.z => SourceShapes::Parent(TileShape::new(*tile, zoom)),
-        _ => SourceShapes::Children(
-            tiles
-                .into_iter()
-                .map(|tile| TileShape::new(tile, zoom))
-                .collect(),
-        ),
-    }
-}
-
-/// The tiles of a covering that overlap a view tile: the tile itself, its descendants, or the
-/// ancestor standing in for it, as GL JS `getTerrainCoords` pairs them.
-pub fn covering_shapes_for(
-    target: WorldTileCoords,
-    covering: &[WorldTileCoords],
-) -> Vec<WorldTileCoords> {
-    covering
-        .iter()
-        .copied()
-        .filter(|source| overlaps(target, *source))
-        .collect()
-}
-
-fn overlaps(target: WorldTileCoords, source: WorldTileCoords) -> bool {
-    if source.z >= target.z {
-        ancestor_at(source, target.z) == Some(target)
-    } else {
-        ancestor_at(target, source.z) == Some(source)
-    }
-}
-
-fn ancestor_at(tile: WorldTileCoords, level: ZoomLevel) -> Option<WorldTileCoords> {
-    let mut current = tile;
-    while current.z > level {
-        current = current.get_parent()?;
-    }
-    Some(current)
-}
-
-/// The square of its tile a shape draws, in tile coordinates: that of the finer tile it is
-/// drawn within, or the whole tile.
-fn clip_region(shape: &TileShape) -> crate::render::shaders::Vec4f32 {
-    let Some(within) = shape.within else {
-        return crate::render::shaders::WHOLE_TILE;
-    };
-    let levels = i32::from(u8::from(within.z)) - i32::from(u8::from(shape.coords.z));
-    if levels <= 0 || within.x >> levels != shape.coords.x || within.y >> levels != shape.coords.y {
-        return crate::render::shaders::WHOLE_TILE;
-    }
-    let size = crate::coords::EXTENT / f64::from(1_u32 << levels);
-    let x = f64::from(within.x - (shape.coords.x << levels)) * size;
-    let y = f64::from(within.y - (shape.coords.y << levels)) * size;
-    [x as f32, y as f32, (x + size) as f32, (y + size) as f32]
-}
+mod cover;
+pub use cover::covering_shapes_for;
+use cover::{clip_region, selected_shapes, source_shapes, source_shapes_bounded};

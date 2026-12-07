@@ -11,12 +11,29 @@ use crate::{
     vector::{CirclePipeline, ExtrusionPipeline, LinePipeline, VectorBufferPool, VectorPipeline},
 };
 
+#[inline]
+fn resolve_vector_entry<'w>(
+    world: &'w World,
+    item: &LayerItem,
+) -> Option<&'w crate::vector::resource::IndexEntry> {
+    let Initialized(pool) = world.resources.get::<Eventually<VectorBufferPool>>()? else {
+        return None;
+    };
+    pool.index()
+        .resolve_entry(item.tile.coords, item.style_layer, item.entry_slot)
+}
+
+fn is_uniform_entry(world: &World, item: &LayerItem) -> bool {
+    resolve_vector_entry(world, item)
+        .is_some_and(crate::vector::resource::IndexEntry::is_uniform_feature_metadata)
+}
+
 /// Binds the polygon-fill pipeline and the item's view or flat projection.
 pub struct SetVectorTilePipeline;
-impl<P: PhaseItem> RenderCommand<P> for SetVectorTilePipeline {
+impl RenderCommand<LayerItem> for SetVectorTilePipeline {
     fn render<'w>(
         world: &'w World,
-        item: &P,
+        item: &LayerItem,
         pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(pipeline), Initialized(projection_resources))) =
@@ -28,7 +45,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetVectorTilePipeline {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(pipeline.select(is_uniform_entry(world, item)));
         pass.set_bind_group(
             0,
             projection_resources.bind_group_for(item.projection_binding()),
@@ -58,20 +75,17 @@ impl<const RUNS: bool> RenderCommand<LayerItem> for DrawVectorTile<RUNS> {
             return RenderCommandResult::Failure;
         };
 
-        let Some(vector_layers) = buffer_pool.index().get_layers(item.tile.coords) else {
-            return RenderCommandResult::Failure;
-        };
-
-        let Some(entry) = vector_layers
-            .iter()
-            .find(|entry| entry.style_layer.id == item.style_layer)
+        let Some(entry) =
+            buffer_pool
+                .index()
+                .resolve_entry(item.tile.coords, item.style_layer, item.entry_slot)
         else {
             return RenderCommandResult::Failure;
         };
 
         let source_shape = &item.source_shape;
 
-        let reference = source_shape.coords().stencil_reference_value_3d() as u32;
+        let reference = u32::from(source_shape.stencil_reference());
 
         tracing::trace!(
             "Drawing layer {:?} at {}",
@@ -93,13 +107,22 @@ impl<const RUNS: bool> RenderCommand<LayerItem> for DrawVectorTile<RUNS> {
             .get::<crate::render::tracked_pass::DrawCapabilities>()
             .is_some_and(|capabilities| capabilities.base_vertex);
         let (first, base_vertex) = buffer_pool.bind_layer(pass, entry, (3, whole));
-        let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
-            return RenderCommandResult::Failure;
+        let instances = if whole {
+            let Some(tile_instance) = source_shape.instance_index() else {
+                return RenderCommandResult::Failure;
+            };
+            pass.set_vertex_buffer(1, tile_view_pattern.buffer().slice(..));
+            tile_instance..tile_instance + 1
+        } else {
+            let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
+                return RenderCommandResult::Failure;
+            };
+            pass.set_vertex_buffer(
+                1,
+                tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
+            );
+            0..1
         };
-        pass.set_vertex_buffer(
-            1,
-            tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
-        );
         pass.set_vertex_buffer(
             2,
             buffer_pool
@@ -107,21 +130,17 @@ impl<const RUNS: bool> RenderCommand<LayerItem> for DrawVectorTile<RUNS> {
                 .slice(entry.layer_metadata_buffer_range()),
         );
         if let Some(run) = &item.run {
-            pass.draw_indexed(
-                first + run.range.start..first + run.range.end,
-                base_vertex,
-                0..1,
-            );
+            pass.draw_indexed(first + run.start..first + run.end, base_vertex, instances);
             return RenderCommandResult::Success;
         }
         let runs = RUNS
-            .then(|| buffer_pool.pattern_runs(item.tile.coords, &item.style_layer))
+            .then(|| buffer_pool.pattern_runs_by_id(item.tile.coords, item.style_layer))
             .flatten();
         let Some(runs) = runs else {
             pass.draw_indexed(
                 first..first + entry.indices_range().len() as u32,
                 base_vertex,
-                0..1,
+                instances,
             );
             return RenderCommandResult::Success;
         };
@@ -138,7 +157,11 @@ impl<const RUNS: bool> RenderCommand<LayerItem> for DrawVectorTile<RUNS> {
                 continue;
             };
             pass.set_bind_group(1, image, &[]);
-            pass.draw_indexed(first + range.start..first + range.end, base_vertex, 0..1);
+            pass.draw_indexed(
+                first + range.start..first + range.end,
+                base_vertex,
+                instances.clone(),
+            );
         }
 
         RenderCommandResult::Success
@@ -163,13 +186,11 @@ fn line_mode(world: &World, item: &LayerItem) -> LineMode {
         .resources
         .get::<Eventually<VectorBufferPool>>()
         .and_then(|pool| match pool {
-            Initialized(pool) => pool.index().get_layers(item.tile.coords),
+            Initialized(pool) => {
+                pool.index()
+                    .resolve_entry(item.tile.coords, item.style_layer, item.entry_slot)
+            }
             _ => None,
-        })
-        .and_then(|layers| {
-            layers
-                .iter()
-                .find(|entry| entry.style_layer.id == item.style_layer)
         })
         .and_then(|entry| super::structures::kind(&entry.style_layer));
     if matches!(kind, Some(super::structures::StructureKind::ElevatedLine)) {
@@ -207,12 +228,16 @@ impl RenderCommand<LayerItem> for SetLineTilePipeline {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_pipeline(match line_mode(world, item) {
-            LineMode::Flat => &pipeline.flat,
-            LineMode::Structure => &pipeline.structure,
-            LineMode::Elevated => &pipeline.elevated,
-            LineMode::Terrain => &pipeline.terrain,
-        });
+        let chosen = match line_mode(world, item) {
+            LineMode::Flat => Some(&pipeline.flat),
+            LineMode::Structure => pipeline.structure.as_ref(),
+            LineMode::Elevated => pipeline.elevated.as_ref(),
+            LineMode::Terrain => pipeline.terrain.as_ref(),
+        };
+        let Some(chosen) = chosen else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_pipeline(chosen.select(is_uniform_entry(world, item)));
         pass.set_bind_group(
             0,
             projection_resources.bind_group_for(item.projection_binding()),
@@ -221,17 +246,17 @@ impl RenderCommand<LayerItem> for SetLineTilePipeline {
         let Some(dashes) = world.resources.get::<super::line_dash::LineDashResources>() else {
             return RenderCommandResult::Failure;
         };
-        pass.set_bind_group(1, dashes.binding(&item.style_layer), &[]);
+        pass.set_bind_group(1, dashes.binding(item.style_layer), &[]);
         RenderCommandResult::Success
     }
 }
 
 /// Binds the circle pipeline and the item's view or flat projection.
 pub struct SetCircleTilePipeline;
-impl<P: PhaseItem> RenderCommand<P> for SetCircleTilePipeline {
+impl RenderCommand<LayerItem> for SetCircleTilePipeline {
     fn render<'w>(
         world: &'w World,
-        item: &P,
+        item: &LayerItem,
         pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(pipeline), Initialized(projection_resources))) =
@@ -243,7 +268,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetCircleTilePipeline {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(pipeline.select_entry(resolve_vector_entry(world, item)));
         pass.set_bind_group(
             0,
             projection_resources.bind_group_for(item.projection_binding()),
@@ -267,14 +292,14 @@ impl RenderCommand<LayerItem> for SetPatternTilePipeline {
         ) else {
             return RenderCommandResult::Failure;
         };
-        let binding = patterns.binding(&item.style_layer);
-        if binding.is_none() && !patterns.is_per_feature(&item.style_layer) {
+        let binding = patterns.binding(item.style_layer);
+        if binding.is_none() && !patterns.is_per_feature(item.style_layer) {
             return RenderCommandResult::Failure;
         }
         let Some(pipeline) = patterns.pipeline() else {
             return RenderCommandResult::Failure;
         };
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(pipeline.select(is_uniform_entry(world, item)));
         pass.set_bind_group(
             0,
             projection_resources.bind_group_for(item.projection_binding()),
@@ -305,10 +330,10 @@ pub mod extrusion_pass {
     pub const TRANSLUCENT_FRONT: u8 = 5;
 }
 
-impl<P: PhaseItem, const PASS: u8> RenderCommand<P> for SetExtrusionPipeline<PASS> {
+impl<const PASS: u8> RenderCommand<LayerItem> for SetExtrusionPipeline<PASS> {
     fn render<'w>(
         world: &'w World,
-        item: &P,
+        item: &LayerItem,
         pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(pipeline), Initialized(projection_resources))) =
@@ -320,14 +345,15 @@ impl<P: PhaseItem, const PASS: u8> RenderCommand<P> for SetExtrusionPipeline<PAS
             return RenderCommandResult::Failure;
         };
 
-        pass.set_pipeline(match PASS {
+        let pair = match PASS {
             extrusion_pass::DEPTH => &pipeline.depth,
             extrusion_pass::COLOR => &pipeline.color,
             extrusion_pass::PATTERN => &pipeline.pattern,
             extrusion_pass::TRANSLUCENT_BACK => &pipeline.translucent_back,
             extrusion_pass::TRANSLUCENT_FRONT => &pipeline.translucent_front,
             _ => &pipeline.clear,
-        });
+        };
+        pass.set_pipeline(pair.select(is_uniform_entry(world, item)));
         pass.set_bind_group(
             0,
             projection_resources.bind_group_for(item.projection_binding()),
@@ -350,9 +376,9 @@ impl RenderCommand<LayerItem> for SetPatternBindGroup {
         let Some(patterns) = world.resources.get::<super::pattern::PatternResources>() else {
             return RenderCommandResult::Failure;
         };
-        match patterns.binding(&item.style_layer) {
+        match patterns.binding(item.style_layer) {
             Some(binding) => pass.set_bind_group(1, binding, &[]),
-            None if patterns.is_per_feature(&item.style_layer) => {}
+            None if patterns.is_per_feature(item.style_layer) => {}
             None => return RenderCommandResult::Failure,
         }
         RenderCommandResult::Success

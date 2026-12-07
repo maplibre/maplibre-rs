@@ -4,33 +4,53 @@ use crate::{
     context::MapContext,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        memory_budget::{FrameUploads, UploadKind},
-        shaders::{FillShaderFeatureMetadata, Vec4f32},
+        memory_budget::FrameUploads,
         Renderer,
     },
-    style::{layer::LayerPaint, Style},
+    style::Style,
     tcs::{
         system::{SystemError, SystemResult},
         tiles::Tiles,
     },
-    vector::{
-        AvailableVectorLayerBucket, VectorBufferPool, VectorLayerBucket, VectorLayerBucketComponent,
-    },
+    vector::{VectorBufferPool, VectorLayerBucket, VectorLayerBucketComponent},
 };
 
+mod bucket;
 mod metadata;
 pub(crate) mod paint;
-mod sources;
+pub(crate) mod sources;
 pub(crate) mod style_refresh;
 
-use metadata::{feature_metadata, metadata_for_layer};
+use bucket::{upload_bucket, UploadOutcome};
+use metadata::upload_size;
+#[cfg(test)]
+use metadata::{metadata_for_layer, pattern_runs, sort_runs};
+
+#[cfg(feature = "geojson")]
+type DynPoints = crate::geojson::update::dynamic_points::DynamicPointGeoJson;
+#[cfg(not(feature = "geojson"))]
+#[derive(Default)]
+struct DynPoints;
+
+#[inline]
+fn layer_is_dynamic_circle(style: &Style, style_layer: &crate::style::layer::StyleLayer) -> bool {
+    #[cfg(feature = "geojson")]
+    {
+        crate::geojson::update::dynamic_points::uses_dynamic_circle_metadata(style, style_layer)
+    }
+    #[cfg(not(feature = "geojson"))]
+    {
+        let _ = (style, style_layer);
+        false
+    }
+}
 
 pub(crate) fn drape_paint_zoom(zoom: f64) -> f64 {
     (zoom * 8.0).round() / 8.0
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct VectorPaintFrame {
+pub(super) struct VectorPaintFrame {
     zoom: f32,
     bearing: f32,
     /// The root light as extruded polygons are shaded with it.
@@ -61,19 +81,23 @@ pub fn upload_system(
     }
     let (paint_frame, previous_paint) = frame_paint(world, style, view_state);
     let refresh_paint = previous_paint != Some(paint_frame);
-    let (source_tiles, painted_tiles) =
+    let (source_tiles, painted_tiles, uncovered_sources) =
         sources::frame_sources_and_painted(world, style, view_state)?;
     let (spatial, changed) = super::structures::for_frame(world, style, &painted_tiles);
     world.resources.get_or_init_mut::<FrameUploads>();
+    world.resources.get_or_init_mut::<DynPoints>();
+    #[cfg(feature = "geojson")]
+    crate::geojson::update::dynamic_points::ensure_seeded_for_style(world, style);
     style_refresh::apply_dirty_style(world, style, queue, paint_frame);
-    let Some((Initialized(buffer_pool), budget)) = world
-        .resources
-        .query_mut::<(&mut Eventually<VectorBufferPool>, &mut FrameUploads)>()
-    else {
+    let Some((Initialized(buffer_pool), budget, dyn_points)) = world.resources.query_mut::<(
+        &mut Eventually<VectorBufferPool>,
+        &mut FrameUploads,
+        &mut DynPoints,
+    )>() else {
         return Err(SystemError::Dependencies);
     };
     if refresh_paint {
-        refresh_layer_paint(
+        paint::refresh_layer_paint(
             buffer_pool,
             queue,
             &painted_tiles,
@@ -84,17 +108,28 @@ pub fn upload_system(
     if changed {
         super::structures::refresh_gpu(buffer_pool, queue, &spatial, &world.tiles);
     }
-    let deferred = upload_tessellated_layer(
+    let allow_cpu_release = style.terrain.is_none() && settings.buffer_pools.vertices >= 1_000_000;
+    let (deferred, needs_refetch) = upload_tessellated_layer_with_uncovered(
         buffer_pool,
         queue,
         &mut world.tiles,
         style,
-        source_tiles,
+        (source_tiles, &uncovered_sources),
         (&spatial, paint_frame),
-        budget,
+        (budget, allow_cpu_release, dyn_points),
+    );
+    #[cfg(feature = "geojson")]
+    crate::geojson::update::dynamic_points::refresh_dynamic_point_layers(
+        world,
+        style,
+        queue,
+        &painted_tiles,
     );
     if deferred {
         crate::render::frame_signals::keep_animating(world);
+    }
+    if needs_refetch {
+        crate::render::frame_signals::mark_dirty(world);
     }
     Ok(())
 }
@@ -126,48 +161,8 @@ fn frame_paint(
     (paint_frame, previous_paint)
 }
 
-fn refresh_layer_paint(
-    buffer_pool: &VectorBufferPool,
-    queue: &crate::render::upload_queue::UploadQueue,
-    source_tiles: &[crate::coords::WorldTileCoords],
-    frame: VectorPaintFrame,
-    previous: Option<VectorPaintFrame>,
-) {
-    let VectorPaintFrame { zoom, .. } = frame;
-    for coords in source_tiles {
-        for entry in buffer_pool
-            .index()
-            .get_layers(*coords)
-            .into_iter()
-            .flatten()
-        {
-            let metadata = metadata_for_layer(&entry.style_layer, *coords, frame);
-            let unchanged = previous.is_some_and(|previous| {
-                bytemuck::bytes_of(&metadata_for_layer(&entry.style_layer, *coords, previous))
-                    == bytemuck::bytes_of(&metadata)
-            });
-            if !unchanged {
-                buffer_pool.update_layer_metadata(queue, entry, metadata);
-            }
-            if let Some(color) = paint::uniform_color(&entry.style_layer, f64::from(zoom)) {
-                if previous
-                    .map(|frame| frame.zoom)
-                    .and_then(|zoom| paint::uniform_color(&entry.style_layer, f64::from(zoom)))
-                    == Some(color)
-                {
-                    continue;
-                }
-                let count = (entry.feature_metadata_buffer_range().end
-                    - entry.feature_metadata_buffer_range().start)
-                    as usize
-                    / std::mem::size_of::<FillShaderFeatureMetadata>();
-                let colors = vec![FillShaderFeatureMetadata { color }; count];
-                buffer_pool.update_feature_metadata(queue, entry, &colors);
-            }
-        }
-    }
-}
-
+#[cfg(test)]
+#[allow(dead_code)]
 fn upload_tessellated_layer(
     buffer_pool: &mut VectorBufferPool,
     queue: &crate::render::upload_queue::UploadQueue,
@@ -175,11 +170,39 @@ fn upload_tessellated_layer(
     style: &Style,
     source_tiles: Vec<crate::coords::WorldTileCoords>,
     (spatial, paint): (&[super::structures::SpatialBuffer], VectorPaintFrame),
-    budget: &mut FrameUploads,
-) -> bool {
-    let mut protected = std::collections::HashSet::with_capacity(source_tiles.len());
+    (budget, allow_cpu_release, dyn_points): (&mut FrameUploads, bool, &mut DynPoints),
+) -> (bool, bool) {
+    let empty = rustc_hash::FxHashSet::default();
+    upload_tessellated_layer_with_uncovered(
+        buffer_pool,
+        queue,
+        tiles,
+        style,
+        (source_tiles, &empty),
+        (spatial, paint),
+        (budget, allow_cpu_release, dyn_points),
+    )
+}
+
+fn upload_tessellated_layer_with_uncovered(
+    buffer_pool: &mut VectorBufferPool,
+    queue: &crate::render::upload_queue::UploadQueue,
+    tiles: &mut Tiles,
+    style: &Style,
+    (source_tiles, uncovered_sources): (
+        Vec<crate::coords::WorldTileCoords>,
+        &rustc_hash::FxHashSet<crate::coords::WorldTileCoords>,
+    ),
+    (spatial, paint): (&[super::structures::SpatialBuffer], VectorPaintFrame),
+    (budget, allow_cpu_release, dyn_points): (&mut FrameUploads, bool, &mut DynPoints),
+) -> (bool, bool) {
+    let has_dem_source = crate::terrain::source::dem_source(style).is_some();
+    let mut feature_meta_scratch = Vec::new();
+    let mut needs_refetch = false;
+    let mut any_deferred = false;
+    let protected: std::collections::HashSet<_> = source_tiles.iter().copied().collect();
     for coords in source_tiles {
-        protected.insert(coords);
+        let is_uncovered = uncovered_sources.contains(&coords);
         super::content::ensure(tiles, coords);
         if tiles
             .query::<(
@@ -191,7 +214,7 @@ fn upload_tessellated_layer(
             continue;
         }
         let mut uploaded = false;
-        let mut saturated = false;
+        let mut pending_cpu_releases: Vec<(String, Option<u64>, bool)> = Vec::new();
         for style_layer in &style.layers {
             enum Step {
                 Skip,
@@ -200,6 +223,7 @@ fn upload_tessellated_layer(
                 Commit {
                     replacement: Option<usize>,
                     did_upload: bool,
+                    release_cpu: Option<Option<u64>>,
                 },
             }
             let step = {
@@ -229,258 +253,113 @@ fn upload_tessellated_layer(
                 if replacement.is_none() && buffer_pool.has_layer(coords, &style_layer.id) {
                     continue;
                 }
-                if bucket.buffer.buffer.indices.is_empty() {
+                let is_dynamic_circle = layer_is_dynamic_circle(style, style_layer);
+                let is_uniform = !is_dynamic_circle
+                    && paint::uniform_color(style_layer, f64::from(paint.zoom)).is_some();
+                if bucket.buffer.usable_indices == 0 && bucket.buffer.buffer.indices.is_empty() {
                     buffer_pool.remove_layer(coords, &style_layer.id);
                     Step::Commit {
                         replacement,
                         did_upload: false,
+                        release_cpu: None,
                     }
-                } else if budget.geometry_tiles_exhausted()
-                    || !budget.take(UploadKind::Geometry, upload_size(bucket))
-                {
-                    Step::Exhausted
+                } else if bucket.buffer.buffer.indices.is_empty() {
+                    if !style_layer.is_hidden() {
+                        needs_refetch = true;
+                    }
+                    continue;
                 } else {
-                    let paint_store =
-                        tiles.query::<&super::feature_paint::TileFeaturePaintComponent>(coords);
-                    let paint_entries = if replacement.is_some() {
-                        paint_store
-                            .and_then(|s| s.pending.get(&style_layer.id))
-                            .map(Vec::as_slice)
+                    let bytes = upload_size(style_layer, bucket, is_uniform, is_dynamic_circle);
+                    if budget.geometry_tiles_exhausted_for(is_uncovered)
+                        || !budget.can_take_geometry(bytes, is_uncovered)
+                    {
+                        Step::Exhausted
                     } else {
-                        paint_store
-                            .and_then(|s| s.committed.get(&style_layer.id))
-                            .map(Vec::as_slice)
-                    };
-                    match upload_bucket(
-                        buffer_pool,
-                        queue,
-                        style_layer,
-                        bucket,
-                        (paint_entries, layers.overscaled_zoom),
-                        (spatial, paint),
-                        &protected,
-                    ) {
-                        UploadOutcome::Uploaded => Step::Commit {
-                            replacement,
-                            did_upload: true,
-                        },
-                        UploadOutcome::PoolSaturated => Step::Saturated,
-                        UploadOutcome::Failed => Step::Skip,
+                        let release_cpu = (allow_cpu_release
+                            && metadata::can_release_cpu_geometry(
+                                style_layer,
+                                bucket,
+                                has_dem_source,
+                            ))
+                        .then(|| bucket.buffer.shared_geometry_key());
+                        let fallback_vertices =
+                            metadata::find_shared_fallback_vertices(bucket, layers, pending);
+                        let paint_store =
+                            tiles.query::<&super::feature_paint::TileFeaturePaintComponent>(coords);
+                        let paint_entries = if replacement.is_some() {
+                            paint_store
+                                .and_then(|s| s.pending.get(&style_layer.id))
+                                .map(Vec::as_slice)
+                        } else {
+                            paint_store
+                                .and_then(|s| s.committed.get(&style_layer.id))
+                                .map(Vec::as_slice)
+                        };
+                        match upload_bucket(
+                            buffer_pool,
+                            queue,
+                            style_layer,
+                            bucket,
+                            fallback_vertices,
+                            (paint_entries, layers.overscaled_zoom, is_dynamic_circle),
+                            (spatial, paint),
+                            (&protected, &mut feature_meta_scratch, dyn_points),
+                        ) {
+                            UploadOutcome::Uploaded => {
+                                budget.take_geometry(bytes, is_uncovered);
+                                Step::Commit {
+                                    replacement,
+                                    did_upload: true,
+                                    release_cpu,
+                                }
+                            }
+                            UploadOutcome::PoolSaturated => Step::Saturated,
+                            UploadOutcome::Failed => Step::Skip,
+                        }
                     }
                 }
             };
             match step {
-                Step::Skip => continue,
-                Step::Exhausted => return true,
-                Step::Saturated => {
-                    saturated = true;
+                Step::Skip | Step::Saturated => continue,
+                Step::Exhausted => {
+                    metadata::flush_safe_cpu_releases(
+                        tiles,
+                        buffer_pool,
+                        coords,
+                        &pending_cpu_releases,
+                    );
+                    any_deferred = true;
                     break;
                 }
                 Step::Commit {
                     replacement,
                     did_upload,
+                    release_cpu,
                 } => {
                     uploaded |= did_upload;
                     if let Some(index) = replacement {
                         super::content::commit_pending_vector(tiles, coords, index);
                     }
+                    if let Some(shared_key) = release_cpu {
+                        let release_colors =
+                            !crate::style::feature_state::layer_paint_reads_feature_state(
+                                style_layer,
+                            );
+                        pending_cpu_releases.push((
+                            style_layer.id.clone(),
+                            shared_key,
+                            release_colors,
+                        ));
+                    }
                 }
             }
         }
+        metadata::flush_safe_cpu_releases(tiles, buffer_pool, coords, &pending_cpu_releases);
         if uploaded {
             budget.count_geometry_tile();
         }
-        if saturated {
-            return false;
-        }
     }
-    false
-}
-
-enum UploadOutcome {
-    Uploaded,
-    PoolSaturated,
-    Failed,
-}
-
-fn upload_size(bucket: &AvailableVectorLayerBucket) -> usize {
-    bucket.buffer.buffer.vertices.len() * size_of::<crate::render::ShaderVertex>()
-        + bucket.buffer.buffer.indices.len() * size_of::<u32>()
-        + bucket
-            .feature_indices
-            .iter()
-            .map(|count| *count as usize)
-            .sum::<usize>()
-            * size_of::<FillShaderFeatureMetadata>()
-}
-
-fn upload_bucket(
-    buffer_pool: &mut VectorBufferPool,
-    queue: &crate::render::upload_queue::UploadQueue,
-    style_layer: &crate::style::layer::StyleLayer,
-    bucket: &AvailableVectorLayerBucket,
-    (paint_entries, overscaled_zoom): (Option<&[super::feature_paint::BucketFeatureEntry]>, u8),
-    (spatial, paint): (&[super::structures::SpatialBuffer], VectorPaintFrame),
-    protected: &std::collections::HashSet<crate::coords::WorldTileCoords>,
-) -> UploadOutcome {
-    let VectorPaintFrame { zoom, .. } = paint;
-    let AvailableVectorLayerBucket {
-        coords,
-        buffer,
-        feature_indices,
-        feature_colors,
-        feature_sort_keys,
-        ..
-    } = bucket;
-    let coords = *coords;
-    let color: Option<Vec4f32> = style_layer
-        .paint
-        .as_ref()
-        .and_then(|paint| paint.get_color())
-        .map(|color| color.into());
-
-    // Assign every feature in the layer the color from the style if no parsed feature_color exist.
-    let fallback_color = color.unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    let evaluated_colors;
-    let active_colors: &[[f32; 4]] = match (
-        paint::uniform_color(style_layer, f64::from(zoom)),
-        paint_entries,
-    ) {
-        (None, Some(entries)) => {
-            let style_zoom = f64::from(overscaled_zoom.max(u8::from(coords.z)));
-            evaluated_colors =
-                super::feature_paint::evaluate_bucket_colors(style_layer, entries, style_zoom);
-            &evaluated_colors
-        }
-        _ => feature_colors,
-    };
-
-    let feature_metadata = if let Some(color) = paint::uniform_color(style_layer, f64::from(zoom)) {
-        feature_metadata(feature_indices, &[], color)
-    } else {
-        feature_metadata(feature_indices, active_colors, fallback_color)
-    };
-
-    let buffer = spatial
-        .iter()
-        .find(|(tile, id, _)| *tile == coords && *id == style_layer.id)
-        .map_or(buffer, |(_, _, spatial)| spatial);
-    let layer_metadata = metadata_for_layer(style_layer, coords, paint);
-    let runs = style_layer
-        .paint
-        .as_ref()
-        .and_then(super::pattern::per_feature_pattern)
-        .map(|_| pattern_runs(feature_indices, active_colors, &buffer.buffer.indices));
-
-    let sort_runs = (style_layer.type_ == "circle" && !feature_sort_keys.is_empty())
-        .then(|| sort_runs(feature_indices, feature_sort_keys, &buffer.buffer.indices));
-
-    tracing::debug!(%coords, "allocating vector geometry");
-    if let Err(error) = buffer_pool.replace_layer_geometry_unless(
-        queue,
-        coords,
-        style_layer.clone(),
-        buffer,
-        layer_metadata,
-        &feature_metadata,
-        |candidate| protected.contains(&candidate),
-    ) {
-        if matches!(
-            error,
-            crate::vector::resource::AllocationError::Capacity { .. }
-        ) {
-            tracing::debug!(
-                %coords,
-                %error,
-                "vector buffer pool saturated by higher-priority tiles; skipping peripheral upload"
-            );
-            return UploadOutcome::PoolSaturated;
-        }
-        tracing::error!(%coords, %error, "tile geometry upload failed");
-        return UploadOutcome::Failed;
-    }
-    buffer_pool.set_pattern_runs(coords, &style_layer.id, runs);
-    buffer_pool.set_sort_runs(coords, &style_layer.id, sort_runs);
-    UploadOutcome::Uploaded
-}
-
-/// The index range of each run of consecutive features that share a sort key.
-fn sort_runs(
-    feature_indices: &[u32],
-    feature_sort_keys: &[f32],
-    indices: &[u32],
-) -> Vec<(f32, std::ops::Range<u32>)> {
-    let mut runs: Vec<(f32, std::ops::Range<u32>)> = Vec::new();
-    let (mut vertex_end, mut position) = (0_u32, 0_u32);
-    for (feature, count) in feature_indices.iter().enumerate() {
-        vertex_end = vertex_end.wrapping_add(*count);
-        let first = position;
-        while indices
-            .get(position as usize)
-            .is_some_and(|index| *index < vertex_end)
-        {
-            position = position.wrapping_add(1);
-        }
-        if position == first {
-            continue;
-        }
-        let key = feature_sort_keys.get(feature).copied().unwrap_or(0.0);
-        match runs.last_mut() {
-            Some((last, range)) if *last == key && range.end == first => range.end = position,
-            _ => runs.push((key, first..position)),
-        }
-    }
-    runs
-}
-
-/// The index range of each run of consecutive features that share a pattern key.
-pub(super) fn pattern_runs(
-    feature_indices: &[u32],
-    feature_colors: &[[f32; 4]],
-    indices: &[u32],
-) -> Vec<(u32, std::ops::Range<u32>)> {
-    let mut runs: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
-    let (mut vertex_end, mut position) = (0_u32, 0_u32);
-    for (feature, count) in feature_indices.iter().enumerate() {
-        vertex_end = vertex_end.wrapping_add(*count);
-        let first = position;
-        while indices
-            .get(position as usize)
-            .is_some_and(|index| *index < vertex_end)
-        {
-            position = position.wrapping_add(1);
-        }
-        let key = feature_colors
-            .get(feature)
-            .and_then(|color| crate::style::pattern_key::key_of_value(color[0]));
-        let Some(key) = key.filter(|_| position > first) else {
-            continue;
-        };
-        match runs.last_mut() {
-            Some((last, range)) if *last == key && range.end == first => range.end = position,
-            _ => runs.push((key, first..position)),
-        }
-    }
-    runs
-}
-
-fn layer_translate_tile_units(
-    paint: Option<&LayerPaint>,
-    tile_zoom: crate::coords::ZoomLevel,
-    view_zoom: f32,
-    bearing: f32,
-) -> [f32; 2] {
-    let translated = crate::style::translation::layer_translate_pixels(
-        paint,
-        f64::from(view_zoom),
-        f64::from(bearing),
-    )
-    .map(|pixels| pixels as f32);
-    let pixels_to_tile_units = 8.0 * 2.0_f32.powf(f32::from(u8::from(tile_zoom)) - view_zoom);
-    [
-        translated[0] * pixels_to_tile_units,
-        translated[1] * pixels_to_tile_units,
-    ]
+    (any_deferred, needs_refetch)
 }
 
 #[cfg(test)]

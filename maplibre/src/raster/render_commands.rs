@@ -53,7 +53,8 @@ impl RenderCommand<LayerItem> for SetRasterViewBindGroup {
             return RenderCommandResult::Failure;
         };
 
-        let Some(bind_group) = raster_resources.layer_texture(&item.style_layer, &item.tile.coords)
+        let Some(bind_group) =
+            raster_resources.layer_texture(item.style_layer.as_str(), &item.tile.coords)
         else {
             return RenderCommandResult::Failure;
         };
@@ -82,12 +83,12 @@ impl RenderCommand<LayerItem> for SetRasterPaintBindGroup {
             .is_some_and(|fade| {
                 fade.is_departing(
                     raster_resources
-                        .layer_source(&item.style_layer)
+                        .layer_source(item.style_layer.as_str())
                         .and_then(RasterSourceId::name),
                     &item.tile.coords,
                 )
             });
-        let Some(bind_group) = raster_resources.layer_paint(&item.style_layer, departing) else {
+        let Some(bind_group) = raster_resources.layer_paint(item.style_layer, departing) else {
             return RenderCommandResult::Failure;
         };
         pass.set_bind_group(2, bind_group, &[]);
@@ -119,7 +120,7 @@ impl RenderCommand<LayerItem> for DrawRasterTile {
             return RenderCommandResult::Failure;
         };
 
-        let reference = source_shape.stencil_coords().stencil_reference_value_3d();
+        let reference = source_shape.stencil_reference();
         // Each raster draw inverts the stencil it passes, so no pixel is drawn twice; a shape
         // drawn over another tile finds that tile's reference inverted.
         let reference = u32::from(if source_shape.is_drawn_within_another() {
@@ -130,17 +131,30 @@ impl RenderCommand<LayerItem> for DrawRasterTile {
 
         pass.set_stencil_reference(reference);
 
-        let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
-            return RenderCommandResult::Failure;
-        };
+        let whole = world
+            .resources
+            .get::<crate::render::tracked_pass::DrawCapabilities>()
+            .is_some_and(|capabilities| capabilities.base_vertex);
         pass.set_vertex_buffer(0, mesh.vertex_buffer().slice(..));
-        pass.set_vertex_buffer(
-            1,
-            tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
-        );
+        let instances = if whole {
+            let Some(tile_instance) = source_shape.instance_index() else {
+                return RenderCommandResult::Failure;
+            };
+            pass.set_vertex_buffer(1, tile_view_pattern.buffer().slice(..));
+            tile_instance..tile_instance + 1
+        } else {
+            let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
+                return RenderCommandResult::Failure;
+            };
+            pass.set_vertex_buffer(
+                1,
+                tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
+            );
+            0..1
+        };
 
         pass.set_index_buffer(mesh.index_buffer().slice(..), mesh.index_format());
-        pass.draw_indexed(0..mesh.index_count(), 0, 0..1);
+        pass.draw_indexed(0..mesh.index_count(), 0, instances);
 
         RenderCommandResult::Success
     }

@@ -2,28 +2,38 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use super::group_tile::fetch_group_tile;
+use super::{
+    group_tile::{decode_group_tile, fetch_raw_group_tile, GroupTile},
+    limiter::acquire_heavy_tile_slot,
+};
 
 mod provided;
 use crate::{
     coords::WorldTileCoords,
     environment::OffscreenKernel,
     io::{
-        apc::{AsyncProcedureFuture, AttemptContext, Context, Input, ProcedureError, SendError},
+        apc::{
+            AsyncProcedureFuture, AttemptContext, Context, Input, IntoMessage, ProcedureError,
+            SendError,
+        },
         cpu_work::run_cpu_bound_replying,
+        geometry_index::{LazyMvtIndex, TileIndex},
         source_client::{HttpClient, SourceClient},
         tile_retry::{RequestDisposition, RequestKind, TileRequestOutcome},
         tile_sources::{source_layer_groups, SourceLayerGroup, TileKind},
     },
-    sdf::assets::{load_symbol_assets_awaiting_from_tile, SymbolAssetConfig, SymbolAtlas},
+    sdf::assets::{
+        load_symbol_assets_for_requests, symbol_requests_from_tile, SymbolAssetConfig, SymbolAtlas,
+    },
     style::{layer::StyleLayer, Style},
     vector::{
         process_vector::process_decoded_vector_tile_with_assets,
-        transferables::{LayerMissing, TileTessellated, VectorTransferables},
+        transferables::{LayerIndexed, LayerMissing, TileTessellated, VectorTransferables},
         ProcessVectorContext, ProcessVectorError, VectorTileRequest,
     },
 };
 
+/// Fetches, decodes, tessellates, and shapes symbols for one vector tile on a worker.
 pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context + Clone + Send>(
     input: Input,
     context: C,
@@ -43,15 +53,23 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
         let client = kernel.source_client();
         // A request for a change to some sources' data leaves the tile's other sources as the
         // tile shows them.
+        let has_terrain = style.terrain.is_some();
         let mut groups = source_layer_groups(&style, TileKind::Vector)
             .into_iter()
-            .filter(|group| {
-                only_sources.as_ref().is_none_or(|only| {
+            .filter_map(|mut group| {
+                let included = only_sources.as_ref().is_none_or(|only| {
                     group
                         .source_name
                         .as_ref()
                         .is_some_and(|name| only.contains(name))
-                })
+                });
+                if !included {
+                    return None;
+                }
+                group
+                    .layers
+                    .retain(|layer| layer.needed_for_tile(has_terrain, coords, overscaled_zoom));
+                (!group.layers.is_empty()).then_some(group)
             })
             .peekable();
         let mut failed = false;
@@ -63,17 +81,46 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
                     .map_err(ProcedureError::Send)?;
                 continue;
             }
-            let tile = match fetch_group_tile(&client, coords, &group, refetch).await {
-                Ok(tile) => tile,
+            enum FetchStep {
+                Ready(super::group_tile::RawGroupTile),
+                NotFound,
+                Failed { retryable: bool },
+            }
+            let fetch_step = match fetch_raw_group_tile(&client, coords, &group, refetch).await {
+                Ok(raw_tile) => FetchStep::Ready(raw_tile),
+                Err(error) if error.is_not_found() => {
+                    tracing::debug!(%coords, source = ?group.source_name, "no vector tile at the source; its layers are empty");
+                    FetchStep::NotFound
+                }
+                Err(error) => {
+                    tracing::warn!(%coords, source = ?group.source_name, error = %error.describe(), "vector tile unavailable");
+                    FetchStep::Failed {
+                        retryable: error.is_retryable(),
+                    }
+                }
+            };
+            let raw_tile = match fetch_step {
+                FetchStep::Ready(raw_tile) => raw_tile,
                 // A source without a tile there has nothing to draw, as GL JS loads a vector
                 // tile that answered 404 empty: its layers are empty, and the tile's other
                 // sources are drawn as usual.
-                Err(error) if error.is_not_found() => {
-                    tracing::debug!(%coords, source = ?group.source_name, "no vector tile at the source; its layers are empty");
+                FetchStep::NotFound => {
                     source_empty::<T, _>(coords, &group.layers, &context)
                         .map_err(ProcedureError::Send)?;
                     continue;
                 }
+                FetchStep::Failed { retryable } => {
+                    failed = true;
+                    retry |= retryable;
+                    source_failed::<T, _>(coords, &group.layers, &context)
+                        .map_err(ProcedureError::Send)?;
+                    continue;
+                }
+            };
+            super::limiter::wait_for_shared_tile_slot().await;
+            let mut heavy_slot = Some(acquire_heavy_tile_slot().await);
+            let tile = match decode_group_tile(&client, raw_tile, coords, &group.layers) {
+                Ok(tile) => tile,
                 Err(error) => {
                     tracing::warn!(%coords, source = ?group.source_name, error = %error.describe(), "vector tile unavailable");
                     failed = true;
@@ -90,11 +137,14 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
                 &client,
                 &group,
                 context.clone(),
-                SourcePass {
-                    last_source: groups.peek().is_none() && !failed,
-                    overscaled_zoom,
-                    pixel_ratio,
-                },
+                (
+                    &mut heavy_slot,
+                    SourcePass {
+                        last_source: groups.peek().is_none() && !failed,
+                        overscaled_zoom,
+                        pixel_ratio,
+                    },
+                ),
             )
             .await
             {
@@ -165,14 +215,19 @@ fn source_failed<T: VectorTransferables, C: Context>(
 }
 
 async fn process_source<T: VectorTransferables, C: Context + Clone + Send, H: HttpClient>(
-    tile: Arc<geozero::mvt::Tile>,
+    group_tile: GroupTile,
     coords: WorldTileCoords,
     style: &Style,
     client: &SourceClient<H>,
     group: &SourceLayerGroup,
     context: C,
-    pass: SourcePass,
+    (heavy_slot, pass): (&mut Option<super::limiter::HeavyTileSlot>, SourcePass),
 ) -> Result<Option<provided::Symbols>, ProcessVectorError> {
+    let GroupTile {
+        mut tile,
+        mvt_bytes,
+        mvt_compressed,
+    } = group_tile;
     let SourcePass {
         last_source,
         overscaled_zoom,
@@ -195,50 +250,93 @@ async fn process_source<T: VectorTransferables, C: Context + Clone + Send, H: Ht
             style.feature_state.source(name).cloned(),
         )
     });
-    let base_indexed = !base.is_empty();
+    if T::LayerIndexed::requires_geometry_index() && (!base.is_empty() || !symbols.is_empty()) {
+        let lazy = LazyMvtIndex::from_packed_with_state(
+            mvt_bytes,
+            mvt_compressed,
+            source_state.0.clone(),
+            source_state.1.clone(),
+        );
+        context
+            .send_back(T::LayerIndexed::build_from(
+                coords,
+                group.source_name.clone(),
+                TileIndex::LazyMvt(lazy),
+            ))
+            .map_err(ProcessVectorError::SendError)?;
+    }
     let request = VectorTileRequest {
         coords,
         layers: base,
         projection: projection.clone(),
         overscaled_zoom,
     };
+    if symbols.is_empty() {
+        tessellate::<T, C>(
+            context,
+            (last_source, false),
+            (tile, request),
+            source_state,
+            Arc::new(SymbolAtlas::default()),
+        )
+        .await?;
+        let _ = heavy_slot.take();
+        return Ok(None);
+    }
+    let zoom = f64::from(overscaled_zoom.max(u8::from(coords.z)));
+    let sym_requests = symbol_requests_from_tile(&symbols, &tile, zoom, Some(style));
     tessellate::<T, C>(
         context.clone(),
-        (last_source, true),
+        (last_source, false),
         (tile.clone(), request),
         source_state.clone(),
         Arc::new(SymbolAtlas::default()),
     )
     .await?;
-    if symbols.is_empty() {
-        return Ok(None);
-    }
-    // The assets are asked for by the very layers the symbols are laid out with: this source's,
-    // as its tile is cut.
-    let assets = load_symbol_assets_awaiting_from_tile(
-        client,
-        SymbolAssetConfig {
-            pixel_ratio,
-            ..SymbolAssetConfig::of(style)
-        },
-        &symbols,
-        &tile,
-        f64::from(overscaled_zoom.max(u8::from(coords.z))),
-    )
-    .await
-    .map_err(ProcessVectorError::SymbolAssets)?;
-    let request = VectorTileRequest {
+
+    let sym_request = VectorTileRequest {
         coords,
         layers: symbols,
         projection,
         overscaled_zoom,
     };
+    if let Some(crate::vector::process_vector::DecodedVectorTile::Mvt(inner)) =
+        Arc::get_mut(&mut tile)
+    {
+        inner.layers.retain(|mvt| {
+            sym_request
+                .layers
+                .iter()
+                .any(|sl| sl.source_layer.as_deref() == Some(mvt.name.as_str()))
+        });
+    }
+    // Release HeavyTileSlot strictly BEFORE awaiting remote glyph/sprite HTTP I/O.
+    let _ = heavy_slot.take();
+
+    let asset_config = SymbolAssetConfig {
+        pixel_ratio,
+        ..SymbolAssetConfig::of(style)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let assets_res = {
+        let ((), res) = futures::future::join(
+            crate::sdf::assets::warm_style_symbol_assets(client, style),
+            load_symbol_assets_for_requests(client, asset_config, sym_requests),
+        )
+        .await;
+        res
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let assets_res = load_symbol_assets_for_requests(client, asset_config, sym_requests).await;
+
+    let assets = assets_res.map_err(ProcessVectorError::SymbolAssets)?;
     // Only a source still waiting for images keeps its tile and layers to lay out again.
-    let again = (!assets.awaiting.is_empty()).then(|| (tile.clone(), request.clone()));
+    let again = (!assets.awaiting.is_empty()).then(|| (tile.clone(), sym_request.clone()));
+    let _sym_slot = acquire_heavy_tile_slot().await;
     tessellate::<T, C>(
         context,
-        (last_source, !base_indexed),
-        (tile, request),
+        (last_source, false),
+        (tile, sym_request),
         source_state,
         assets.atlas,
     )
@@ -256,7 +354,10 @@ async fn process_source<T: VectorTransferables, C: Context + Clone + Send, H: Ht
 async fn tessellate<T: VectorTransferables, C: Context + Send>(
     context: C,
     (last_source, index_geometry): (bool, bool),
-    (tile, request): (Arc<geozero::mvt::Tile>, VectorTileRequest),
+    (tile, request): (
+        Arc<crate::vector::process_vector::DecodedVectorTile>,
+        VectorTileRequest,
+    ),
     (promote_id, feature_state): (
         Option<crate::style::source::PromoteId>,
         Option<crate::style::feature_state::SourceFeatureState>,
@@ -303,16 +404,17 @@ fn finish<T: VectorTransferables, C: Context>(
     context
         .send_back(completion)
         .map_err(ProcedureError::Send)?;
-    context
-        .send_back(TileRequestOutcome {
-            coords,
-            kind: RequestKind::Vector,
-            attempt,
-            disposition: if retry {
-                RequestDisposition::Retry
-            } else {
-                RequestDisposition::Complete
-            },
-        })
-        .map_err(ProcedureError::Send)
+    let outcome = IntoMessage::into(TileRequestOutcome {
+        coords,
+        kind: RequestKind::Vector,
+        attempt,
+        disposition: if retry {
+            RequestDisposition::Retry
+        } else {
+            RequestDisposition::Complete
+        },
+    });
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    let outcome = outcome.with_shared_permit(super::limiter::issue_shared_tile_permit());
+    context.send_back(outcome).map_err(ProcedureError::Send)
 }

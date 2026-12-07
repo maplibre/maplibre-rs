@@ -115,6 +115,14 @@ impl TileComponent for TileRequestRetries {}
 #[derive(Clone, Default)]
 pub(crate) struct RequestAttempts(Rc<Cell<u64>>);
 
+impl RequestAttempts {
+    pub(crate) fn next(&self) -> u64 {
+        let next = self.0.get().wrapping_add(1);
+        self.0.set(next);
+        next
+    }
+}
+
 /// Whether a frame has request work: a request in flight, whose result the next frame applies,
 /// or a retry whose deadline has passed, which the next frame issues.
 pub(crate) fn needs_frame(world: &World) -> bool {
@@ -280,6 +288,28 @@ pub(crate) fn due(world: &mut World, coords: WorldTileCoords, kind: RequestKind)
         .is_some_and(|retries| {
             let state = &retries.0[kind.index()];
             !state.pending && state.deadline.is_some_and(|deadline| now >= deadline)
+        })
+}
+
+pub(crate) fn is_pending(world: &World, coords: WorldTileCoords, kind: RequestKind) -> bool {
+    world
+        .tiles
+        .query::<&TileRequestRetries>(coords)
+        .is_some_and(|retries| retries.0[kind.index()].pending)
+}
+
+#[cfg(all(test, feature = "headless", not(target_arch = "wasm32")))]
+pub(crate) fn pending_attempt(
+    world: &World,
+    coords: WorldTileCoords,
+    kind: RequestKind,
+) -> Option<u64> {
+    world
+        .tiles
+        .query::<&TileRequestRetries>(coords)
+        .and_then(|retries| {
+            let state = &retries.0[kind.index()];
+            state.pending.then_some(state.attempt).flatten()
         })
 }
 

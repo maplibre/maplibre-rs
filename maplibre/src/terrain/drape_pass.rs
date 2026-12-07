@@ -6,8 +6,6 @@ use crate::{
     render::{
         eventually::{Eventually, Eventually::Initialized},
         graph::{Node, RenderContext},
-        render_commands::{DrawMask, SetMaskPipeline},
-        render_phase::{RenderCommand, RenderCommandResult},
         RenderResources,
     },
     tcs::world::World,
@@ -24,6 +22,10 @@ pub const DRAPE_PASS: &str = "drape_pass";
 pub struct DrapePassNode;
 
 impl Node for DrapePassNode {
+    fn writes_custom_scene_depth(&self) -> bool {
+        false
+    }
+
     fn run(&self, render_context: &mut RenderContext, _resources: &RenderResources, world: &World) {
         let Some(Initialized(terrain)) = world.resources.get::<Eventually<TerrainResources>>()
         else {
@@ -32,20 +34,28 @@ impl Node for DrapePassNode {
         let Some(phase) = world.resources.get::<DrapePhase>() else {
             return;
         };
-        let Some(scratch) = terrain.scratch() else {
+        if phase.targets.is_empty() {
             return;
-        };
+        }
         tracing::trace!(targets = phase.targets.len(), "drape pass");
         let drawn: Vec<_> = phase
             .targets
             .iter()
-            .filter_map(|target| Some((target, terrain.drape_target(target.coords)?)))
+            .filter_map(|target| {
+                let (texture, top_level) = terrain.drape_target(target.coords)?;
+                let scratch = terrain.scratch_for_size(texture.size.width)?;
+                Some((target, texture, top_level, scratch))
+            })
             .collect();
+        if drawn.is_empty() {
+            return;
+        }
         // The drape passes are timed together: the first writes the start, the last the end.
         let timer = world
             .resources
             .get::<crate::terrain::drape_timing::DrapeTimerSlot>();
-        for (index, (target, (texture, top_level))) in drawn.iter().enumerate() {
+        let pass_started = instant::Instant::now();
+        for (index, (target, texture, top_level, scratch)) in drawn.iter().enumerate() {
             let timestamp_writes = timer.and_then(|slot| {
                 let writes = slot
                     .timer
@@ -90,45 +100,29 @@ impl Node for DrapePassNode {
                 texture,
             );
         }
+        if let Some(slot) = timer {
+            slot.record_pass_cpu(pass_started.elapsed(), drawn.len());
+        }
     }
 }
 
 fn draw_layers<'w>(
     pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     world: &'w World,
-    target: &DrapeTarget,
+    target: &'w DrapeTarget,
 ) {
+    let mut stencil_state = crate::render::main_pass::StencilState::Cleared;
     for layers in target
         .layers
-        .chunk_by(|left, right| left.index == right.index)
+        .chunk_by(|left, right| left.index == right.index && left.style_layer == right.style_layer)
     {
-        let Some(first_mask) = target.masks.first() else {
-            continue;
-        };
-        if matches!(
-            SetMaskPipeline::render(world, first_mask, pass),
-            RenderCommandResult::Failure
-        ) {
-            continue;
-        }
-        // The source of a layer can use a different tile pyramid. Old stencil values must
-        // not clip its geometry or admit buffered geometry outside the current tile masks.
-        for mask in &target.masks {
-            DrawMask::render_with_reference(
-                world,
-                mask,
-                pass,
-                crate::render::EMPTY_STENCIL_REFERENCE,
-            );
-        }
-        for mask in &target.masks {
-            if layers
-                .iter()
-                .any(|layer| layer.source_shape.buffer_range() == mask.source_shape.buffer_range())
-            {
-                mask.draw_function.draw(pass, world, mask);
-            }
-        }
+        crate::render::main_pass::apply_layer_masks(
+            pass,
+            world,
+            &target.masks,
+            &mut stencil_state,
+            layers,
+        );
         for layer in layers {
             layer.draw_function.draw(pass, world, layer);
         }

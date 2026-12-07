@@ -42,17 +42,24 @@ mod summary;
 
 pub(crate) use ancestors::finish_tiles_in_use;
 
-/// Out-of-view tiles kept per tile in use, as GL JS `MAX_TILE_CACHE_ZOOM_LEVELS`.
-const CACHE_TILES_PER_VIEW_TILE: usize = 5;
+/// Out-of-view tiles kept per tile in use.
+const CACHE_TILES_PER_VIEW_TILE: usize = 2;
 /// Smallest cache, so a tiny viewport still keeps some history for panning back.
-const MIN_CACHE_TILES: usize = 64;
+#[cfg(target_arch = "wasm32")]
+const MIN_CACHE_TILES: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_CACHE_TILES: usize = 16;
 /// Hard ceiling on out-of-view cached tiles so wide oblique/globe coverings cannot accumulate
 /// hundreds of multi-megabyte raster/DEM tiles along a corridor.
-const MAX_CACHE_TILES: usize = 256;
-/// Tessellated geometry the out-of-view cache may hold. The tile count is GL JS's, sized for
-/// a flat viewport of a few dozen tiles; an eye on terrain draws hundreds, and a planet tile
-/// at low zoom weighs tens of megabytes, so the cache is bounded in bytes as well.
-const CACHE_BYTES: usize = 128 << 20;
+#[cfg(target_arch = "wasm32")]
+const MAX_CACHE_TILES: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CACHE_TILES: usize = 64;
+/// Tessellated geometry the out-of-view cache may hold.
+#[cfg(target_arch = "wasm32")]
+const CACHE_BYTES: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+const CACHE_BYTES: usize = 32 << 20;
 /// Frames between resident-memory summaries for hosts driving the map from an eye, which
 /// run on devices with a memory limit.
 const SUMMARY_EVERY_FRAMES: u64 = 90;
@@ -80,7 +87,6 @@ pub fn retention_system(
         world,
         style,
         view_state,
-        #[cfg(not(target_arch = "wasm32"))]
         renderer,
         ..
     }: &mut MapContext,
@@ -116,13 +122,13 @@ pub fn retention_system(
         single
     };
     let _ = &mut in_use;
-    drop_cancelled(world, &in_use);
+    drop_cancelled(world, &in_use, Some(&renderer.queue));
     let evicted = evict_stale_tiles(world, &in_use, drawn);
     if !evicted.is_empty() {
         tracing::debug!(count = evicted.len(), "evicted tiles that left the view");
-        drop_gpu_data(world, &evicted);
+        drop_gpu_data_with_queue(world, &evicted, Some(&renderer.queue));
     }
-    reclaim_pool_pages(world);
+    reclaim_pool_pages(world, Some(&renderer.queue));
     if view_state.has_external_view() {
         summary::summarize_residency(world, drawn, in_use.len(), view_state.eye_settled());
         #[cfg(not(target_arch = "wasm32"))]
@@ -200,6 +206,14 @@ pub(crate) fn tiles_in_use(
         .get::<crate::render::eye_covering::FrameLooseCovering>()
         .filter(|cache| cache.host_frame == host_frame);
 
+    let request_padding = if cfg!(target_arch = "wasm32")
+        && style.terrain.is_none()
+        && !view_state.has_external_view()
+    {
+        ViewStatePadding::Tight
+    } else {
+        ViewStatePadding::Loose
+    };
     let max_zoom = source_max_zoom(style, TileKind::Vector);
     if let Some(cached_view) = loose_cache.and_then(|c| c.view_tiles.as_ref()) {
         for &coords in cached_view {
@@ -211,7 +225,7 @@ pub(crate) fn tiles_in_use(
             view_state,
             world,
             view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-            ViewStatePadding::Loose,
+            request_padding,
         ) {
             Ok(Some(requested)) => {
                 // The request systems fetch the ancestor at the source's maximum zoom in place of
@@ -227,12 +241,9 @@ pub(crate) fn tiles_in_use(
 
     if let Some(cached_raster) = loose_cache.and_then(|c| c.raster_tiles.as_ref()) {
         in_use.extend(cached_raster.iter().copied());
-    } else if let Ok(regions) = crate::render::projection::raster_source_regions(
-        style,
-        view_state,
-        world,
-        ViewStatePadding::Loose,
-    ) {
+    } else if let Ok(regions) =
+        crate::render::projection::raster_source_regions(style, view_state, world, request_padding)
+    {
         for (_, tiles) in regions {
             in_use.extend(tiles);
         }
@@ -327,7 +338,11 @@ pub(crate) fn evict_beyond<S: BuildHasher>(
 }
 
 /// Drops the tiles whose requests no one wants any more, freeing their slots for tiles in view.
-fn drop_cancelled<S: BuildHasher>(world: &mut World, in_use: &HashSet<WorldTileCoords, S>) {
+fn drop_cancelled<S: BuildHasher>(
+    world: &mut World,
+    in_use: &HashSet<WorldTileCoords, S>,
+    queue: Option<&crate::render::upload_queue::UploadQueue>,
+) {
     let cancelled = crate::io::tile_retry::cancel_unwanted(world, in_use);
     if cancelled.is_empty() {
         return;
@@ -343,13 +358,17 @@ fn drop_cancelled<S: BuildHasher>(world: &mut World, in_use: &HashSet<WorldTileC
     for coords in &cancelled {
         world.tiles.remove(*coords);
     }
-    drop_gpu_data(world, &cancelled);
+    drop_gpu_data_with_queue(world, &cancelled, queue);
 }
 
-fn drop_gpu_data(world: &mut World, evicted: &[WorldTileCoords]) {
+fn drop_gpu_data_with_queue(
+    world: &mut World,
+    evicted: &[WorldTileCoords],
+    queue: Option<&crate::render::upload_queue::UploadQueue>,
+) {
     if let Some(Initialized(pool)) = world.resources.get_mut::<Eventually<VectorBufferPool>>() {
         for coords in evicted {
-            pool.remove_tile(*coords);
+            pool.remove_tile_with_queue(*coords, queue);
         }
     }
     if let Some(Initialized(pool)) = world
@@ -357,7 +376,7 @@ fn drop_gpu_data(world: &mut World, evicted: &[WorldTileCoords]) {
         .get_mut::<Eventually<crate::sdf::SymbolBufferPool>>()
     {
         for coords in evicted {
-            pool.remove_tile(*coords);
+            pool.remove_tile_with_queue(*coords, queue);
         }
     }
     #[cfg(feature = "raster")]
@@ -378,7 +397,10 @@ fn drop_gpu_data(world: &mut World, evicted: &[WorldTileCoords]) {
     }
 }
 
-fn reclaim_pool_pages(world: &mut World) {
+fn reclaim_pool_pages(world: &mut World, queue: Option<&crate::render::upload_queue::UploadQueue>) {
+    #[cfg(target_arch = "wasm32")]
+    let keep_spare = 0;
+    #[cfg(not(target_arch = "wasm32"))]
     let keep_spare = usize::from(
         !world
             .resources
@@ -386,13 +408,13 @@ fn reclaim_pool_pages(world: &mut World) {
             .is_some_and(MemoryBudget::is_tight),
     );
     if let Some(Initialized(pool)) = world.resources.get_mut::<Eventually<VectorBufferPool>>() {
-        pool.reclaim_empty_pages(keep_spare);
+        pool.reclaim_empty_pages_with_queue(keep_spare, queue);
     }
     if let Some(Initialized(pool)) = world
         .resources
         .get_mut::<Eventually<crate::sdf::SymbolBufferPool>>()
     {
-        pool.reclaim_empty_pages(keep_spare);
+        pool.reclaim_empty_pages_with_queue(keep_spare, queue);
     }
 }
 

@@ -1,6 +1,8 @@
 #[cfg(all(feature = "headless", not(target_arch = "wasm32")))]
 mod admission;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "headless", not(target_arch = "wasm32")))]
+mod completeness;
+#[cfg(all(feature = "raster", not(target_arch = "wasm32")))]
 mod completion;
 mod errors;
 mod payload;
@@ -10,15 +12,16 @@ mod retry;
 mod systems;
 
 #[cfg(all(feature = "headless", not(target_arch = "wasm32")))]
-pub(crate) fn reply_context<K: super::OffscreenKernel, S: super::Scheduler>(
+pub(crate) fn reply_context<K: super::OffscreenKernel, S: crate::io::scheduler::Scheduler>(
     apc: &super::SchedulerAsyncProcedureCall<K, S>,
 ) -> super::SchedulerContext {
-    super::SchedulerContext {
-        sender: apc.channel.0.clone(),
-    }
+    super::SchedulerContext::new(
+        apc.channel.0.clone(),
+        crate::platform::lock_unpoisoned(&apc.waker).clone(),
+    )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[test]
 #[allow(clippy::expect_used)]
 fn buffered_completion_messages_keep_fifo_order_and_drain_in_one_receive() {
@@ -40,6 +43,7 @@ fn buffered_completion_messages_keep_fifo_order_and_drain_in_one_receive() {
     );
     let sender = SchedulerContext {
         sender: apc.channel.0.clone(),
+        waker: crate::platform::lock_unpoisoned(&apc.waker).clone(),
     };
     let coords = Default::default();
     sender
@@ -81,7 +85,7 @@ fn buffered_completion_messages_keep_fifo_order_and_drain_in_one_receive() {
     assert_eq!(retained, [7], "other consumers must retain their messages");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[test]
 #[allow(clippy::expect_used)]
 fn arrivals_are_reported_until_a_receive_offers_them() {

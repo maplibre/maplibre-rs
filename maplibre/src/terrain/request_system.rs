@@ -9,16 +9,15 @@ use crate::{
     io::{
         apc::{
             AsyncProcedureCall, AsyncProcedureFuture, AttemptContext, Context, Input,
-            ProcedureError,
+            ProcedureError, ProcedureTag,
         },
         frame_style::FrameStyle,
-        tile_backpressure::request_budget,
+        tile_backpressure::dem_request_budget,
         tile_retry::{self, RequestDisposition, RequestKind, TileRequestOutcome},
-        tile_sources::missing_tile_fallback,
+        tile_sources::{missing_tile_fallback, RASTER_LAYER_TYPES},
     },
     kernel::Kernel,
     render::view_state::ViewStatePadding,
-    style::Style,
     tcs::{
         system::{System, SystemError, SystemResult},
         tiles::Tiles,
@@ -37,6 +36,11 @@ pub(crate) struct DrapeRequests(pub(crate) Vec<WorldTileCoords>);
 /// Tiles prepared just outside the displayed covering, after visible requests.
 #[derive(Default)]
 pub(crate) struct DrapePrefetchRequests(pub(crate) Vec<WorldTileCoords>);
+
+/// Exact DEM tile coordinates requested by 3D terrain (`dem_tile_coords` + coarse ancestors),
+/// excluding higher-zoom hillshade/color-relief tiles that share `GpuDemPool`.
+#[derive(Default)]
+pub(crate) struct TerrainWantedDems(pub(crate) HashSet<WorldTileCoords>);
 
 /// Zoom levels between a draped tile and the DEM tile it samples, as in GL JS `deltaZoom`.
 const DELTA_ZOOM: u8 = 1;
@@ -117,6 +121,7 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
         }: &mut MapContext,
     ) -> SystemResult {
         tile_retry::stop_cancelled(world, self.kernel.apc());
+        crate::io::tile_backpressure::set_dem_deferred(world, false);
         let Some(dem) = dem_source(style) else {
             return Ok(());
         };
@@ -138,11 +143,22 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             else {
                 return Ok(());
             };
-            view_region.iter().collect()
+            let order_key = crate::terrain::queue_system::draw_order_key(
+                style,
+                view_state,
+                f64::from(dem.tile_size),
+            );
+            let mut ordered: Vec<WorldTileCoords> = view_region.iter().collect();
+            ordered.sort_by(|left, right| order_key(left).total_cmp(&order_key(right)));
+            ordered
         };
 
         let mut requested = HashSet::new();
-        let mut budget = request_budget(world);
+        let has_raster = style
+            .layers
+            .iter()
+            .any(|layer| RASTER_LAYER_TYPES.contains(&layer.type_.as_str()) && !layer.is_hidden());
+        let mut budget = dem_request_budget(world, has_raster);
         let drapes = world
             .resources
             .get::<DrapeRequests>()
@@ -165,6 +181,7 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             dem.minzoom,
             dem.maxzoom,
         ));
+        let mut deferred = false;
         let mut frame_style = FrameStyle::new(style);
         for coords in wanted {
             if coords.build_quad_key().is_none() || !requested.insert(coords) {
@@ -178,6 +195,7 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             }
             // The rest wait for a later frame, once tiles in flight have landed.
             if budget == 0 {
+                deferred = true;
                 continue;
             }
             budget -= 1;
@@ -187,10 +205,12 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
                 tile_retry::rejected(world, coords, RequestKind::Dem, None);
             }
         }
+        crate::io::tile_backpressure::set_dem_deferred(world, deferred);
         if let Some(multi) = &multi {
             requested.extend(multi.skipped_wanted_dem.iter().copied());
         }
         tile_retry::want(world, RequestKind::Dem, &requested);
+        world.resources.insert(TerrainWantedDems(requested));
 
         Ok(())
     }
@@ -210,8 +230,9 @@ impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
         };
         self.kernel
             .apc()
-            .call(
-                Input::new(coords, style.share(Style::clone), attempt),
+            .call_tagged(
+                ProcedureTag::FetchDem,
+                Input::new(coords, style.worker_snapshot(), attempt),
                 fetch_dem_apc::<E::OffscreenKernelEnvironment, T, _>,
             )
             .map_err(|source| SystemError::TileRequest {
@@ -340,8 +361,9 @@ fn request_order(
             }
         }
     }
-    // One coarse tile brackets the local terrain while fine tiles arrive.
-    let remaining = result.split_off(result.len().min(1));
+    // Up to four coarse `z5` tiles bracket viewports straddling continental tile boundaries
+    // (e.g. Innsbruck near `11.25° E`) before fine DEM tiles stream in.
+    let remaining = result.split_off(result.len().min(4));
     result.extend(fine.iter().copied());
     result.extend(remaining);
     result.extend(

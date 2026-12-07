@@ -212,13 +212,11 @@ fn the_cache_is_bounded_in_bytes_as_well_as_tiles() {
                         coords,
                         source_layer: "water".to_string(),
                         style_layer_id: "water".to_string(),
-                        buffer: OverAlignedVertexBuffer {
-                            buffer: lyon::tessellation::VertexBuffers {
-                                vertices: vec![ShaderVertex::new([0.0, 0.0], [0.0, 0.0]); 1000],
-                                indices: Vec::new(),
-                            },
-                            usable_indices: 0,
-                        },
+                        buffer: OverAlignedVertexBuffer::from_iters(
+                            vec![ShaderVertex::new([0.0, 0.0], [0.0, 0.0]); 1000],
+                            Vec::new(),
+                            0,
+                        ),
                         feature_indices: Vec::new(),
                         feature_colors: Vec::new(),
                         feature_sort_keys: Vec::new(),
@@ -271,7 +269,7 @@ async fn tile_eviction_clears_vector_and_symbol_gpu_geometry_together() {
         CacheBudget { tiles: 0, bytes: 0 },
     );
     assert_eq!(evicted, vec![coords]);
-    super::drop_gpu_data(&mut world, &evicted);
+    super::drop_gpu_data_with_queue(&mut world, &evicted, None);
     let Some(Eventually::Initialized(vectors)) =
         world.resources.get::<Eventually<VectorBufferPool>>()
     else {
@@ -287,13 +285,13 @@ async fn tile_eviction_clears_vector_and_symbol_gpu_geometry_together() {
 }
 
 #[cfg(all(feature = "headless", feature = "thread-safe-futures"))]
-fn insert_gpu_layer<V: bytemuck::Pod, FM: bytemuck::Pod>(
+fn insert_gpu_layer<V: crate::render::shaders::PoolVertex, TM: bytemuck::Pod, FM: bytemuck::Pod>(
     pool: &mut crate::vector::resource::BufferPool<
         crate::render::upload_queue::UploadQueue,
         wgpu::Buffer,
         V,
         u32,
-        crate::render::shaders::ShaderLayerMetadata,
+        TM,
         FM,
     >,
     queue: &crate::render::upload_queue::UploadQueue,
@@ -309,7 +307,7 @@ fn insert_gpu_layer<V: bytemuck::Pod, FM: bytemuck::Pod>(
         coords,
         crate::style::layer::StyleLayer::default(),
         &geometry,
-        crate::render::shaders::ShaderLayerMetadata::new(0.0, 0.0, [0.0; 2]),
+        TM::zeroed(),
         &[FM::zeroed(); 4],
     )
     .expect("fits");
@@ -374,6 +372,7 @@ fn wide_eye_view() -> crate::render::view_state::ViewState {
     eyed
 }
 
+#[cfg(feature = "raster")]
 #[test]
 fn settled_fine_tiles_stop_retaining_coarse_dem_and_raster_ancestors() {
     use rustc_hash::FxHashSet;

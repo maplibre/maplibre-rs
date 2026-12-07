@@ -72,6 +72,7 @@ pub mod resource;
 mod resource_system;
 mod source;
 mod transferables;
+pub use request_system::fetch_raster_apc;
 pub use source::RasterSourceId;
 pub(crate) mod upload_system;
 
@@ -107,13 +108,13 @@ impl<E: Environment, T: RasterTransferables> Plugin<E> for RasterPlugin<T> {
             .get_or_init_mut::<ViewTileSources>()
             .add::<RasterTilesDone>(TileKind::Raster);
 
-        schedule.add_system_to_stage(
+        schedule.add_early_system_to_stage(
             RenderStageLabel::Request,
-            SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
+            SystemContainer::new(PopulateWorldSystem::<E, T>::new(&kernel)),
         )?;
         schedule.add_system_to_stage(
             RenderStageLabel::Request,
-            SystemContainer::new(PopulateWorldSystem::<E, T>::new(&kernel)),
+            SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
         )?;
         schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system)?;
         schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system)?;

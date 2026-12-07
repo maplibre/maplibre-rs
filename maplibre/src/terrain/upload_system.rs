@@ -28,9 +28,15 @@ pub fn upload_system(
     let Some(dem_spec) = dem_source(style) else {
         return Ok(());
     };
-    let source_id = RasterSourceId::from(dem_spec.name.as_str());
+    let source_id = crate::terrain::dem_store::canonical_dem_source(
+        style,
+        &RasterSourceId::from(dem_spec.name.as_str()),
+    );
     world.resources.get_or_init_mut::<FrameUploads>();
     world.resources.get_or_init_mut::<GpuDemPool>();
+    let wanted_dems = world
+        .resources
+        .get::<crate::terrain::request_system::TerrainWantedDems>();
     let Some(Initialized(terrain_resources)) =
         world.resources.get::<Eventually<TerrainResources>>()
     else {
@@ -41,6 +47,9 @@ pub fn upload_system(
         .pyramid_of::<DemTileComponent>()
         .coords_coarse_to_fine()
         .filter_map(|coords| {
+            if wanted_dems.is_some_and(|wanted| !wanted.0.contains(&coords)) {
+                return None;
+            }
             let Some(DemTileComponent::Loaded(dem)) =
                 world.tiles.query::<&DemTileComponent>(coords)
             else {

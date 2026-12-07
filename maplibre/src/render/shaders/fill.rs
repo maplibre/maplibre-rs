@@ -1,7 +1,4 @@
-use super::{
-    attribute, FillShaderFeatureMetadata, Shader, ShaderLayerMetadata, ShaderTileMetadata,
-    ShaderVertex,
-};
+use super::{attribute, FillShaderFeatureMetadata, GpuShaderVertex, Shader, ShaderTileMetadata};
 use crate::render::resource::{FragmentState, VertexBufferLayout, VertexState};
 
 /// The fill shader with the fill replaced by a repeating image.
@@ -52,7 +49,7 @@ impl Shader for FillShader {
             buffers: vec![
                 // vertex data
                 VertexBufferLayout {
-                    array_stride: std::mem::size_of::<ShaderVertex>() as u64,
+                    array_stride: std::mem::size_of::<GpuShaderVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: vec![
                         attribute(0, wgpu::VertexFormat::Float32x2, 0),
@@ -67,7 +64,7 @@ impl Shader for FillShader {
                 ShaderTileMetadata::basic_layout(),
                 // layer metadata
                 VertexBufferLayout {
-                    array_stride: std::mem::size_of::<ShaderLayerMetadata>() as u64,
+                    array_stride: 0,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: vec![
                         attribute(0, wgpu::VertexFormat::Float32, 10),
@@ -82,7 +79,7 @@ impl Shader for FillShader {
                 VertexBufferLayout {
                     array_stride: std::mem::size_of::<FillShaderFeatureMetadata>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: vec![attribute(0, wgpu::VertexFormat::Float32x4, 8)],
+                    attributes: vec![attribute(0, wgpu::VertexFormat::Unorm8x4, 8)],
                 },
             ],
         }

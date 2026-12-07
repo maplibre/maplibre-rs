@@ -150,6 +150,8 @@ pub struct TileShape {
     /// The tile whose stencil mask this shape draws within, when it is drawn over that tile
     /// rather than in its own place in the pyramid.
     within: Option<WorldTileCoords>,
+    /// Per-frame 7-bit stencil reference (`0..=123`) assigned during upload.
+    stencil_reference: u8,
 }
 
 impl TileShape {
@@ -161,6 +163,7 @@ impl TileShape {
             transform: coords.transform_for_zoom(zoom),
             buffer_range: None,
             within: None,
+            stencil_reference: coords.stencil_reference_value_3d(),
         }
     }
 
@@ -168,6 +171,7 @@ impl TileShape {
     #[cfg(feature = "raster")]
     fn within(mut self, tile: WorldTileCoords) -> Self {
         self.within = Some(tile);
+        self.stencil_reference = tile.stencil_reference_value_3d();
         self
     }
 
@@ -175,6 +179,16 @@ impl TileShape {
     /// another tile.
     pub fn stencil_coords(&self) -> WorldTileCoords {
         self.within.unwrap_or(self.coords)
+    }
+
+    /// Active 7-bit stencil reference (`0..=123`) for clipping this shape's draws.
+    pub fn stencil_reference(&self) -> u8 {
+        self.stencil_reference
+    }
+
+    /// Assigns the 7-bit stencil reference (`0..=123`) used for this frame's upload.
+    pub(crate) fn set_stencil_reference(&mut self, reference: u8) {
+        self.stencil_reference = reference;
     }
 
     /// Whether the shape is drawn within another tile's mask and so needs none of its own.
@@ -229,6 +243,94 @@ impl TileShape {
     /// tiles is one shape however many entries carry it.
     pub fn same_placement(&self, other: &Self) -> bool {
         self.coords == other.coords && self.transform == other.transform
+    }
+
+    /// Extracts the compact `Copy` [`ShapeDrawData`] needed by render-phase items.
+    #[inline]
+    pub fn draw_data(&self) -> ShapeDrawData {
+        let (buffer_start, buffer_len, has_buffer_range) = match &self.buffer_range {
+            Some(range) => (
+                range.start,
+                u32::try_from(range.end.saturating_sub(range.start)).unwrap_or(u32::MAX),
+                true,
+            ),
+            None => (0, 0, false),
+        };
+        ShapeDrawData {
+            buffer_start,
+            coords: self.coords,
+            wrap: self.wrap,
+            buffer_len,
+            stencil_reference: self.stencil_reference,
+            within_another: self.within.is_some(),
+            has_buffer_range,
+        }
+    }
+}
+
+/// Compact `Copy` draw descriptor extracted from [`TileShape`] for [`PhaseItem`](crate::render::render_phase::PhaseItem)s.
+///
+/// Drops [`TileShape`]'s 128-byte CPU `Matrix4<f64>` transform once its GPU metadata slot has
+/// been uploaded, shrinking phase items onto a single cache line with zero `Drop` glue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShapeDrawData {
+    buffer_start: wgpu::BufferAddress,
+    coords: WorldTileCoords,
+    /// How many worlds from the tile's own this shape is drawn, for a copy of the world.
+    pub(crate) wrap: i32,
+    buffer_len: u32,
+    stencil_reference: u8,
+    within_another: bool,
+    has_buffer_range: bool,
+}
+
+impl ShapeDrawData {
+    /// Tile coordinate represented by this entry.
+    #[inline]
+    pub fn coords(&self) -> WorldTileCoords {
+        self.coords
+    }
+
+    /// Active 7-bit stencil reference (`0..=123`) for clipping this shape's draws.
+    #[inline]
+    pub fn stencil_reference(&self) -> u8 {
+        self.stencil_reference
+    }
+
+    /// Whether the shape is drawn within another tile's mask and so needs none of its own.
+    #[inline]
+    pub fn is_drawn_within_another(&self) -> bool {
+        self.within_another
+    }
+
+    /// Byte range populated by the latest upload, or `None` before upload or on overflow.
+    #[inline]
+    pub fn buffer_range(&self) -> Option<Range<wgpu::BufferAddress>> {
+        self.has_buffer_range
+            .then_some(self.buffer_start..self.buffer_start + u64::from(self.buffer_len))
+    }
+
+    /// Element index inside [`WgpuTileViewPattern::buffer`] for whole-buffer `first_instance` draws.
+    #[inline]
+    pub fn instance_index(&self) -> Option<u32> {
+        if !self.has_buffer_range {
+            return None;
+        }
+        u32::try_from(self.buffer_start / size_of::<ShaderTileMetadata>() as u64).ok()
+    }
+}
+
+impl From<&TileShape> for ShapeDrawData {
+    #[inline]
+    fn from(shape: &TileShape) -> Self {
+        shape.draw_data()
+    }
+}
+
+impl From<TileShape> for ShapeDrawData {
+    #[inline]
+    fn from(shape: TileShape) -> Self {
+        shape.draw_data()
     }
 }
 

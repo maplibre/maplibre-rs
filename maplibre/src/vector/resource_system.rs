@@ -58,6 +58,10 @@ pub fn resource_system(
         .resources
         .get::<super::pattern::PatternResources>()
         .is_none_or(|patterns| patterns.pipeline().is_none());
+    let terrain_active = world
+        .resources
+        .get::<crate::terrain::TerrainFrame>()
+        .is_some_and(|frame| frame.active);
     let Some((
         buffer_pool,
         vector_pipeline,
@@ -77,7 +81,11 @@ pub fn resource_system(
         return Err(SystemError::Dependencies);
     };
 
-    buffer_pool.initialize(|| BufferPool::from_device_with_sizes(device, settings.buffer_pools));
+    buffer_pool.initialize(|| {
+        BufferPool::from_device_with_sizes(device, settings.buffer_pools)
+            .with_decoupled_feature_metadata()
+            .with_shared_layer_metadata()
+    });
 
     let setup = PipelineSetup {
         device,
@@ -91,14 +99,42 @@ pub fn resource_system(
             &super::pattern::layout_entries(),
         ),
     };
+    let needs_terrain_lines =
+        !cfg!(target_arch = "wasm32") || style.terrain.is_some() || terrain_active;
+    let needs_elevated_lines = !cfg!(target_arch = "wasm32")
+        || style.layers.iter().any(|layer| {
+            matches!(
+                super::structures::kind(layer),
+                Some(super::structures::StructureKind::ElevatedLine)
+            )
+        });
+    let needs_circle =
+        !cfg!(target_arch = "wasm32") || style.layers.iter().any(|layer| layer.type_ == "circle");
     setup.initialize(
         vector_pipeline,
         line_pipeline,
         circle_pipeline,
         &dashes_layout,
+        (needs_terrain_lines, needs_elevated_lines, needs_circle),
     );
-    setup.initialize_extrusion(extrusion_pipeline);
-    let pattern_pipeline = missing_pattern_pipeline.then(|| setup.create_pattern());
+    let style_zoom = view_state.style_zoom().value();
+    let needs_extrusion = !cfg!(target_arch = "wasm32")
+        || style
+            .layers
+            .iter()
+            .any(|layer| layer.type_ == "fill-extrusion");
+    if needs_extrusion {
+        setup.initialize_extrusion(extrusion_pipeline);
+    }
+    let needs_pattern = !cfg!(target_arch = "wasm32")
+        || style.layers.iter().any(|layer| {
+            layer.paint.as_ref().is_some_and(|paint| {
+                super::pattern::pattern_name(paint, style_zoom).is_some()
+                    || super::pattern::per_feature_pattern(paint).is_some()
+            })
+        });
+    let pattern_pipeline =
+        (missing_pattern_pipeline && needs_pattern).then(|| setup.create_pattern());
     let pattern_layout = setup.pattern.clone();
     if world
         .resources
@@ -140,13 +176,25 @@ struct PipelineSetup<'a> {
 }
 
 impl PipelineSetup<'_> {
+    fn layer_color_binding() -> crate::render::resource::UniformFeatureBinding {
+        crate::render::resource::UniformFeatureBinding::LayerMetadata {
+            layer_slot: 2,
+            feature_slot: 3,
+            attribute: wgpu::VertexAttribute {
+                offset: std::mem::offset_of!(shaders::ShaderLayerMetadata, uniform_color) as u64,
+                format: wgpu::VertexFormat::Float32x4,
+                shader_location: 8,
+            },
+        }
+    }
+
     fn create(
         &self,
         name: &'static str,
         shader: &impl Shader,
         layouts: &[&wgpu::BindGroupLayout],
         depth: bool,
-    ) -> wgpu::RenderPipeline {
+    ) -> crate::render::resource::FeaturePipelinePair {
         self.create_with_clipping(name, shader, layouts, depth, true)
     }
 
@@ -158,16 +206,19 @@ impl PipelineSetup<'_> {
         layouts: &[&wgpu::BindGroupLayout],
         depth: bool,
         clipped: bool,
-    ) -> wgpu::RenderPipeline {
+    ) -> crate::render::resource::FeaturePipelinePair {
         self.describe(name, shader, depth, clipped)
-            .initialize_with_prefix_layouts(self.device, layouts)
+            .initialize_pair_with_binding(self.device, layouts, Self::layer_color_binding())
     }
 
     /// The pipeline of a line on the terrain surface: tested against the terrain depth as a
     /// structure is, with the terrain tile it lies on bound after the dash atlas. The stencil
     /// masks lie on the map plane, below a line lifted onto hills, so the line clips itself to
     /// its tiles instead.
-    fn create_terrain_line(&self, dashes: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+    fn create_terrain_line(
+        &self,
+        dashes: &wgpu::BindGroupLayout,
+    ) -> crate::render::resource::FeaturePipelinePair {
         let shader = shaders::TerrainLineShader {
             format: self.format,
         };
@@ -175,7 +226,11 @@ impl PipelineSetup<'_> {
         descriptor.layout = Some(vec![
             crate::terrain::resources::TerrainResources::bind_group_layout_entries(),
         ]);
-        descriptor.initialize_with_prefix_layouts(self.device, &[self.projection, dashes])
+        descriptor.initialize_pair_with_binding(
+            self.device,
+            &[self.projection, dashes],
+            Self::layer_color_binding(),
+        )
     }
 
     fn describe(
@@ -215,7 +270,7 @@ impl PipelineSetup<'_> {
         descriptor
     }
 
-    fn create_pattern(&self) -> wgpu::RenderPipeline {
+    fn create_pattern(&self) -> crate::render::resource::FeaturePipelinePair {
         self.create(
             "fill_pattern_pipeline",
             &shaders::FillPatternShader {
@@ -226,7 +281,10 @@ impl PipelineSetup<'_> {
         )
     }
 
-    fn create_extrusion(&self, pass: shaders::ExtrusionPass) -> wgpu::RenderPipeline {
+    fn create_extrusion(
+        &self,
+        pass: shaders::ExtrusionPass,
+    ) -> crate::render::resource::FeaturePipelinePair {
         use shaders::ExtrusionPass::{
             Clear, Color, Depth, PatternColor, TranslucentBack, TranslucentFront,
         };
@@ -305,7 +363,7 @@ impl PipelineSetup<'_> {
         } else {
             &[self.projection]
         };
-        descriptor.initialize_with_prefix_layouts(self.device, layouts)
+        descriptor.initialize_pair_with_binding(self.device, layouts, Self::layer_color_binding())
     }
 
     fn initialize_extrusion(&self, extrusion: &mut Eventually<ExtrusionPipeline>) {
@@ -325,6 +383,7 @@ impl PipelineSetup<'_> {
         line: &mut Eventually<LinePipeline>,
         circle: &mut Eventually<CirclePipeline>,
         dashes: &wgpu::BindGroupLayout,
+        (needs_terrain_lines, needs_elevated_lines, needs_circle): (bool, bool, bool),
     ) {
         vector.initialize(|| {
             VectorPipeline(self.create(
@@ -336,39 +395,78 @@ impl PipelineSetup<'_> {
                 false,
             ))
         });
-        line.initialize(|| {
-            let shader = shaders::LineShader {
-                format: self.format,
-            };
-            LinePipeline {
-                flat: self.create("line_pipeline", &shader, &[self.projection, dashes], false),
-                structure: self.create(
+        let line_shader = shaders::LineShader {
+            format: self.format,
+        };
+        let line = line.initialize(|| LinePipeline {
+            flat: self.create(
+                "line_pipeline",
+                &line_shader,
+                &[self.projection, dashes],
+                false,
+            ),
+            structure: None,
+            elevated: None,
+            terrain: None,
+        });
+        if needs_terrain_lines {
+            line.structure.get_or_insert_with(|| {
+                self.create(
                     "spatial_line_pipeline",
-                    &shader,
+                    &line_shader,
                     &[self.projection, dashes],
                     true,
-                ),
-                elevated: self.create_with_clipping(
+                )
+            });
+            line.terrain
+                .get_or_insert_with(|| self.create_terrain_line(dashes));
+        }
+        if needs_elevated_lines {
+            line.elevated.get_or_insert_with(|| {
+                self.create_with_clipping(
                     "elevated_line_pipeline",
-                    &shader,
+                    &line_shader,
                     &[self.projection, dashes],
                     true,
                     false,
-                ),
-                terrain: self.create_terrain_line(dashes),
-            }
-        });
-        circle.initialize(|| {
-            // Circles cross tile boundaries, as in GL JS, where each point belongs to one tile.
-            CirclePipeline(self.create_with_clipping(
-                "circle_pipeline",
-                &shaders::CircleShader {
-                    format: self.format,
-                },
-                &[self.projection],
-                false,
-                false,
-            ))
-        });
+                )
+            });
+        }
+        if needs_circle {
+            circle.initialize(|| {
+                // Circles cross tile boundaries, as in GL JS, where each point belongs to one tile.
+                CirclePipeline {
+                    pair: self.create_with_clipping(
+                        "circle_pipeline",
+                        &shaders::CircleShader {
+                            format: self.format,
+                        },
+                        &[self.projection],
+                        false,
+                        false,
+                    ),
+                    feature_stroke: self
+                        .describe(
+                            "circle_feature_stroke_pipeline",
+                            &shaders::CircleFeatureStrokeShader {
+                                format: self.format,
+                            },
+                            false,
+                            false,
+                        )
+                        .initialize_with_prefix_layouts(self.device, &[self.projection]),
+                    dynamic_radius: self
+                        .describe(
+                            "circle_dynamic_radius_pipeline",
+                            &shaders::CircleDynamicRadiusShader {
+                                format: self.format,
+                            },
+                            false,
+                            false,
+                        )
+                        .initialize_with_prefix_layouts(self.device, &[self.projection]),
+                }
+            });
+        }
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     context::MapContext,
     environment::Environment,
     io::{
-        apc::{AsyncProcedureCall, Input},
+        apc::{AsyncProcedureCall, Input, ProcedureTag},
         frame_style::FrameStyle,
         tile_backpressure::vector_request_budget,
         tile_retry::{self, RequestKind},
@@ -23,9 +23,13 @@ use crate::{
     vector::{transferables::VectorTransferables, VectorLayerBucketComponent},
 };
 
+mod fallback;
 mod group_tile;
+mod limiter;
 pub mod rescale;
 mod worker;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub(crate) use limiter::SharedTilePermit;
 pub use worker::fetch_vector_apc;
 
 pub struct RequestSystem<E: Environment, T> {
@@ -57,6 +61,7 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
         }: &mut MapContext,
     ) -> SystemResult {
         tile_retry::stop_cancelled(world, self.kernel.apc());
+        crate::io::tile_backpressure::set_vector_deferred(world, false);
         let vectors_disabled = renderer.settings.buffer_pools.is_empty();
         let symbols_disabled = renderer.settings.symbol_pools.is_empty();
         if vectors_disabled && symbols_disabled {
@@ -72,12 +77,21 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
             Some((multi.vector_tiles.clone(), multi.max_view_level))
         } else {
             let visible_level = view_state.zoom().zoom_level(DEFAULT_TILE_SIZE);
+            let request_padding = if renderer.settings.tight_tile_requests
+                || (cfg!(target_arch = "wasm32")
+                    && style.terrain.is_none()
+                    && !view_state.has_external_view())
+            {
+                ViewStatePadding::Tight
+            } else {
+                ViewStatePadding::Loose
+            };
             let computed = view_region_for_projection(
                 style,
                 view_state,
                 world,
                 visible_level,
-                ViewStatePadding::Loose,
+                request_padding,
             )?
             .map(|region| (region.iter().collect::<Vec<_>>(), u8::from(visible_level)));
             let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
@@ -125,17 +139,32 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                     z: crate::coords::ZoomLevel::new(0),
                 });
             let draped = style.terrain.is_some();
+            let derived =
+                style.cached_derived_facts(|style| crate::style::revision::DerivedStyleFacts {
+                    depends_on_overscaling: depends_on_overscaling(style),
+                    elevated_headroom_meters:
+                        crate::render::projection::style_elevated_headroom_meters(style),
+                });
             // View-space 3D volumes (`fill-extrusion`) and elevated 3D paths (`line-elevation`)
             // draw from `view_tiles` (which carry vertical headroom) rather than terrain drapes.
-            let needs_view_tiles =
-                !draped || crate::render::projection::style_elevated_headroom_meters(style) > 0.0;
-            let magnifies = depends_on_overscaling(style);
+            let needs_view_tiles = !draped || derived.elevated_headroom_meters > 0.0;
+            let magnifies = derived.depends_on_overscaling;
+            let extra_fallbacks = fallback::plan_non_terrain_fallbacks(
+                style,
+                view_state,
+                world,
+                (renderer.settings.tight_tile_requests, multi.is_some()),
+                &view_tiles,
+                (level, magnifies),
+            );
+            let mut deferred = false;
             let mut frame_style = FrameStyle::new(style);
             for coords in overview
                 .into_iter()
                 .chain(drapes)
                 .chain(view_tiles.into_iter().filter(|_| needs_view_tiles))
                 .chain(prefetch)
+                .chain(extra_fallbacks)
             {
                 // Past the deepest source zoom the ancestor tile is fetched once and the view
                 // pattern scales it into every descendant in view; a source that ends sooner
@@ -164,18 +193,31 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                         0
                     };
                 let laid_out_for = (magnifies.then_some(overscaled_zoom), pixel_ratio);
+                let evicted_gpu = !tile_retry::is_pending(world, coords, RequestKind::Vector)
+                    && super::content::has_evicted_gpu_geometry(
+                        world,
+                        style,
+                        (vectors_disabled, symbols_disabled),
+                        coords,
+                    );
                 if tile_retry::backing_off(world, coords, RequestKind::Vector)
-                    || is_current(world, coords, laid_out_for)
+                    || (!evicted_gpu && is_current(world, coords, laid_out_for))
                 {
                     continue;
                 }
                 // The rest wait for a later frame, once tiles in flight have landed.
                 if budget == 0 {
+                    deferred = true;
                     continue;
                 }
                 budget -= 1;
 
-                let only_sources = refresh_only(world, coords, laid_out_for);
+                let only_sources = if evicted_gpu {
+                    let _ = tile_retry::take_refresh_sources(world, coords);
+                    None
+                } else {
+                    refresh_only(world, coords, laid_out_for)
+                };
                 // One rejected tile must not cost the frame its other tiles.
                 if let Err(error) = self.request(
                     coords,
@@ -194,6 +236,7 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                     );
                 }
             }
+            crate::io::tile_backpressure::set_vector_deferred(world, deferred);
             if let Some(multi) = &multi {
                 requested.extend(multi.skipped_wanted_vector.iter().copied());
             }
@@ -294,36 +337,32 @@ impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
         let refetch = tile_retry::due(world, coords, RequestKind::Vector);
         let attempt = tile_retry::next_attempt(world);
         let issued_for = only_sources.clone();
-        let worker_style = style.share(|style| {
-            let mut worker_style = style.clone();
-            if symbols_disabled {
-                worker_style.layers.retain(|layer| layer.type_ != "symbol");
-            }
-            if vectors_disabled {
-                worker_style.layers.retain(|layer| layer.type_ == "symbol");
-            }
-            worker_style
-        });
+        let worker_style = style.filtered_worker_snapshot(vectors_disabled, symbols_disabled);
         // What the worker is asked to build: its style's non-symbol layers, for the refreshed
         // sources alone when the request is limited to them.
-        let requested: Vec<String> = worker_style
-            .layers
-            .iter()
-            .filter(|layer| {
-                layer.type_ != "symbol"
-                    && crate::style::mutation::from_vector_tiles(layer)
-                    && only_sources.as_ref().is_none_or(|sources| {
-                        layer
-                            .source
-                            .as_ref()
-                            .is_some_and(|source| sources.contains(source))
-                    })
-            })
-            .map(|layer| layer.id.clone())
-            .collect();
+        let requested: Vec<String> = if only_sources.is_none() && !vectors_disabled {
+            style.style().cached_vector_layer_ids().to_vec()
+        } else {
+            worker_style
+                .layers
+                .iter()
+                .filter(|layer| {
+                    layer.type_ != "symbol"
+                        && crate::style::mutation::from_vector_tiles(layer)
+                        && only_sources.as_ref().is_none_or(|sources| {
+                            layer
+                                .source
+                                .as_ref()
+                                .is_some_and(|source| sources.contains(source))
+                        })
+                })
+                .map(|layer| layer.id.clone())
+                .collect()
+        };
         self.kernel
             .apc()
-            .call(
+            .call_tagged(
+                ProcedureTag::FetchVector,
                 Input {
                     coords,
                     style: worker_style,

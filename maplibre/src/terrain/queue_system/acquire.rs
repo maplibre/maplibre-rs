@@ -71,7 +71,8 @@ pub(super) fn acquire_drapes(
         .zip(prints)
         .zip(ready)
         .zip(prefetch)
-        .map(|(((spec, print), ready), prefetch)| {
+        .enumerate()
+        .map(|(rank, (((spec, print), ready), prefetch))| {
             if !*ready {
                 return DrapeState::Unchanged;
             }
@@ -84,7 +85,7 @@ pub(super) fn acquire_drapes(
             if *prefetch {
                 terrain.acquire_ahead_drape(device, spec.coords, *print, may_create)
             } else {
-                terrain.acquire_drape(device, spec.coords, *print, may_create)
+                terrain.acquire_drape_ranked(device, spec.coords, rank, *print, may_create)
             }
         })
         .collect();
@@ -126,8 +127,13 @@ fn choose_redraws(
     };
     let mut redraw = budget_redraws(&only(false), budget);
     let mut drawn = redraw.iter().filter(|drawn| **drawn).count();
+    let emergency_limit = if cfg!(target_arch = "wasm32") {
+        budget.max(4).min(limit)
+    } else {
+        limit
+    };
     for (index, (spec, state)) in specs.iter().zip(states).enumerate() {
-        if drawn >= limit {
+        if drawn >= emergency_limit {
             break;
         }
         if !prefetch[index]

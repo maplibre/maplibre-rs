@@ -1,14 +1,14 @@
 //! Writes the placement outcome of each feature into its per-vertex GPU metadata.
 
 use crate::{
-    render::shaders::{SDFShaderFeatureMetadata, POSED_GLYPH},
+    render::shaders::SDFShaderFeatureMetadata,
     sdf::{line_glyphs::GlyphPose, paint::feature_style},
 };
 
 pub(in crate::sdf::collision_system) fn write_feature_metadata(
     layer: &crate::sdf::SymbolLayerData,
     feature: &crate::sdf::Feature,
-    (opacity, text_shift, anchor): ([f32; 2], [f32; 2], usize),
+    (ramps, text_shift, anchor): ([super::super::temporal::FadeRamp; 2], [f32; 2], usize),
     ground: f32,
     poses: Option<&[GlyphPose]>,
     (paint, zoom, metadata): (
@@ -17,14 +17,12 @@ pub(in crate::sdf::collision_system) fn write_feature_metadata(
         &mut Vec<SDFShaderFeatureMetadata>,
     ),
 ) {
-    if opacity == [0.0, 0.0] {
+    if ramps[0].is_hidden() && ramps[1].is_hidden() {
         return;
     }
-    if metadata.is_empty() && !layer.buffer.buffer.vertices.is_empty() {
-        metadata.resize(
-            layer.buffer.buffer.vertices.len(),
-            SDFShaderFeatureMetadata::default(),
-        );
+    let vertex_count = layer.buffer.vertex_count();
+    if metadata.is_empty() && vertex_count > 0 {
+        metadata.resize(vertex_count, SDFShaderFeatureMetadata::default());
     }
     let properties = &feature.data.properties;
     let styles = ["text", "icon"].map(|prefix| feature_style(paint, prefix, properties, zoom));
@@ -44,53 +42,64 @@ pub(in crate::sdf::collision_system) fn write_feature_metadata(
         .get(anchor)
         .and_then(|set| feature.text_sets.get(usize::from(*set)));
     for index in feature.indices.clone() {
-        let kind = layer
-            .buffer
-            .buffer
-            .indices
-            .get(index)
-            .and_then(|index| layer.buffer.buffer.vertices.get(*index as usize))
-            .map_or(0, |vertex| usize::from(matches!(vertex.a_data[2], 1 | 2)));
-        if let Some(vertex) = layer
-            .buffer
-            .buffer
-            .indices
-            .get(index)
-            .and_then(|index| metadata.get_mut(*index as usize))
-        {
-            *vertex = SDFShaderFeatureMetadata {
-                opacity: if kind == 0 && shown_set.is_some_and(|set| !set.contains(&index)) {
-                    0.0
-                } else {
-                    opacity[kind]
-                },
-                elevation: ground,
-                // A text vertex without a glyph pose carries its anchor shift here.
-                pose: [shifts[kind][0], shifts[kind][1], 0.0, 0.0],
-                // A `format` section may give its glyphs a colour of their own.
-                color: if kind == 0 {
-                    feature
-                        .text_colors
-                        .iter()
-                        .find(|(range, _)| range.contains(&index))
-                        .map_or(styles[0][0], |(_, color)| *color)
-                } else {
-                    styles[kind][0]
-                },
-                halo: styles[kind][1],
-                params: styles[kind][2],
+        let Some(&v_idx) = layer.buffer.buffer.indices.get(index) else {
+            continue;
+        };
+        let v_idx = v_idx as usize;
+        let kind = usize::from(layer.buffer.is_icon_vertex(v_idx));
+        if let Some(vertex) = metadata.get_mut(v_idx) {
+            let ramp = if kind == 0 && shown_set.is_some_and(|set| !set.contains(&index)) {
+                super::super::temporal::FadeRamp::default()
+            } else {
+                ramps[kind]
             };
+            let color = if kind == 0 {
+                feature
+                    .text_colors
+                    .iter()
+                    .find(|(range, _)| range.contains(&index))
+                    .map_or(styles[0][0], |(_, color)| *color)
+            } else {
+                styles[kind][0]
+            };
+            *vertex = SDFShaderFeatureMetadata::from_placement(
+                ramp.target,
+                ground,
+                ramp.start,
+                ramp.start_time_ms,
+                shifts[kind],
+                color,
+                styles[kind][1],
+                styles[kind][2],
+            );
         }
     }
     if let (Some(line), Some(poses)) = (&feature.line, poses) {
-        write_glyph_poses(layer, line, poses, metadata);
+        write_glyph_poses_with_anchor(
+            layer,
+            line,
+            [feature.text_anchor.x.round(), feature.text_anchor.y.round()],
+            poses,
+            metadata,
+        );
     }
 }
 
 /// Puts each glyph's six indices' vertices at its pose along the line.
+#[cfg(test)]
 pub(super) fn write_glyph_poses(
     layer: &crate::sdf::SymbolLayerData,
     line: &crate::sdf::LineLabel,
+    poses: &[GlyphPose],
+    metadata: &mut [SDFShaderFeatureMetadata],
+) {
+    write_glyph_poses_with_anchor(layer, line, [0.0, 0.0], poses, metadata);
+}
+
+fn write_glyph_poses_with_anchor(
+    layer: &crate::sdf::SymbolLayerData,
+    line: &crate::sdf::LineLabel,
+    fallback_anchor: [f32; 2],
     poses: &[GlyphPose],
     metadata: &mut [SDFShaderFeatureMetadata],
 ) {
@@ -101,19 +110,22 @@ pub(super) fn write_glyph_poses(
             let Some(vertex_index) = buffer.indices.get(index).map(|index| *index as usize) else {
                 continue;
             };
-            let (Some(vertex), Some(entry)) = (
-                buffer.vertices.get(vertex_index),
-                metadata.get_mut(vertex_index),
-            ) else {
+            let Some(entry) = metadata.get_mut(vertex_index) else {
                 continue;
             };
+            let anchor_xy = buffer
+                .vertices
+                .get(vertex_index)
+                .map_or(fallback_anchor, |vertex| {
+                    [vertex.a_pos_offset[0] as f32, vertex.a_pos_offset[1] as f32]
+                });
             // The vertex anchor is the label anchor rounded to whole tile units.
-            entry.pose = [
-                pose.point[0] - vertex.a_pos_offset[0] as f32,
-                pose.point[1] - vertex.a_pos_offset[1] as f32,
+            entry.set_glyph_pose(
+                pose.point[0] - anchor_xy[0],
+                pose.point[1] - anchor_xy[1],
                 pose.angle,
-                POSED_GLYPH + pose.rise,
-            ];
+                pose.rise,
+            );
         }
     }
 }

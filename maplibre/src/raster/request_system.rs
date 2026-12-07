@@ -2,14 +2,14 @@
 
 use std::{borrow::Cow, marker::PhantomData, rc::Rc};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     context::MapContext,
     coords::WorldTileCoords,
     environment::Environment,
     io::{
-        apc::{AsyncProcedureCall, Input},
+        apc::{AsyncProcedureCall, Input, ProcedureTag},
         frame_style::FrameStyle,
         tile_backpressure::request_budget,
         tile_retry::{self, RequestKind},
@@ -47,10 +47,11 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             style,
             view_state,
             world,
-            ..
+            renderer,
         }: &mut MapContext,
     ) -> SystemResult {
         tile_retry::stop_cancelled(world, self.kernel.apc());
+        crate::io::tile_backpressure::set_raster_deferred(world, false);
         // Missing ancestors and deferred tiles must progress while the camera is stationary.
         // Each raster source covers the view at its own tile size and rounding, as GL JS's
         // per-source tile managers do; the tiles of every source are requested together.
@@ -62,8 +63,16 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
         let mut regions = if let Some(multi) = &multi {
             multi.raster_regions.clone()
         } else {
-            let computed =
-                raster_source_regions(style, view_state, world, ViewStatePadding::Loose)?;
+            let request_padding = if renderer.settings.tight_tile_requests
+                || (cfg!(target_arch = "wasm32")
+                    && style.terrain.is_none()
+                    && !view_state.has_external_view())
+            {
+                ViewStatePadding::Tight
+            } else {
+                ViewStatePadding::Loose
+            };
+            let computed = raster_source_regions(style, view_state, world, request_padding)?;
             let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
             let flat: Vec<WorldTileCoords> = computed
                 .iter()
@@ -88,14 +97,15 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
         let mut requested = FxHashSet::default();
         let mut budget = request_budget(world);
         let stand_ins = drape_stand_ins(style, view_state, world);
-        let wanted = wanted_tiles(regions, stand_ins, style, world);
-        let sources: Vec<_> = source_layer_groups(style, TileKind::Raster)
+        let (wanted, wanted_sources) = wanted_tiles_with_sources(regions, stand_ins, style, world);
+        let all_sources: Vec<_> = source_layer_groups(style, TileKind::Raster)
             .into_iter()
             .filter(|group| {
                 !crate::raster::media_source::is_media_source(style, group.source_name.as_deref())
             })
             .map(|group| RasterSourceId::new(group.source_name))
             .collect();
+        let mut deferred = false;
         let mut frame_style = FrameStyle::new(style);
         for coords in wanted {
             if !requested.insert(coords) {
@@ -106,21 +116,34 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             if tile_retry::waiting(world, coords, RequestKind::Raster) && !retry_due {
                 continue;
             }
-            if !retry_due && all_sources_ready(&world.tiles, &sources, coords) {
+            let target_sources = wanted_sources
+                .get(&coords)
+                .map_or(all_sources.as_slice(), Vec::as_slice);
+            let pending_sources: Vec<&RasterSourceId> = target_sources
+                .iter()
+                .filter(|source| retry_due || !source_ready_at(world, source, coords))
+                .collect();
+            if pending_sources.is_empty() {
                 continue;
             }
             // The rest wait for a later frame, once tiles in flight have landed.
             if budget == 0 {
+                deferred = true;
                 continue;
             }
             budget -= 1;
 
+            let only_sources = pending_sources
+                .iter()
+                .map(|source| source.name().map(str::to_owned))
+                .collect::<Option<Vec<String>>>();
             // One rejected tile must not cost the frame its other tiles.
-            if let Err(error) = self.request(coords, &mut frame_style, world) {
+            if let Err(error) = self.request(coords, only_sources, &mut frame_style, world) {
                 tracing::warn!(%error, "tile request rejected; it is requested again after a backoff");
                 tile_retry::rejected(world, coords, RequestKind::Raster, None);
             }
         }
+        crate::io::tile_backpressure::set_raster_deferred(world, deferred);
         if let Some(multi) = &multi {
             requested.extend(multi.skipped_wanted_raster.iter().copied());
         }
@@ -134,6 +157,7 @@ impl<E: Environment, T: RasterTransferables> RequestSystem<E, T> {
     fn request(
         &self,
         coords: crate::coords::WorldTileCoords,
+        only_sources: Option<Vec<String>>,
         style: &mut FrameStyle,
         world: &mut crate::tcs::world::World,
     ) -> SystemResult {
@@ -145,10 +169,13 @@ impl<E: Environment, T: RasterTransferables> RequestSystem<E, T> {
         let Some(mut tile) = world.tiles.spawn_mut(coords) else {
             return Err(SystemError::InvalidTile { coords });
         };
+        let mut input = Input::new(coords, style.worker_snapshot(), attempt);
+        input.only_sources = only_sources;
         self.kernel
             .apc()
-            .call(
-                Input::new(coords, style.share(Style::clone), attempt),
+            .call_tagged(
+                ProcedureTag::FetchRaster,
+                input,
                 fetch_raster_apc::<E::OffscreenKernelEnvironment, T, _>,
             )
             .map_err(|source| SystemError::TileRequest {
@@ -166,32 +193,50 @@ impl<E: Environment, T: RasterTransferables> RequestSystem<E, T> {
 }
 
 fn source_ready_at(
-    tiles: &crate::tcs::tiles::Tiles,
+    world: &crate::tcs::world::World,
     source: &RasterSourceId,
     coords: WorldTileCoords,
 ) -> bool {
-    tiles
-        .query::<&RasterLayersDataComponent>(coords)
-        .is_some_and(|component| component.has_source_result(source))
-        || tiles
-            .query::<&crate::terrain::DemLayersComponent>(coords)
-            .is_some_and(|component| component.contains(source))
+    if world
+        .tiles
+        .query::<&crate::terrain::DemLayersComponent>(coords)
+        .is_some_and(|component| component.contains(source))
+    {
+        return true;
+    }
+    let Some(component) = world.tiles.query::<&RasterLayersDataComponent>(coords) else {
+        return false;
+    };
+    let Some(layer) = component.layers.iter().find(|l| l.source() == source) else {
+        return false;
+    };
+    match layer {
+        crate::raster::RasterLayerData::Missing(_) => true,
+        crate::raster::RasterLayerData::Available(avail) if !avail.image.is_empty() => true,
+        crate::raster::RasterLayerData::Available(_) => match world
+            .resources
+            .get::<crate::render::eventually::Eventually<
+            crate::raster::resource::RasterResources,
+        >>() {
+            Some(crate::render::eventually::Eventually::Initialized(resources))
+                if resources.draws(source) =>
+            {
+                resources.get_bound_texture(source, &coords).is_some()
+            }
+            _ => true,
+        },
+    }
 }
 
-fn all_sources_ready(
-    tiles: &crate::tcs::tiles::Tiles,
-    sources: &[RasterSourceId],
+fn record_wanted_source(
+    map: &mut FxHashMap<WorldTileCoords, Vec<RasterSourceId>>,
     coords: WorldTileCoords,
-) -> bool {
-    let raster = tiles.query::<&RasterLayersDataComponent>(coords);
-    let dem = tiles.query::<&crate::terrain::DemLayersComponent>(coords);
-    if raster.is_none() && dem.is_none() {
-        return false;
+    source: &RasterSourceId,
+) {
+    let list = map.entry(coords).or_default();
+    if !list.contains(source) {
+        list.push(source.clone());
     }
-    sources.iter().all(|source| {
-        raster.is_some_and(|component| component.has_source_result(source))
-            || dem.is_some_and(|component| component.contains(source))
-    })
 }
 
 fn coarse_raster_ancestor(coords: WorldTileCoords, minzoom: u8) -> Option<WorldTileCoords> {
@@ -244,18 +289,33 @@ fn stand_in_tile(target: WorldTileCoords, minzoom: u8, maxzoom: u8) -> Option<Wo
 /// its own to show until a tile covering all of it has loaded. Each of `drape_targets` is
 /// therefore requested from every source before any finer tile, so the ground out to the
 /// horizon holds imagery while the detail streams in behind it.
+#[cfg(test)]
 fn wanted_tiles(
     regions: Vec<(RasterSourceId, Vec<WorldTileCoords>)>,
     drape_targets: Vec<WorldTileCoords>,
     style: &crate::style::Style,
     world: &crate::tcs::world::World,
 ) -> Vec<WorldTileCoords> {
+    wanted_tiles_with_sources(regions, drape_targets, style, world).0
+}
+
+fn wanted_tiles_with_sources(
+    regions: Vec<(RasterSourceId, Vec<WorldTileCoords>)>,
+    drape_targets: Vec<WorldTileCoords>,
+    style: &crate::style::Style,
+    world: &crate::tcs::world::World,
+) -> (
+    Vec<WorldTileCoords>,
+    FxHashMap<WorldTileCoords, Vec<RasterSourceId>>,
+) {
     let mut stand_ins = Vec::new();
     let mut seen_stand_ins = FxHashSet::default();
     let mut wanted = Vec::new();
     let mut coarse_ancestors = Vec::new();
     let mut seen_coarse = FxHashSet::default();
     let mut needed_coarse = FxHashSet::default();
+    let mut sources_by_coord: FxHashMap<WorldTileCoords, Vec<RasterSourceId>> =
+        FxHashMap::default();
     let is_terrain = style.terrain.is_some();
     for (source, tiles) in regions {
         let minzoom = match source.name().and_then(|name| style.sources.get(name)) {
@@ -276,17 +336,20 @@ fn wanted_tiles(
         }
         .unwrap_or(u8::MAX);
         if !tiles.is_empty() {
-            stand_ins.extend(
-                drape_targets
-                    .iter()
-                    .filter_map(|target| stand_in_tile(*target, minzoom, maxzoom))
-                    .filter(|coords| {
-                        bounds.is_none_or(|bounds| {
-                            crate::io::tile_sources::tile_in_bounds(*coords, bounds)
-                        })
+            for coords in drape_targets
+                .iter()
+                .filter_map(|target| stand_in_tile(*target, minzoom, maxzoom))
+                .filter(|coords| {
+                    bounds.is_none_or(|bounds| {
+                        crate::io::tile_sources::tile_in_bounds(*coords, bounds)
                     })
-                    .filter(|coords| seen_stand_ins.insert(*coords)),
-            );
+                })
+            {
+                record_wanted_source(&mut sources_by_coord, coords, &source);
+                if seen_stand_ins.insert(coords) {
+                    stand_ins.push(coords);
+                }
+            }
         }
         for coords in tiles {
             // Tiles outside the source's declared bounds are never requested.
@@ -299,11 +362,13 @@ fn wanted_tiles(
                     if seen_coarse.insert(ancestor) {
                         coarse_ancestors.push(ancestor);
                     }
-                    if !source_ready_at(&world.tiles, &source, coords) {
+                    if !source_ready_at(world, &source, coords) {
                         needed_coarse.insert(ancestor);
+                        record_wanted_source(&mut sources_by_coord, ancestor, &source);
                     }
                 }
             }
+            record_wanted_source(&mut sources_by_coord, coords, &source);
             wanted.push(coords);
             if let Some(parent) = missing_tile_fallback(coords, minzoom, |coords| {
                 world
@@ -311,6 +376,7 @@ fn wanted_tiles(
                     .query::<&RasterLayersDataComponent>(coords)
                     .is_some_and(|component| component.source_is_missing(&source))
             }) {
+                record_wanted_source(&mut sources_by_coord, parent, &source);
                 wanted.push(parent);
             }
         }
@@ -323,10 +389,10 @@ fn wanted_tiles(
         coarse_ancestors.extend(wanted);
         coarse_ancestors.extend(remaining);
         stand_ins.extend(coarse_ancestors);
-        return stand_ins;
+        return (stand_ins, sources_by_coord);
     }
     stand_ins.extend(wanted);
-    stand_ins
+    (stand_ins, sources_by_coord)
 }
 
 /// The bounds `(west, south, east, north)` of an image's corners, so tiles it cannot reach are

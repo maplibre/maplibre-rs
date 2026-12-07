@@ -54,31 +54,22 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
             return RenderCommandResult::Failure;
         };
 
-        let Some(vector_layers) = symbol_buffer_pool.index().get_layers(item.tile.coords) else {
-            return RenderCommandResult::Failure;
-        };
-
-        let Some(entry) = vector_layers
-            .iter()
-            .find(|entry| entry.style_layer.id == item.style_layer)
-        else {
+        let Some(entry) = symbol_buffer_pool.index().resolve_entry(
+            item.tile.coords,
+            item.style_layer,
+            item.entry_slot,
+        ) else {
             return RenderCommandResult::Failure;
         };
 
         let Some(binding) = world
             .resources
             .get::<SymbolTextures>()
-            .and_then(|textures| textures.binding(item.tile.coords, &item.style_layer))
+            .and_then(|textures| textures.binding_by_id(item.tile.coords, item.style_layer))
         else {
             return RenderCommandResult::Failure;
         };
         pass.set_bind_group(1, &binding.group, &[]);
-
-        let Some(tile_view_pattern_buffer) = item.source_shape.buffer_range() else {
-            return RenderCommandResult::Failure;
-        };
-
-        let reference = item.source_shape.coords().stencil_reference_value_3d() as u32;
 
         let index_range = entry.indices_buffer_range();
 
@@ -87,26 +78,31 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
             return RenderCommandResult::Failure;
         }
 
-        pass.set_stencil_reference(reference);
-
         let whole = world
             .resources
             .get::<crate::render::tracked_pass::DrawCapabilities>()
             .is_some_and(|capabilities| capabilities.base_vertex);
-        let (first, base_vertex) = symbol_buffer_pool.bind_layer(pass, entry, (3, whole));
-        pass.set_vertex_buffer(1, covering.buffer.slice(tile_view_pattern_buffer));
-        pass.set_vertex_buffer(
-            2,
-            symbol_buffer_pool
-                .metadata_for(entry)
-                .slice(entry.layer_metadata_buffer_range()),
-        );
+        let (first, base_vertex) = symbol_buffer_pool.bind_layer(pass, entry, (2, whole));
+        let instances = if whole {
+            let Some(tile_instance) = item.source_shape.instance_index() else {
+                return RenderCommandResult::Failure;
+            };
+            pass.set_vertex_buffer(1, covering.buffer.slice(..));
+            tile_instance..tile_instance + 1
+        } else {
+            let Some(tile_view_pattern_buffer) = item.source_shape.buffer_range() else {
+                return RenderCommandResult::Failure;
+            };
+            pass.set_vertex_buffer(1, covering.buffer.slice(tile_view_pattern_buffer));
+            0..1
+        };
         draw_indices(
             pass,
             pipeline,
             (
                 first..first + entry.indices_range().len() as u32,
                 base_vertex,
+                instances,
             ),
             binding.separate_halo,
         );
@@ -117,16 +113,16 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
 fn draw_indices<'w>(
     pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     pipeline: &'w SymbolPipeline,
-    (indices, base_vertex): (std::ops::Range<u32>, i32),
+    (indices, base_vertex, instances): (std::ops::Range<u32>, i32, std::ops::Range<u32>),
     separate_halo: bool,
 ) {
     if separate_halo {
         // All halos must precede fills so an adjacent glyph cannot cover a finished stroke.
         pass.set_pipeline(&pipeline.halo);
-        pass.draw_indexed(indices.clone(), base_vertex, 0..1);
+        pass.draw_indexed(indices.clone(), base_vertex, instances.clone());
         pass.set_pipeline(&pipeline.fill);
     }
-    pass.draw_indexed(indices, base_vertex, 0..1);
+    pass.draw_indexed(indices, base_vertex, instances);
 }
 
 pub type DrawSymbols = (SetSymbolPipeline, DrawSymbol);

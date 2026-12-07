@@ -253,10 +253,18 @@ impl<E: Environment> Plugin<E> for NavigationHudPlugin {
         schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system)?;
         schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system)?;
         if let Some(hooks) = world.resources.get_mut::<crate::render::PassDrawHooks>() {
-            hooks.register(crate::render::PassHookPoint::TranslucentPassEnd, draw);
+            hooks.register_conditional(
+                crate::render::PassHookPoint::TranslucentPassEnd,
+                has_work,
+                draw,
+            );
         } else {
             let mut hooks = crate::render::PassDrawHooks::new();
-            hooks.register(crate::render::PassHookPoint::TranslucentPassEnd, draw);
+            hooks.register_conditional(
+                crate::render::PassHookPoint::TranslucentPassEnd,
+                has_work,
+                draw,
+            );
             world.resources.insert(hooks);
         }
         Ok(())
@@ -268,12 +276,21 @@ fn resource_system(
         world, renderer, ..
     }: &mut MapContext,
 ) -> SystemResult {
+    #[cfg(target_arch = "wasm32")]
+    let hud_inactive = world
+        .resources
+        .get::<NavigationHudState>()
+        .is_none_or(|state| !state.visible && state.selection_box.is_none());
     let Some(pipeline) = world
         .resources
         .get_mut::<Eventually<NavigationHudPipeline>>()
     else {
         return Err(SystemError::Dependencies);
     };
+    #[cfg(target_arch = "wasm32")]
+    if matches!(pipeline, Eventually::Uninitialized) && hud_inactive {
+        return Ok(());
+    }
     let device = &renderer.device;
     let settings = renderer.settings;
     let surface = &renderer.resources.surface;
@@ -401,6 +418,16 @@ fn queue_system(
         .queue
         .write_buffer(buffer, 0, bytemuck::bytes_of(&frame));
     Ok(())
+}
+
+/// Whether the navigation HUD is visible and ready to draw this frame.
+pub fn has_work(world: &World) -> bool {
+    matches!(
+        world
+            .resources
+            .query::<(&Eventually<NavigationHudPipeline>, &NavigationHudGpu)>(),
+        Some((Initialized(_), gpu)) if gpu.drawn && gpu.frame.is_some() && shown_in_current_view(world)
+    )
 }
 
 /// Draws the navigation HUD at the end of the translucent pass.

@@ -5,7 +5,9 @@ use crate::{
     render::{
         eventually::{Eventually, Eventually::Initialized},
         render_commands::DrawMasks,
-        render_phase::{Draw, DrawState, LayerItem, ProjectionBinding, TileMaskItem},
+        render_phase::{
+            Draw, DrawState, LayerItem, MaskGroup, PhaseItem, ProjectionBinding, TileMaskItem,
+        },
         shaders::ShaderTileMetadata,
         tile_view_pattern::{TileShape, WgpuTileViewPattern},
     },
@@ -26,6 +28,7 @@ type TargetSlots = Vec<Option<usize>>;
 ///
 /// Shapes past `capacity` get no slot: a view falling back to many small child tiles can ask
 /// for more than the metadata buffer holds, and those shapes wait for their own tiles.
+#[cfg(test)]
 pub(super) fn drape_metadata(
     specs: &[TargetSpec],
     redraw: &[bool],
@@ -33,10 +36,21 @@ pub(super) fn drape_metadata(
     view_zoom: Zoom,
     drape_size: u32,
 ) -> (Vec<ShaderTileMetadata>, Vec<TargetSlots>) {
+    let target_sizes = vec![drape_size; specs.len()];
+    drape_metadata_sized(specs, redraw, &target_sizes, capacity, view_zoom)
+}
+
+pub(super) fn drape_metadata_sized(
+    specs: &[TargetSpec],
+    redraw: &[bool],
+    target_sizes: &[u32],
+    capacity: usize,
+    view_zoom: Zoom,
+) -> (Vec<ShaderTileMetadata>, Vec<TargetSlots>) {
     let mut metadata = Vec::new();
     let mut slots = Vec::with_capacity(specs.len());
     let mut skipped = 0_usize;
-    for (spec, redraw) in specs.iter().zip(redraw) {
+    for ((spec, redraw), &drape_size) in specs.iter().zip(redraw).zip(target_sizes) {
         let texture_zoom = Zoom::new(
             f64::from(u8::from(spec.coords.z)) + (f64::from(drape_size) / TILE_SIZE).log2(),
         );
@@ -109,57 +123,77 @@ pub(super) fn build_drape_phase(
             masks: Vec::new(),
             layers: Vec::new(),
         };
+        let mut stencil_ids: std::collections::HashMap<crate::coords::WorldTileCoords, u8> =
+            std::collections::HashMap::with_capacity(spec.shapes.len());
+        let mut next_stencil = 0_u8;
         for (shape, slot) in spec.shapes.iter().zip(target_slots) {
             let Some(range) = slot.and_then(|index| ranges.get(index)) else {
                 continue;
             };
-            let source_shape = TileShape::with_buffer_range(shape.source, zoom, range.clone());
+            let mut source_shape = TileShape::with_buffer_range(shape.source, zoom, range.clone());
+            let stencil_ref = *stencil_ids.entry(shape.source).or_insert_with(|| {
+                if next_stencil < 124 {
+                    let assigned = next_stencil;
+                    next_stencil += 1;
+                    assigned
+                } else {
+                    shape.source.stencil_reference_value_3d()
+                }
+            });
+            source_shape.set_stencil_reference(stencil_ref);
+            let shape_data = source_shape.draw_data();
             target.masks.push(TileMaskItem {
-                draw_function: Box::new(DrawState::<TileMaskItem, DrawMasks>::new()),
-                source_shape: source_shape.clone(),
+                draw_function: &DrawState::<TileMaskItem, DrawMasks>::INSTANCE,
+                source_shape: shape_data,
                 generate_borders: false,
                 projection: ProjectionBinding::Flat,
+                is_vector: shape.is_vector,
             });
             for layer in &shape.vector_layers {
-                let draw_function: Box<dyn Draw<LayerItem>> = if layer.is_line {
-                    Box::new(DrawState::<LayerItem, DrawLineTiles>::new())
+                let draw_function: &'static dyn Draw<LayerItem> = if layer.is_line {
+                    &DrawState::<LayerItem, DrawLineTiles>::INSTANCE
                 } else {
-                    Box::new(DrawState::<LayerItem, DrawVectorTiles>::new())
+                    &DrawState::<LayerItem, DrawVectorTiles>::INSTANCE
                 };
                 target.layers.push(LayerItem {
                     draw_function,
                     index: layer.index,
                     generate_borders: false,
-                    style_layer: layer.id.clone(),
+                    style_layer: crate::style::StyleLayerId::intern(&layer.id),
+                    entry_slot: crate::render::render_phase::UNSET_ENTRY_SLOT,
                     tile: Tile {
                         coords: layer.coords,
                     },
-                    source_shape: source_shape.clone(),
+                    source_shape: shape_data,
                     projection: ProjectionBinding::Flat,
+                    mask_group: MaskGroup::Vector,
                     run: None,
                 });
             }
             #[cfg(feature = "raster")]
             for (id, index, dem) in &shape.raster_layers {
-                let draw_function: Box<dyn Draw<LayerItem>> = if *dem {
-                    Box::new(DrawState::<LayerItem, DrawDemTiles>::new())
+                let draw_function: &'static dyn Draw<LayerItem> = if *dem {
+                    &DrawState::<LayerItem, DrawDemTiles>::INSTANCE
                 } else {
-                    Box::new(DrawState::<LayerItem, DrawRasterTiles>::new())
+                    &DrawState::<LayerItem, DrawRasterTiles>::INSTANCE
                 };
                 target.layers.push(LayerItem {
                     draw_function,
                     index: *index,
                     generate_borders: false,
-                    style_layer: id.clone(),
+                    style_layer: crate::style::StyleLayerId::intern(id),
+                    entry_slot: crate::render::render_phase::UNSET_ENTRY_SLOT,
                     tile: Tile {
                         coords: shape.source,
                     },
-                    source_shape: source_shape.clone(),
+                    source_shape: shape_data,
                     projection: ProjectionBinding::Flat,
+                    mask_group: MaskGroup::Mutating,
                     run: None,
                 });
             }
         }
+        target.masks.sort_by_key(PhaseItem::sort_key);
         target.layers.sort_by_key(|item| item.index);
         phase.targets.push(target);
     }
@@ -207,11 +241,17 @@ pub(super) fn encode_drapes(
         _ => return Err(SystemError::Dependencies),
     };
 
-    let drape_size = match world.resources.get::<Eventually<TerrainResources>>() {
-        Some(Initialized(terrain)) => terrain.drape_size(),
+    let target_sizes: Vec<u32> = match world.resources.get::<Eventually<TerrainResources>>() {
+        Some(Initialized(terrain)) => {
+            let fallback = terrain.drape_size();
+            specs
+                .iter()
+                .map(|spec| terrain.drape_edge_px(spec.coords).unwrap_or(fallback))
+                .collect()
+        }
         _ => return Err(SystemError::Dependencies),
     };
-    let (metadata, slots) = drape_metadata(specs, redraw, capacity, zoom, drape_size);
+    let (metadata, slots) = drape_metadata_sized(specs, redraw, &target_sizes, capacity, zoom);
     let ranges = {
         let Some(Initialized(pattern)) =
             world.resources.get_mut::<Eventually<WgpuTileViewPattern>>()

@@ -1,38 +1,64 @@
-//! Places elevated text and icons once for both eyes, caching metadata by content and allocation.
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    hash::{Hash, Hasher},
-};
+//! Places elevated text and icons on discrete placement epochs, interpolating fades on the GPU.
+use std::borrow::Cow;
 
-use layer_pass::place_layer;
+pub use controller::PlacementConfig;
+use controller::{PlacementController, PlacementTriggers};
+use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(test)]
+use signatures::obstructed_grid;
+use signatures::{
+    content_signature, has_symbol_depth_occluders, terrain_signature, visible_layers, VisibleLayer,
+};
 
 #[cfg(test)]
 use super::placement::canonical_tile;
-use super::{collision_grid::CollisionGrid, query::PlacedSymbols};
 use crate::{
     context::MapContext,
     coords::WorldTileCoords,
     render::{
         eventually::{Eventually, Eventually::Initialized},
         projection::projection_data_for_view,
-        shaders::SDFShaderFeatureMetadata,
     },
-    sdf::{SymbolBufferPool, SymbolLayersDataComponent},
-    style::layer::LayerPaint,
+    sdf::SymbolBufferPool,
     tcs::system::{System, SystemError, SystemResult},
 };
 
-/// Places visible symbols across tiles and shares placement between eyes in the same frame.
-/// Retains fade history and refreshes opacity/elevation uploads when content or allocation changes.
+mod controller;
+mod draw_sort;
+mod family;
+mod layer_pass;
+mod repeat_spacing;
+mod rules;
+mod signatures;
+mod sliced;
+mod temporal;
+mod upload_diff;
+
+#[cfg(test)]
+mod tests;
+
+type ViewSignature = (cgmath::Matrix4<f64>, (f64, f64));
+
+/// Places visible symbols across tiles on throttled epochs and shares placement between eyes.
 #[derive(Default)]
 pub struct CollisionSystem {
     runs: u32,
-    /// View the last placement ran for; a different one makes it stale within a frame.
-    placed_view: Option<(cgmath::Matrix4<f64>, (f64, f64))>,
+    controller: PlacementController,
+    active_epoch: Option<sliced::ActiveEpoch>,
+    /// View the last committed placement epoch ran for.
+    placed_view: Option<ViewSignature>,
+    /// View seen on the immediately preceding frame, used to detect single-step XR movement.
+    last_frame_view: Option<ViewSignature>,
+    last_content_signature: Option<u64>,
+    last_terrain_signature: Option<u64>,
+    last_external_view: Option<bool>,
     history: temporal::PlacementHistory,
-    uploaded: HashMap<(WorldTileCoords, String), (u64, u64)>,
+    uploaded:
+        FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), upload_diff::CachedBucketMetadata>,
+    scratch: upload_diff::MetadataScratchPool,
     draw_sort: draw_sort::DrawSort,
+    /// Persistent scratch set of currently visible covering tile coordinates.
+    seen: FxHashSet<WorldTileCoords>,
     /// Revision of the host's label obstacles the last placement kept clear.
     obstacles: u64,
 }
@@ -45,7 +71,7 @@ pub struct CollisionStats {
 }
 
 impl CollisionSystem {
-    /// Starts with no placement history or uploaded metadata fingerprints.
+    /// Starts with no placement history or uploaded metadata cache.
     pub fn new() -> Self {
         Self::default()
     }
@@ -53,23 +79,6 @@ impl CollisionSystem {
     /// Number of times placement checks have executed on this system instance.
     pub fn runs(&self) -> u32 {
         self.runs
-    }
-}
-
-fn opacity_fingerprint(metadata: &[SDFShaderFeatureMetadata]) -> u64 {
-    let mut hash = rustc_hash::FxHasher::default();
-    let mut non_empty = false;
-    for (i, entry) in metadata.iter().enumerate() {
-        if entry.opacity != 0.0 || entry.elevation != 0.0 || entry.pose != [0.0; 4] {
-            non_empty = true;
-            i.hash(&mut hash);
-            bytemuck::bytes_of(entry).hash(&mut hash);
-        }
-    }
-    if non_empty {
-        hash.finish()
-    } else {
-        0
     }
 }
 
@@ -88,60 +97,213 @@ impl System for CollisionSystem {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        if renderer.settings.symbol_pools.is_empty()
-            || crate::render::eye_covering::EyeInFrame::reuses_content(world)
-        {
+        if renderer.settings.symbol_pools.is_empty() {
             return Ok(());
         }
+        let config = world
+            .resources
+            .get::<PlacementConfig>()
+            .copied()
+            .unwrap_or_default();
+        if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+            sync_symbol_depth_fade(
+                world,
+                &renderer.queue,
+                &renderer.render_graph,
+                &self.history,
+            );
+            self.prune_inactive_symbol_draws(world);
+            return Ok(());
+        }
+
+        let now = world
+            .resources
+            .get::<crate::render::frame_input::FrameInput>()
+            .map_or(std::time::Duration::ZERO, |input| input.timestamp);
+        self.history.set_fade_duration(config.fade_duration);
+        self.history.advance_clock(now);
+
         self.runs = self.runs.wrapping_add(1);
         let stats = world.resources.get_or_init_mut::<CollisionStats>();
         stats.runs = stats.runs.wrapping_add(1);
-        let seen: HashSet<_> = world
-            .resources
-            .get::<super::covering::SymbolCovering>()
-            .map(|covering| covering.tiles.iter().copied().collect())
-            .unwrap_or_default();
-        let mut layers = visible_layers(world, style, view_state.style_zoom().value(), &seen);
-        let new_content = layers.iter().any(|(_, layer, _)| {
-            allocation(world, layer.coords, &layer.style_layer_id)
-                != self
-                    .uploaded
-                    .get(&(layer.coords, layer.style_layer_id.clone()))
-                    .map(|entry| entry.0)
-        });
+
+        self.seen.clear();
+        if let Some(covering) = world.resources.get::<super::covering::SymbolCovering>() {
+            self.seen.extend(covering.tiles.iter().copied());
+        }
+        let zoom = view_state.style_zoom().value();
+        let mut layers = visible_layers(world, style, zoom, &self.seen);
+
+        let content_sig = content_signature(world, &layers);
+        let terrain_sig = terrain_signature(world);
+        let external_view = view_state.has_external_view();
         let view = (view_state.view_projection().0, view_state.viewport_size());
-        // A head-tracked view changes every frame, so it keeps the periodic cadence instead of
-        // placing every label each frame.
-        let moved = !view_state.has_external_view()
-            && AsRef::<[[f64; 4]; 4]>::as_ref(&view.0)
-                .iter()
-                .flatten()
-                .all(|value| value.is_finite())
-            && self.placed_view.as_ref() != Some(&view);
+        let view_valid = AsRef::<[[f64; 4]; 4]>::as_ref(&view.0)
+            .iter()
+            .flatten()
+            .all(|value| value.is_finite());
+        let prev_frame_view = self.last_frame_view;
+        let moved = !external_view && view_valid && self.placed_view.as_ref() != Some(&view);
+        let moving_this_frame = !external_view
+            && view_valid
+            && prev_frame_view.is_some()
+            && prev_frame_view.as_ref() != Some(&view);
+        let external_moved = external_view && view_valid && prev_frame_view.as_ref() != Some(&view);
+        if view_valid {
+            self.last_frame_view = Some(view);
+        }
+
         let obstacles = world
             .resources
             .get::<super::obstacles::LabelObstacles>()
             .map_or(0, super::obstacles::LabelObstacles::revision);
-        let obstructed = obstacles != self.obstacles;
-        if !new_content
-            && !moved
-            && !obstructed
-            && !self.history.fading
-            && !self.runs.is_multiple_of(8)
+        let triggers = PlacementTriggers {
+            moved,
+            moving_this_frame,
+            external_view,
+            external_moved,
+            new_content: self.last_content_signature != Some(content_sig),
+            environment_changed: self.last_terrain_signature != Some(terrain_sig)
+                || self.last_external_view != Some(external_view),
+            obstructed: obstacles != self.obstacles,
+        };
+
+        let earlier_stage_spent = world
+            .resources
+            .get::<crate::tcs::system::timings::FrameTimings>()
+            .map_or(
+                std::time::Duration::ZERO,
+                crate::tcs::system::timings::FrameTimings::elapsed_this_frame,
+            );
+        if self.active_epoch.is_some() {
+            if triggers.obstructed || config.fade_duration.is_zero() || !view_valid {
+                if let Some(epoch) = self.active_epoch.take() {
+                    epoch.abort(&mut self.scratch);
+                }
+            } else {
+                self.controller.advance_clock(now);
+                self.controller.note_background_dirty(zoom, triggers);
+                let Some(mut epoch) = self.active_epoch.take() else {
+                    return Ok(());
+                };
+                if triggers.new_content || triggers.environment_changed {
+                    epoch.saw_background_change = true;
+                }
+                // If earlier upload/drape stages already spent >2 ms while the camera is actively
+                // moving, defer this symbol collision slice to the next frame to prevent combined
+                // upload + placement spikes.
+                if moving_this_frame
+                    && !config.fade_duration.is_zero()
+                    && earlier_stage_spent > std::time::Duration::from_micros(2_000)
+                {
+                    self.active_epoch = Some(epoch);
+                    sync_symbol_depth_fade(
+                        world,
+                        &renderer.queue,
+                        &renderer.render_graph,
+                        &self.history,
+                    );
+                    self.prune_inactive_symbol_draws(world);
+                    crate::render::frame_signals::keep_animating(world);
+                    return Ok(());
+                }
+                if epoch.step(
+                    world,
+                    style,
+                    &renderer.queue,
+                    &mut self.history,
+                    &mut self.uploaded,
+                    &mut self.scratch,
+                    true,
+                    moving_this_frame,
+                ) {
+                    let followup =
+                        self.history.repeats.yielded_to_previous() || epoch.saw_background_change;
+                    self.controller
+                        .record_commit(epoch.zoom, epoch.has_symbols, followup);
+                    if !moving_this_frame
+                        && self.draw_sort.needs_bearing_sort(
+                            world,
+                            (view_state.camera().get_bearing().0, zoom),
+                            &layers,
+                        )
+                    {
+                        self.draw_sort.follow_bearing(
+                            world,
+                            &renderer.queue,
+                            (view_state.camera().get_bearing().0, zoom),
+                            &layers,
+                        );
+                    }
+                    world.resources.insert(epoch.take_placed());
+                    world
+                        .resources
+                        .insert(super::query::PlacementBearing(epoch.bearing));
+                } else {
+                    self.active_epoch = Some(epoch);
+                }
+                sync_symbol_depth_fade(
+                    world,
+                    &renderer.queue,
+                    &renderer.render_graph,
+                    &self.history,
+                );
+                self.prune_inactive_symbol_draws(world);
+                if self.active_epoch.is_some()
+                    || self.history.is_fading()
+                    || self.controller.is_pending()
+                {
+                    crate::render::frame_signals::keep_animating(world);
+                }
+                return Ok(());
+            }
+        }
+
+        let bearing = view_state.camera().get_bearing().0;
+        if !moving_this_frame
+            && self
+                .draw_sort
+                .needs_bearing_sort(world, (bearing, zoom), &layers)
         {
+            self.draw_sort
+                .follow_bearing(world, &renderer.queue, (bearing, zoom), &layers);
+        }
+
+        if !self.controller.should_place(now, zoom, config, triggers)
+            || (moving_this_frame
+                && !config.fade_duration.is_zero()
+                && earlier_stage_spent > std::time::Duration::from_micros(2_200)
+                && self.controller.defer_for_frame_budget(triggers))
+        {
+            sync_symbol_depth_fade(
+                world,
+                &renderer.queue,
+                &renderer.render_graph,
+                &self.history,
+            );
+            self.prune_inactive_symbol_draws(world);
+            if self.history.is_fading() || self.controller.is_pending() {
+                crate::render::frame_signals::keep_animating(world);
+            }
             return Ok(());
         }
+
         self.obstacles = obstacles;
-        self.placed_view = Some(view);
-        self.draw_sort.follow_bearing(
-            world,
-            &renderer.queue,
-            (
-                view_state.camera().get_bearing().0,
-                view_state.style_zoom().value(),
-            ),
-            &layers,
-        );
+        if view_valid {
+            self.placed_view = Some(view);
+        }
+        self.last_content_signature = Some(content_sig);
+        self.last_terrain_signature = Some(terrain_sig);
+        self.last_external_view = Some(external_view);
+
+        let use_slicing = self.controller.is_initialized()
+            && self.controller.last_dt_non_zero()
+            && !config.fade_duration.is_zero()
+            && !triggers.obstructed;
+        if !moving_this_frame || !use_slicing {
+            self.draw_sort
+                .follow_bearing(world, &renderer.queue, (bearing, zoom), &layers);
+        }
         layers.sort_by_key(|(index, layer, _)| {
             (
                 std::cmp::Reverse(*index),
@@ -154,216 +316,99 @@ impl System for CollisionSystem {
             tracing::error!(%error, "symbol projection failed");
             SystemError::Setup
         })?;
-        self.history.begin(
-            world
-                .resources
-                .get::<crate::render::frame_input::FrameInput>()
-                .map_or(std::time::Duration::ZERO, |input| input.timestamp),
-        );
-        let placed = self.place_layers(
+        let has_symbols = !layers.is_empty();
+        self.history.begin_with_duration(now, config.fade_duration);
+        self.uploaded.retain(|(coords, _), cached| {
+            let keep = self.seen.contains(coords);
+            if !keep {
+                self.scratch.recycle(std::mem::take(&mut cached.vertices));
+            }
+            keep
+        });
+        let mut epoch = sliced::ActiveEpoch::begin(world, style, view_state, projection, layers);
+        if epoch.step(
             world,
             style,
-            view_state,
-            &projection,
             &renderer.queue,
-            layers,
+            &mut self.history,
+            &mut self.uploaded,
+            &mut self.scratch,
+            use_slicing,
+            moving_this_frame,
+        ) {
+            let followup_needed = self.history.repeats.yielded_to_previous();
+            self.controller
+                .record_commit(zoom, has_symbols, followup_needed);
+            world.resources.insert(epoch.take_placed());
+            world
+                .resources
+                .insert(super::query::PlacementBearing(bearing));
+        } else {
+            self.active_epoch = Some(epoch);
+        }
+        sync_symbol_depth_fade(
+            world,
+            &renderer.queue,
+            &renderer.render_graph,
+            &self.history,
         );
-        self.uploaded.retain(|(coords, _), _| seen.contains(coords));
-        world.resources.insert(placed);
-        world.resources.insert(super::query::PlacementBearing(
-            view_state.camera().get_bearing().0,
-        ));
-        // Labels still fading in or out change the next frame.
-        if self.history.fading {
+        self.prune_inactive_symbol_draws(world);
+        if self.active_epoch.is_some() || self.history.is_fading() || self.controller.is_pending() {
             crate::render::frame_signals::keep_animating(world);
         }
         Ok(())
     }
 }
 
-mod draw_sort;
-mod family;
-mod layer_pass;
-mod repeat_spacing;
-mod rules;
-mod temporal;
-
-#[cfg(test)]
-mod tests;
-
-fn visible_layers<'a>(
-    world: &'a crate::tcs::world::World,
-    style: &'a crate::style::Style,
-    zoom: f64,
-    seen: &HashSet<WorldTileCoords>,
-) -> Vec<(
-    u32,
-    &'a crate::sdf::SymbolLayerData,
-    &'a crate::style::layer::SymbolPaint,
-)> {
-    let mut layers = Vec::new();
-    for coords in seen {
-        if let Some(component) = world.tiles.query::<&SymbolLayersDataComponent>(*coords) {
-            for layer in &component.layers {
-                if let Some(style_layer) = style
-                    .layers
-                    .iter()
-                    .find(|style| style.id == layer.style_layer_id && style.is_visible_at(zoom))
-                {
-                    if let Some(LayerPaint::Symbol(paint)) = &style_layer.paint {
-                        layers.push((style_layer.index, layer, paint));
-                    }
-                }
-            }
-        }
+fn sync_symbol_depth_fade(
+    world: &mut crate::tcs::world::World,
+    queue: &crate::render::upload_queue::UploadQueue,
+    render_graph: &crate::render::graph::RenderGraph,
+    history: &temporal::PlacementHistory,
+) {
+    let time_ms = history.effective_shader_time_ms();
+    let duration_ms = history.fade_duration_ms();
+    let skip_depth_occlusion = !has_symbol_depth_occluders(world, render_graph);
+    if let Some(Initialized(depth)) = world
+        .resources
+        .get_mut::<Eventually<super::depth::SymbolDepth>>()
+    {
+        depth.write_fade_time(queue, time_ms, duration_ms, skip_depth_occlusion);
     }
-    layers
-}
-
-/// The collision grid of a `width` by `height` view, holding the host's obstacles before any
-/// label, so labels are placed around them.
-fn obstructed_grid(
-    width: f64,
-    height: f64,
-    obstacles: Option<&super::obstacles::LabelObstacles>,
-) -> CollisionGrid {
-    let mut grid = CollisionGrid::new(width, height);
-    for &rect in obstacles.map_or(&[][..], super::obstacles::LabelObstacles::boxes) {
-        grid.insert_as(rect, false);
-    }
-    grid
-}
-
-fn allocation(world: &crate::tcs::world::World, coords: WorldTileCoords, id: &str) -> Option<u64> {
-    let Initialized(pool) = world.resources.get::<Eventually<SymbolBufferPool>>()? else {
-        return None;
-    };
-    pool.index()
-        .get_layers(coords)?
-        .iter()
-        .find(|entry| entry.style_layer.id == id)
-        .map(|entry| entry.content_revision())
 }
 
 impl CollisionSystem {
-    fn place_layers(
-        &mut self,
-        world: &crate::tcs::world::World,
-        style: &crate::style::Style,
-        view_state: &crate::render::view_state::ViewState,
-        projection: &crate::render::projection::ShaderProjectionData,
-        queue: &crate::render::upload_queue::UploadQueue,
-        layers: Vec<VisibleLayer<'_>>,
-    ) -> PlacedSymbols {
-        let mut boxes = obstructed_grid(
-            view_state.width(),
-            view_state.height(),
-            world.resources.get::<super::obstacles::LabelObstacles>(),
-        );
-        let mut updates = Vec::new();
-        let mut placed = PlacedSymbols::default();
-        let mut groups: Vec<(
-            u32,
-            &crate::style::layer::SymbolPaint,
-            Vec<&crate::sdf::SymbolLayerData>,
-        )> = Vec::new();
-        for (index, layer, paint) in layers {
-            match groups.last_mut() {
-                Some((last, _, members))
-                    if *last == index && members[0].style_layer_id == layer.style_layer_id =>
-                {
-                    members.push(layer);
-                }
-                _ => groups.push((index, paint, vec![layer])),
+    fn prune_inactive_symbol_draws(&self, world: &mut crate::tcs::world::World) {
+        use crate::{
+            render::render_phase::{Draw, DrawState, RenderPhase, TranslucentItem},
+            sdf::render_commands::DrawSymbols,
+        };
+        let now_ms = self.history.effective_shader_time_ms();
+        let fade_duration_ms = self.history.fade_duration_ms();
+        let Some((phase, Initialized(pool))) = world.resources.query_mut::<(
+            &mut RenderPhase<TranslucentItem>,
+            &Eventually<SymbolBufferPool>,
+        )>() else {
+            return;
+        };
+        let symbol_draw: &dyn Draw<TranslucentItem> =
+            &DrawState::<TranslucentItem, DrawSymbols>::INSTANCE;
+        phase.retain(|item| {
+            if !std::ptr::addr_eq(item.draw_function, symbol_draw) {
+                return true;
             }
-        }
-        // A layer GL JS would group with a lower one is placed by it, after the pass.
-        let leaders = family::leaders(style);
-        let present: HashSet<&str> = groups
-            .iter()
-            .map(|(_, _, members)| members[0].style_layer_id.as_str())
-            .collect();
-        let mut outcomes = HashMap::new();
-        let mut mirrored = Vec::new();
-        let mut placed_layers = Vec::new();
-        for (_, paint, members) in groups {
-            let id = members[0].style_layer_id.clone();
-            if let Some(leader) = leaders
-                .get(&id)
-                .filter(|leader| **leader != id && present.contains(leader.as_str()))
-            {
-                mirrored.push((leader.clone(), paint, members));
-                continue;
-            }
-            let limits = style
-                .layers
-                .iter()
-                .find(|style| style.id == id)
-                .map(|layer| [layer.minzoom.unwrap_or(0.0), layer.maxzoom.unwrap_or(24.0)])
-                .unwrap_or([0.0, 24.0]);
-            let (metadata, outcome) = place_layer(
-                world,
-                view_state,
-                projection,
-                &members,
-                paint,
-                limits,
-                (&mut boxes, &mut placed, &mut self.history),
-            );
-            if leaders.get(&id) == Some(&id) {
-                outcomes.insert(id, (members.clone(), outcome));
-            }
-            placed_layers.push((members, metadata));
-        }
-        for (leader, paint, members) in mirrored {
-            let Some((leader_members, outcome)) = outcomes.get(&leader) else {
-                continue;
+            let Some(entry) =
+                pool.index()
+                    .resolve_entry(item.tile.coords, item.style_layer, item.entry_slot)
+            else {
+                return false;
             };
-            let metadata = family::mirror(
-                (leader_members, outcome),
-                &members,
-                (paint, view_state.style_zoom().value()),
-                &mut placed,
-            );
-            placed_layers.push((members, metadata));
-        }
-        for (members, metadata) in placed_layers {
-            for (layer, mut metadata) in members.into_iter().zip(metadata) {
-                let key = (layer.coords, layer.style_layer_id.clone());
-                let Some(generation) = allocation(world, layer.coords, &layer.style_layer_id)
-                else {
-                    continue;
-                };
-                let fingerprint = opacity_fingerprint(&metadata);
-                if self.uploaded.get(&key) != Some(&(generation, fingerprint)) {
-                    if metadata.is_empty() && !layer.buffer.buffer.vertices.is_empty() {
-                        metadata.resize(
-                            layer.buffer.buffer.vertices.len(),
-                            SDFShaderFeatureMetadata::default(),
-                        );
-                    }
-                    updates.push((key.clone(), metadata));
-                    self.uploaded.insert(key, (generation, fingerprint));
-                }
-            }
-        }
-        if let Some(Initialized(pool)) = world.resources.get::<Eventually<SymbolBufferPool>>() {
-            for ((coords, id), metadata) in updates {
-                if let Some(entry) = pool
-                    .index()
-                    .get_layers(coords)
-                    .and_then(|entries| entries.iter().find(|entry| entry.style_layer.id == id))
-                {
-                    pool.update_feature_metadata(queue, entry, &metadata);
-                }
-            }
-        }
-        placed
+            self.uploaded
+                .get(&(item.tile.coords, item.style_layer))
+                .is_some_and(|cached| {
+                    cached.allocation_id == entry.allocation_id()
+                        && cached.is_active_at(now_ms, fade_duration_ms)
+                })
+        });
     }
 }
-
-type VisibleLayer<'a> = (
-    u32,
-    &'a crate::sdf::SymbolLayerData,
-    &'a crate::style::layer::SymbolPaint,
-);

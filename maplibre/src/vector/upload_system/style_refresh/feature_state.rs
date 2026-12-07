@@ -8,8 +8,7 @@ use crate::{
     sdf::{SymbolBufferPool, SymbolLayersDataComponent},
     style::{
         feature_state::{
-            layer_paint_reads_feature_state, sync_arc_properties_feature_state,
-            sync_properties_feature_state, FeatureStateArcMemo,
+            layer_paint_reads_feature_state, sync_arc_properties_feature_state, FeatureStateArcMemo,
         },
         layer::StyleLayer,
         Style,
@@ -56,12 +55,13 @@ pub(super) fn sync_tile_feature_states(
                 let source_state = style.feature_state.source(source);
                 let mut any_changed = false;
                 for feature in &mut bucket.features {
-                    any_changed |= sync_properties_feature_state(
+                    any_changed |= sync_arc_properties_feature_state(
                         &mut feature.data.properties,
                         feature.data.id,
                         promote_prop,
                         source_state,
                         Some(&bucket.source_layer),
+                        memo,
                     );
                 }
                 if any_changed && layer_paint_reads_feature_state(style_layer) {
@@ -86,12 +86,13 @@ pub(super) fn sync_tile_feature_states(
                     .and_then(|p| p.property_for(Some(&bucket.source_layer)));
                 let source_state = style.feature_state.source(source);
                 for feature in &mut bucket.features {
-                    sync_properties_feature_state(
+                    sync_arc_properties_feature_state(
                         &mut feature.data.properties,
                         feature.data.id,
                         promote_prop,
                         source_state,
                         Some(&bucket.source_layer),
+                        memo,
                     );
                 }
             }
@@ -136,7 +137,8 @@ pub(super) fn sync_tile_feature_states(
                             memo,
                         );
                     }
-                } else if !avail.buffer.buffer.indices.is_empty()
+                } else if (avail.buffer.usable_indices > 0
+                    || !avail.buffer.buffer.indices.is_empty())
                     && layer_paint_reads_feature_state(style_layer)
                 {
                     *needs_worker_refresh = true;
@@ -160,7 +162,7 @@ pub(super) fn sync_tile_feature_states(
                     let VectorLayerBucket::AvailableLayer(avail) = bucket else {
                         continue;
                     };
-                    if avail.buffer.buffer.indices.is_empty() {
+                    if avail.buffer.usable_indices == 0 && avail.buffer.buffer.indices.is_empty() {
                         continue;
                     }
                     if let Some(style_layer) = layer_by_id.get(avail.style_layer_id.as_str()) {
@@ -187,5 +189,66 @@ pub(super) fn sync_tile_feature_states(
                 symbol_pool.bump_layer_paint_revision(coords, &layer_id);
             }
         }
+    }
+}
+
+pub(super) fn recolor_cpu_bucket(
+    style_layer: &crate::style::layer::StyleLayer,
+    bucket: &mut crate::vector::AvailableVectorLayerBucket,
+    entries: Option<&[crate::vector::feature_paint::BucketFeatureEntry]>,
+    uniform: Option<[f32; 4]>,
+    style_zoom: f64,
+    needs_worker_refresh: &mut bool,
+) -> (bool, bool) {
+    use crate::vector::feature_paint::{
+        evaluate_bucket_colors, BucketEntryKind, BucketFeatureEntry,
+    };
+    if let Some(entries) = entries {
+        let new_colors = evaluate_bucket_colors(style_layer, entries, style_zoom);
+        let changed = new_colors != bucket.feature_colors;
+        bucket.feature_colors = new_colors;
+        (true, changed)
+    } else if uniform.is_some() {
+        (true, false)
+    } else if layer_is_feature_constant(style_layer) {
+        let single = [BucketFeatureEntry {
+            raw_id: None,
+            properties: std::sync::Arc::default(),
+            kind: BucketEntryKind::Feature,
+        }];
+        let const_color = evaluate_bucket_colors(style_layer, &single, style_zoom)[0];
+        let new_colors = vec![const_color; bucket.feature_indices.len()];
+        let changed = new_colors != bucket.feature_colors;
+        bucket.feature_colors = new_colors;
+        (true, changed)
+    } else {
+        if bucket.buffer.usable_indices > 0 || !bucket.buffer.buffer.indices.is_empty() {
+            *needs_worker_refresh = true;
+        }
+        (false, false)
+    }
+}
+
+fn layer_is_feature_constant(layer: &crate::style::layer::StyleLayer) -> bool {
+    use crate::style::layer::LayerPaint;
+    match layer.paint.as_ref() {
+        Some(LayerPaint::Circle(c)) => {
+            c.circle_color
+                .as_ref()
+                .is_none_or(|p| p.is_feature_constant())
+                && c.circle_opacity
+                    .as_ref()
+                    .is_none_or(|p| p.is_feature_constant())
+                && c.stroke_color_per_feature().is_none()
+        }
+        Some(LayerPaint::FillExtrusion(e)) => {
+            e.fill_extrusion_color
+                .as_ref()
+                .is_none_or(|p| p.is_feature_constant())
+                && e.fill_extrusion_opacity
+                    .as_ref()
+                    .is_none_or(|p| p.is_feature_constant())
+        }
+        _ => false,
     }
 }

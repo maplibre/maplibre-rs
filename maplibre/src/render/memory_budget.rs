@@ -26,7 +26,34 @@ pub const DRAPE_TEXTURES_WHEN_CRITICAL: usize = 12;
 pub const TILES_IN_FLIGHT_WHEN_LOW: usize = 4;
 /// Tiles whose geometry is uploaded in one frame; the rest wait for the next, so a burst of
 /// arrivals does not stage a hundred tiles' geometry at once.
+#[cfg(target_arch = "wasm32")]
+pub const UPLOADS_PER_FRAME: usize = 24;
+/// Tiles whose geometry is uploaded in one frame; the rest wait for the next, so a burst of
+/// arrivals does not stage a hundred tiles' geometry at once.
+#[cfg(not(target_arch = "wasm32"))]
 pub const UPLOADS_PER_FRAME: usize = 8;
+/// Geometry tiles uploaded per frame while the camera is actively moving on `wasm32`, pacing
+/// multi-tile bursts across consecutive vsyncs to keep p95/p99 frame CPU flat.
+#[cfg(target_arch = "wasm32")]
+const MOVING_UPLOADS_PER_FRAME: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const MOVING_UPLOADS_PER_FRAME: usize = 4;
+/// Uncovered viewport tiles (with no loaded ancestor stand-in on the GPU) admitted per moving
+/// frame so visible pan holes fill immediately on arrival.
+#[cfg(target_arch = "wasm32")]
+const MOVING_UNCOVERED_UPLOADS_PER_FRAME: usize = 6;
+#[cfg(not(target_arch = "wasm32"))]
+const MOVING_UNCOVERED_UPLOADS_PER_FRAME: usize = UPLOADS_PER_FRAME;
+/// Geometry bytes uploaded per frame while the camera is actively moving (the first geometry
+/// upload of a frame is always admitted even when larger).
+#[cfg(target_arch = "wasm32")]
+const MOVING_GEOMETRY_UPLOAD_BYTES: usize = 768 << 10;
+#[cfg(not(target_arch = "wasm32"))]
+const MOVING_GEOMETRY_UPLOAD_BYTES: usize = 4 << 20;
+#[cfg(target_arch = "wasm32")]
+const MOVING_UNCOVERED_GEOMETRY_UPLOAD_BYTES: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+const MOVING_UNCOVERED_GEOMETRY_UPLOAD_BYTES: usize = FRAME_UPLOAD_BYTES - IMAGE_UPLOAD_FLOOR_BYTES;
 /// Bytes of tile geometry, labels and textures one frame uploads; the rest wait for the next
 /// frame, so a burst of arrivals is spread over frames instead of stalling one.
 pub const FRAME_UPLOAD_BYTES: usize = 32 << 20;
@@ -154,38 +181,83 @@ pub(crate) struct FrameUploads {
     geometry_started: bool,
     image_started: bool,
     geometry_tiles: usize,
+    moving: bool,
 }
 
 impl FrameUploads {
-    /// Admits an upload of `bytes` of `kind`, counting it, or refuses it for a later frame.
-    pub(crate) fn take(&mut self, kind: UploadKind, bytes: usize) -> bool {
+    /// Marks whether this frame is part of active continuous camera movement.
+    pub(crate) fn set_moving(&mut self, moving: bool) {
+        self.moving = moving;
+    }
+
+    /// Returns `true` if `bytes` of geometry fits in this frame's remaining allowance, granting
+    /// uncovered hole-filling tiles a higher ceiling while moving.
+    pub(crate) fn can_take_geometry(&self, bytes: usize, uncovered: bool) -> bool {
         if bytes == 0 {
             return true;
         }
         let used = self.geometry_bytes + self.image_bytes;
-        let (allowed, started, counted) = match kind {
-            // Geometry leaves the images their floor.
-            UploadKind::Geometry => (
-                FRAME_UPLOAD_BYTES
-                    .saturating_sub(IMAGE_UPLOAD_FLOOR_BYTES.saturating_sub(self.image_bytes))
-                    .saturating_sub(used),
-                &mut self.geometry_started,
-                &mut self.geometry_bytes,
-            ),
-            UploadKind::Image => (
-                FRAME_UPLOAD_BYTES
-                    .saturating_sub(used)
-                    .max(IMAGE_UPLOAD_FLOOR_BYTES.saturating_sub(self.image_bytes)),
-                &mut self.image_started,
-                &mut self.image_bytes,
-            ),
+        let stationary_cap = FRAME_UPLOAD_BYTES
+            .saturating_sub(IMAGE_UPLOAD_FLOOR_BYTES.saturating_sub(self.image_bytes))
+            .saturating_sub(used);
+        let cap = if self.moving {
+            let moving_limit = if uncovered {
+                MOVING_UNCOVERED_GEOMETRY_UPLOAD_BYTES
+            } else {
+                MOVING_GEOMETRY_UPLOAD_BYTES
+            };
+            stationary_cap.min(moving_limit.saturating_sub(self.geometry_bytes))
+        } else {
+            stationary_cap
         };
-        if *started && bytes > allowed {
+        !self.geometry_started || bytes <= cap
+    }
+
+    /// Returns `true` if `bytes` of `kind` fits in this frame's remaining upload allowance without
+    /// consuming it yet, so a saturated or skipped upload does not burn the frame budget.
+    pub(crate) fn can_take(&self, kind: UploadKind, bytes: usize) -> bool {
+        match kind {
+            UploadKind::Geometry => self.can_take_geometry(bytes, false),
+            UploadKind::Image => {
+                if bytes == 0 {
+                    return true;
+                }
+                let used = self.geometry_bytes + self.image_bytes;
+                let allowed = FRAME_UPLOAD_BYTES
+                    .saturating_sub(used)
+                    .max(IMAGE_UPLOAD_FLOOR_BYTES.saturating_sub(self.image_bytes));
+                !self.image_started || bytes <= allowed
+            }
+        }
+    }
+
+    /// Admits a geometry upload of `bytes`, granting `uncovered` tiles emergency moving headroom.
+    pub(crate) fn take_geometry(&mut self, bytes: usize, uncovered: bool) -> bool {
+        if !self.can_take_geometry(bytes, uncovered) {
             return false;
         }
-        *started = true;
-        *counted += bytes;
+        if bytes > 0 {
+            self.geometry_started = true;
+            self.geometry_bytes += bytes;
+        }
         true
+    }
+
+    /// Admits an upload of `bytes` of `kind`, counting it, or refuses it for a later frame.
+    pub(crate) fn take(&mut self, kind: UploadKind, bytes: usize) -> bool {
+        match kind {
+            UploadKind::Geometry => self.take_geometry(bytes, false),
+            UploadKind::Image => {
+                if !self.can_take(UploadKind::Image, bytes) {
+                    return false;
+                }
+                if bytes > 0 {
+                    self.image_started = true;
+                    self.image_bytes += bytes;
+                }
+                true
+            }
+        }
     }
 
     /// Counts a tile whose geometry this frame uploaded, of [`UPLOADS_PER_FRAME`].
@@ -193,9 +265,19 @@ impl FrameUploads {
         self.geometry_tiles += 1;
     }
 
-    /// Whether this frame's geometry tile allowance is used up.
-    pub(crate) fn geometry_tiles_exhausted(&self) -> bool {
-        self.geometry_tiles >= UPLOADS_PER_FRAME
+    /// Whether this frame's geometry tile allowance is used up for a tile (`uncovered` tiles have
+    /// higher moving headroom so visible holes never stall behind covered refinements).
+    pub(crate) fn geometry_tiles_exhausted_for(&self, uncovered: bool) -> bool {
+        let limit = if self.moving {
+            if uncovered {
+                MOVING_UNCOVERED_UPLOADS_PER_FRAME
+            } else {
+                MOVING_UPLOADS_PER_FRAME
+            }
+        } else {
+            UPLOADS_PER_FRAME
+        };
+        self.geometry_tiles >= limit
     }
 
     /// Bytes admitted this frame.

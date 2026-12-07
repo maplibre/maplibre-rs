@@ -2,21 +2,20 @@
 
 mod feature_state;
 
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use feature_state::recolor_cpu_bucket;
 
 use super::{
-    metadata::{feature_metadata, metadata_for_layer},
-    paint, pattern_runs, VectorPaintFrame,
+    metadata::{feature_metadata, metadata_for_layer, pattern_runs},
+    paint, VectorPaintFrame,
 };
 use crate::{
     coords::WorldTileCoords,
     io::tile_retry::{self, RequestKind},
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        shaders::{FillShaderFeatureMetadata, ShaderLayerMetadata},
+        shaders::FillShaderFeatureMetadata,
         upload_queue::UploadQueue,
     },
     sdf::SymbolBufferPool,
@@ -25,17 +24,13 @@ use crate::{
             layer_geometry_reads_feature_state, layer_paint_reads_feature_state,
             FeatureStateArcMemo,
         },
-        layer::{LayerPaint, StyleLayer},
+        layer::LayerPaint,
         Style,
     },
     tcs::world::World,
     vector::{
-        content::LayerReplacements,
-        feature_paint::{
-            evaluate_bucket_colors, BucketEntryKind, BucketFeatureEntry, TileFeaturePaintComponent,
-        },
-        pattern::per_feature_pattern,
-        AvailableVectorLayerBucket, VectorBufferPool, VectorLayerBucket,
+        content::LayerReplacements, feature_paint::TileFeaturePaintComponent,
+        pattern::per_feature_pattern, VectorBufferPool, VectorLayerBucket,
         VectorLayerBucketComponent,
     },
 };
@@ -115,7 +110,7 @@ pub(super) fn apply_dirty_style(
     }
 
     if dirty.sync_layers {
-        sync_symbol_pool_layers(world, style, queue);
+        sync_symbol_pool_layers(world, style);
     }
 
     if dirty.sync_layers || !recolor_layers.is_empty() {
@@ -135,7 +130,7 @@ pub(super) fn apply_dirty_style(
     }
 }
 
-fn sync_symbol_pool_layers(world: &mut World, style: &Style, queue: &UploadQueue) {
+fn sync_symbol_pool_layers(world: &mut World, style: &Style) {
     let Some(Initialized(symbol_pool)) = world.resources.get_mut::<Eventually<SymbolBufferPool>>()
     else {
         return;
@@ -144,17 +139,7 @@ fn sync_symbol_pool_layers(world: &mut World, style: &Style, queue: &UploadQueue
         if style_layer.type_ != "symbol" {
             continue;
         }
-        let touched = symbol_pool.sync_style_layer(style_layer);
-        let metadata = ShaderLayerMetadata::new(style_layer.index as f32, 0.0, [0.0; 2]);
-        for coords in touched {
-            if let Some(entry) = symbol_pool
-                .index()
-                .get_layers(coords)
-                .and_then(|layers| layers.iter().find(|e| e.style_layer.id == style_layer.id))
-            {
-                symbol_pool.update_layer_metadata(queue, entry, metadata);
-            }
-        }
+        let _ = symbol_pool.sync_style_layer(style_layer);
     }
 }
 
@@ -229,6 +214,11 @@ fn refresh_vector_pool(
         if !recolor_layers.contains(&style_layer.id) {
             continue;
         }
+        #[cfg(feature = "geojson")]
+        if crate::geojson::update::dynamic_points::uses_dynamic_circle_metadata(style, style_layer)
+        {
+            continue;
+        }
         let uniform = paint::uniform_color(style_layer, f64::from(frame.zoom));
         let fallback_color: [f32; 4] = style_layer
             .paint
@@ -298,45 +288,94 @@ fn refresh_vector_pool(
                     }
                     _ => None,
                 }) {
-                    handled = true;
-                    let (ok, colors_changed) = recolor_cpu_bucket(
-                        style_layer,
-                        bucket,
-                        committed_entries.as_deref(),
-                        uniform,
-                        style_zoom,
-                        needs_worker_refresh,
-                    );
-                    if !ok || !is_uploaded || (!colors_changed && !is_paint_changed) {
-                        continue;
-                    }
-                    let metadata = if let Some(color) = uniform {
-                        feature_metadata(&bucket.feature_indices, &[], color)
+                    if bucket.feature_indices.is_empty() && bucket.buffer.usable_indices > 0 {
+                        if uniform.is_none() {
+                            *needs_worker_refresh = true;
+                        }
                     } else {
-                        feature_metadata(
-                            &bucket.feature_indices,
-                            &bucket.feature_colors,
-                            fallback_color,
-                        )
-                    };
-                    let runs = style_layer
-                        .paint
-                        .as_ref()
-                        .and_then(per_feature_pattern)
-                        .map(|_| {
-                            pattern_runs(
+                        handled = true;
+                        let (ok, colors_changed) = recolor_cpu_bucket(
+                            style_layer,
+                            bucket,
+                            committed_entries.as_deref(),
+                            uniform,
+                            style_zoom,
+                            needs_worker_refresh,
+                        );
+                        if !ok || !is_uploaded || (!colors_changed && !is_paint_changed) {
+                            continue;
+                        }
+                        let entry_uniform_info = world
+                            .resources
+                            .get::<Eventually<VectorBufferPool>>()
+                            .and_then(|p| match p {
+                                Initialized(pool) => pool
+                                    .index()
+                                    .get_layers(coords)
+                                    .and_then(|l| {
+                                        l.iter().find(|e| e.style_layer.id == style_layer.id)
+                                    })
+                                    .map(|e| {
+                                        let count = (e.feature_metadata_buffer_range().end
+                                            - e.feature_metadata_buffer_range().start)
+                                            as usize
+                                            / size_of::<FillShaderFeatureMetadata>();
+                                        (e.is_uniform_feature_metadata(), count)
+                                    }),
+                                _ => None,
+                            });
+                        let Some((entry_is_uniform, allocated_count)) = entry_uniform_info else {
+                            continue;
+                        };
+                        if entry_is_uniform && uniform.is_none() {
+                            *needs_worker_refresh = true;
+                            continue;
+                        }
+                        let metadata = if let Some(color) = uniform {
+                            vec![FillShaderFeatureMetadata::from_rgba(color); allocated_count]
+                        } else {
+                            let built = feature_metadata(
+                                style_layer,
                                 &bucket.feature_indices,
                                 &bucket.feature_colors,
-                                &bucket.buffer.buffer.indices,
-                            )
+                                fallback_color,
+                            );
+                            if built.len() != allocated_count {
+                                *needs_worker_refresh = true;
+                                continue;
+                            }
+                            built
+                        };
+                        if style_layer
+                            .paint
+                            .as_ref()
+                            .and_then(per_feature_pattern)
+                            .is_some()
+                            && bucket.buffer.usable_indices > 0
+                            && bucket.buffer.buffer.indices.is_empty()
+                        {
+                            *needs_worker_refresh = true;
+                            continue;
+                        }
+                        let runs = style_layer
+                            .paint
+                            .as_ref()
+                            .and_then(per_feature_pattern)
+                            .map(|_| {
+                                pattern_runs(
+                                    &bucket.feature_indices,
+                                    &bucket.feature_colors,
+                                    &bucket.buffer.buffer.indices,
+                                )
+                            });
+                        gpu_updates.push(GpuPaintUpdate {
+                            coords,
+                            layer_id: style_layer.id.clone(),
+                            feature_meta: metadata,
+                            runs,
+                            bump_revision: !is_layer_touched,
                         });
-                    gpu_updates.push(GpuPaintUpdate {
-                        coords,
-                        layer_id: style_layer.id.clone(),
-                        feature_meta: metadata,
-                        runs,
-                        bump_revision: !is_layer_touched,
-                    });
+                    }
                 }
             }
             if !handled && is_uploaded && is_paint_changed {
@@ -356,7 +395,10 @@ fn refresh_vector_pool(
                             gpu_updates.push(GpuPaintUpdate {
                                 coords,
                                 layer_id: style_layer.id.clone(),
-                                feature_meta: vec![FillShaderFeatureMetadata { color }; count],
+                                feature_meta: vec![
+                                    FillShaderFeatureMetadata::from_rgba(color);
+                                    count
+                                ],
                                 runs: None,
                                 bump_revision: !is_layer_touched,
                             });
@@ -371,6 +413,8 @@ fn refresh_vector_pool(
     else {
         return;
     };
+    let mut updated_layer_slots: rustc_hash::FxHashSet<(u16, u64)> =
+        rustc_hash::FxHashSet::default();
     for style_layer in &style.layers {
         let Some(coords_set) = touched_by_layer.get(&style_layer.id) else {
             continue;
@@ -382,7 +426,11 @@ fn refresh_vector_pool(
                 .get_layers(coords)
                 .and_then(|layers| layers.iter().find(|e| e.style_layer.id == style_layer.id))
             {
-                vector_pool.update_layer_metadata(queue, entry, layer_meta);
+                if updated_layer_slots
+                    .insert((entry.page(), entry.layer_metadata_buffer_range().start))
+                {
+                    vector_pool.update_layer_metadata(queue, entry, layer_meta);
+                }
             }
         }
     }
@@ -405,62 +453,5 @@ fn refresh_vector_pool(
         if bump_revision {
             vector_pool.bump_layer_paint_revision(coords, &layer_id);
         }
-    }
-}
-
-fn recolor_cpu_bucket(
-    style_layer: &StyleLayer,
-    bucket: &mut AvailableVectorLayerBucket,
-    entries: Option<&[BucketFeatureEntry]>,
-    uniform: Option<[f32; 4]>,
-    style_zoom: f64,
-    needs_worker_refresh: &mut bool,
-) -> (bool, bool) {
-    if let Some(entries) = entries {
-        let new_colors = evaluate_bucket_colors(style_layer, entries, style_zoom);
-        let changed = new_colors != bucket.feature_colors;
-        bucket.feature_colors = new_colors;
-        (true, changed)
-    } else if uniform.is_some() {
-        (true, false)
-    } else if layer_is_feature_constant(style_layer) {
-        let single = [BucketFeatureEntry {
-            raw_id: None,
-            properties: Arc::default(),
-            kind: BucketEntryKind::Feature,
-        }];
-        let const_color = evaluate_bucket_colors(style_layer, &single, style_zoom)[0];
-        let new_colors = vec![const_color; bucket.feature_indices.len()];
-        let changed = new_colors != bucket.feature_colors;
-        bucket.feature_colors = new_colors;
-        (true, changed)
-    } else {
-        if !bucket.buffer.buffer.indices.is_empty() {
-            *needs_worker_refresh = true;
-        }
-        (false, false)
-    }
-}
-
-fn layer_is_feature_constant(layer: &StyleLayer) -> bool {
-    match layer.paint.as_ref() {
-        Some(LayerPaint::Circle(c)) => {
-            c.circle_color
-                .as_ref()
-                .is_none_or(|p| p.is_feature_constant())
-                && c.circle_opacity
-                    .as_ref()
-                    .is_none_or(|p| p.is_feature_constant())
-                && c.stroke_color_per_feature().is_none()
-        }
-        Some(LayerPaint::FillExtrusion(e)) => {
-            e.fill_extrusion_color
-                .as_ref()
-                .is_none_or(|p| p.is_feature_constant())
-                && e.fill_extrusion_opacity
-                    .as_ref()
-                    .is_none_or(|p| p.is_feature_constant())
-        }
-        _ => false,
     }
 }

@@ -13,9 +13,13 @@ categories.workspace = true
 authors.workspace = true
 
 [features]
+renderer = ["dep:wgpu", "dep:maplibre-winit"]
 web-webgl = ["maplibre/web-webgl"]
 trace = ["maplibre/trace", "tracing-wasm"]
-default = []
+font-shaping = ["maplibre/font-shaping"]
+mlt = ["maplibre/mlt"]
+arena-telemetry = []
+default = ["renderer"]
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = true
@@ -29,13 +33,12 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 tracing.workspace = true
 async-trait.workspace = true
-maplibre = { path = "../maplibre" }
-maplibre-winit = { path = "../maplibre-winit", version = "0.1.0" }
+maplibre = { path = "../maplibre", default-features = false, features = ["raster", "geojson"] }
+maplibre-winit = { path = "../maplibre-winit", version = "0.1.0", optional = true }
 
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 
 log.workspace = true
-rand.workspace = true
 
 thiserror.workspace = true
 
@@ -43,6 +46,7 @@ console_error_panic_hook.workspace = true
 web-sys = { workspace = true, features = [
     "Window",
     "Worker", "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "MessageEvent",
+    "MessagePort", "OffscreenCanvas",
     "Request", "RequestInit", "RequestMode", "Response", "Headers",
     "ErrorEvent"
 ] }
@@ -50,16 +54,18 @@ js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 futures.workspace = true
+instant.workspace = true
+wgpu = { workspace = true, optional = true }
 console_log.workspace = true
 tracing-wasm = { workspace = true, optional = true } # TODO: Low quality dependency (remove in a separate PR!)
 # For passing Inputs in AsyncProcedureCalls
 serde_json.workspace = true
 serde.workspace = true
 cgmath.workspace = true
+bytemuck.workspace = true
 flatbuffers.workspace = true
 
 image.workspace = true # FIXME: Remove image, use browser capabilities
-reqwest = { workspace = true, features = ["json"] }
 
 [build-dependencies]
 flatc-rust.workspace = true

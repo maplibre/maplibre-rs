@@ -11,7 +11,7 @@ use crate::geojson::{query::SourceQueryError, update::SourceUpdateError};
 use crate::{
     context::MapContext,
     environment::Environment,
-    io::{tile_json::resolve_tile_json_sources, tile_retry::RequestAttempts},
+    io::tile_retry::RequestAttempts,
     kernel::Kernel,
     plugin::Plugin,
     render::{
@@ -181,26 +181,35 @@ where
                     view_state: retained_view,
                     jump,
                 } = pending.as_mut();
-                let mut renderer = renderer_builder
-                    .clone()
-                    .build()
-                    .initialize_renderer::<E::MapWindowConfig>(&self.window)
-                    .await
-                    .map_err(MapError::DeviceInit)?;
-
-                resolve_tile_json_sources(style, self.kernel.source_client()).await;
-
                 let window_size = self.window.size();
-                renderer.resize_surface(window_size);
+                let scale_factor = self.window.scale_factor();
                 let mut view_state = starting_view(
                     style,
                     retained_view.as_ref(),
                     window_size,
                     self.max_pitch,
                     self.camera_bounds,
-                    jump.take(),
+                    *jump,
                 )?;
-                view_state.resize(window_size.to_logical(self.window.scale_factor()));
+                view_state.resize(window_size.to_logical(scale_factor));
+
+                let renderer_fut = renderer_builder
+                    .clone()
+                    .build()
+                    .initialize_renderer::<E::MapWindowConfig>(&self.window);
+                let init_io_fut = prewarm::prepare_io_and_prewarm(
+                    style,
+                    &view_state,
+                    scale_factor,
+                    &self.request_attempts,
+                    self.kernel.source_client(),
+                    self.kernel.apc(),
+                );
+                let (renderer_res, prewarmed) =
+                    futures::future::join(renderer_fut, init_io_fut).await;
+                let mut renderer = renderer_res.map_err(MapError::DeviceInit)?;
+                *jump = None;
+                renderer.resize_surface(window_size);
 
                 let mut world = World::default();
                 world.resources.insert(self.request_attempts.clone());
@@ -208,7 +217,7 @@ where
                 world
                     .resources
                     .insert(std::mem::take(&mut self.custom_layers));
-                crate::sdf::provided::set_pixel_ratio(&mut world, self.window.scale_factor());
+                crate::sdf::provided::set_pixel_ratio(&mut world, scale_factor);
 
                 for plugin in &self.plugins {
                     if let Err(error) = plugin.build(
@@ -228,17 +237,19 @@ where
                         return Err(MapError::Plugin(error));
                     }
                 }
+                prewarmed.commit_into(&mut world);
                 let _ = self.schedule.add_system_to_stage(
                     crate::render::RenderStageLabel::Input,
                     crate::context::style_transition_system,
                 );
 
-                self.map_context = CurrentMapContext::Ready(Box::new(MapContext {
+                let context = Box::new(MapContext {
                     world,
                     view_state,
                     style: std::mem::take(style),
                     renderer,
-                }));
+                });
+                self.map_context = CurrentMapContext::Ready(context);
                 Ok(())
             }
         }
@@ -456,6 +467,7 @@ mod custom_layers;
 mod events;
 mod frame;
 pub mod handle;
+mod prewarm;
 mod provided_images;
 mod signals;
 mod sources;

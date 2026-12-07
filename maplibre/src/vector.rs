@@ -46,7 +46,7 @@ mod queue_system;
 pub mod render_commands;
 pub(crate) mod request_system;
 pub use request_system::{
-    depends_on_overscaling,
+    depends_on_overscaling, fetch_vector_apc,
     rescale::{into_descendant as rescale_into_descendant, slice_descendant},
 };
 pub(crate) mod resource;
@@ -59,9 +59,9 @@ pub(crate) mod upload_system;
 pub(crate) mod pattern;
 pub mod tessellation;
 
-struct VectorPipeline(wgpu::RenderPipeline);
+struct VectorPipeline(crate::render::resource::FeaturePipelinePair);
 impl Deref for VectorPipeline {
-    type Target = wgpu::RenderPipeline;
+    type Target = crate::render::resource::FeaturePipelinePair;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -71,35 +71,51 @@ impl Deref for VectorPipeline {
 /// The pipelines of stroked lines, by where a line lies.
 struct LinePipeline {
     /// On the map plane, or draped into the terrain textures.
-    flat: wgpu::RenderPipeline,
+    flat: crate::render::resource::FeaturePipelinePair,
     /// At heights of its own, as a bridge deck or tunnel is, tested against the terrain depth.
-    structure: wgpu::RenderPipeline,
+    structure: Option<crate::render::resource::FeaturePipelinePair>,
     /// Elevated 3D paths (`line-elevation`) clipped to `[0, 4096]`, depth-tested without 2D
     /// ground stencil clipping so high-altitude rims project freely under pitch.
-    elevated: wgpu::RenderPipeline,
+    elevated: Option<crate::render::resource::FeaturePipelinePair>,
     /// On the terrain surface at its width in screen pixels, with a terrain tile bound third.
-    terrain: wgpu::RenderPipeline,
+    terrain: Option<crate::render::resource::FeaturePipelinePair>,
 }
 
 /// The passes of extruded polygons: depth, colour once per pixel, stencil reset, and translucent shells.
 struct ExtrusionPipeline {
-    depth: wgpu::RenderPipeline,
-    color: wgpu::RenderPipeline,
-    clear: wgpu::RenderPipeline,
+    depth: crate::render::resource::FeaturePipelinePair,
+    color: crate::render::resource::FeaturePipelinePair,
+    clear: crate::render::resource::FeaturePipelinePair,
     /// The colour pass with an image in place of the colour.
-    pattern: wgpu::RenderPipeline,
+    pattern: crate::render::resource::FeaturePipelinePair,
     /// Back-facing shell of a closed translucent 3D volume (`depth_write = false`).
-    translucent_back: wgpu::RenderPipeline,
+    translucent_back: crate::render::resource::FeaturePipelinePair,
     /// Front-facing shell of a closed translucent 3D volume (`depth_write = false`).
-    translucent_front: wgpu::RenderPipeline,
+    translucent_front: crate::render::resource::FeaturePipelinePair,
 }
 
-struct CirclePipeline(wgpu::RenderPipeline);
+struct CirclePipeline {
+    pair: crate::render::resource::FeaturePipelinePair,
+    feature_stroke: wgpu::RenderPipeline,
+    dynamic_radius: wgpu::RenderPipeline,
+}
+impl CirclePipeline {
+    fn select_entry(&self, entry: Option<&resource::IndexEntry>) -> &wgpu::RenderPipeline {
+        if entry.is_some_and(resource::IndexEntry::is_dynamic_circle_metadata) {
+            &self.dynamic_radius
+        } else if entry.is_some_and(resource::IndexEntry::is_dual_feature_metadata) {
+            &self.feature_stroke
+        } else {
+            self.pair
+                .select(entry.is_some_and(resource::IndexEntry::is_uniform_feature_metadata))
+        }
+    }
+}
 impl Deref for CirclePipeline {
-    type Target = wgpu::RenderPipeline;
+    type Target = crate::render::resource::FeaturePipelinePair;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.pair
     }
 }
 
@@ -134,6 +150,7 @@ impl HasTile for VectorTilesDone {
             .tiles
             .query::<&VectorLayerBucketComponent>(coords)
             .is_some_and(|buckets| buckets.done && !buckets.failed)
+            && !content::has_evicted_cpu_released_vector_layers(coords, world)
     }
 
     fn nearest_ancestor_candidate(
@@ -172,7 +189,9 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
         return false;
     }
     let has_geometry = buckets.layers.iter().any(|layer| match layer {
-        VectorLayerBucket::AvailableLayer(bucket) => !bucket.buffer.buffer.indices.is_empty(),
+        VectorLayerBucket::AvailableLayer(bucket) => {
+            bucket.buffer.usable_indices > 0 || !bucket.buffer.buffer.indices.is_empty()
+        }
         VectorLayerBucket::Missing(_) => false,
     });
     if !has_geometry {
@@ -185,7 +204,7 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
             }
             buckets.layers.iter().all(|layer| match layer {
                 VectorLayerBucket::AvailableLayer(bucket) => {
-                    bucket.buffer.buffer.indices.is_empty()
+                    (bucket.buffer.usable_indices == 0 && bucket.buffer.buffer.indices.is_empty())
                         || pool.has_layer(coords, &bucket.style_layer_id)
                 }
                 VectorLayerBucket::Missing(_) => true,
@@ -248,13 +267,13 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for VectorPlugin<T> {
             .get_or_init_mut::<ViewTileSources>()
             .add::<VectorTilesDone>(TileKind::Vector);
 
-        schedule.add_system_to_stage(
+        schedule.add_early_system_to_stage(
             RenderStageLabel::Request,
-            SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
+            SystemContainer::new(PopulateWorldSystem::<E, T>::new(&kernel)),
         )?;
         schedule.add_system_to_stage(
             RenderStageLabel::Request,
-            SystemContainer::new(PopulateWorldSystem::<E, T>::new(&kernel)),
+            SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
         )?;
 
         schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system)?;

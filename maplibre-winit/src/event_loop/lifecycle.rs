@@ -10,6 +10,7 @@ use std::{
 
 use maplibre::{
     environment::Environment,
+    io::apc::AsyncProcedureCall,
     map::{
         handle::{MapCommands, MapHandle, WakeHost},
         Map,
@@ -52,6 +53,8 @@ where
     state: State<E>,
     recovery: Rc<RefCell<Option<Dispatch<E>>>>,
     window: Weak<RawWinitWindow>,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) active_window: super::ActiveWindowSlot,
     max_frames: Option<u64>,
     active: bool,
     initialized: bool,
@@ -75,6 +78,8 @@ where
             state: State::Dormant,
             recovery: Rc::new(RefCell::new(None)),
             window: Weak::new(),
+            #[cfg(target_arch = "wasm32")]
+            active_window: Rc::new(RefCell::new(None)),
             max_frames,
             active: false,
             initialized: false,
@@ -89,14 +94,46 @@ where
     pub fn handle(&self, wake: impl WakeHost + 'static) -> MapHandle<E> {
         self.commands.handle(wake)
     }
+    fn set_wake_window(&self, window: Option<Weak<RawWinitWindow>>) {
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(mut slot) = self.active_window.try_borrow_mut() {
+            *slot = window;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = window;
+    }
+
     /// Applies the host's commands between frames, then draws only if they changed the map.
-    fn apply_commands(&mut self) {
+    fn apply_commands(&mut self, active: Option<&ActiveEventLoop>) -> bool {
+        if self.commands.is_closed() {
+            self.set_wake_window(None);
+            if let State::Ready(dispatch) = &mut self.state {
+                dispatch.clear_wake_timer();
+            }
+            self.state = State::Dormant;
+            drop(self.recovery.borrow_mut().take());
+            if let Some(active) = active {
+                active.exit();
+            }
+            return false;
+        }
         if let State::Ready(dispatch) = &mut self.state {
             self.commands.apply(&mut dispatch.map);
-            if dispatch.map.needs_redraw() {
+            if self.commands.is_closed() {
+                dispatch.clear_wake_timer();
+                self.state = State::Dormant;
+                self.set_wake_window(None);
+                drop(self.recovery.borrow_mut().take());
+                if let Some(active) = active {
+                    active.exit();
+                }
+                return false;
+            }
+            if dispatch.map.needs_redraw() || dispatch.map.kernel().apc().has_arrivals() {
                 dispatch.map.window().request_redraw();
             }
         }
+        true
     }
     /// Returns any initialization or frame error after the host event loop exits.
     pub fn finish(mut self) -> Result<(), WinitApplicationError<C>> {
@@ -108,6 +145,7 @@ where
     }
     fn fail(&mut self, active: &ActiveEventLoop, error: WinitApplicationError<C>) {
         tracing::error!(%error,"windowed map lifecycle failed");
+        self.set_wake_window(None);
         self.commands.close();
         self.state = State::Dormant;
         drop(self.recovery.borrow_mut().take());
@@ -137,8 +175,12 @@ where
         let initialization =
             super::initialization::Initialization::new(dispatch, self.recovery.clone());
         self.state = State::Initializing(Box::pin(initialization.run()));
-        if let Some(window) = self.window.upgrade() {
-            window.request_redraw();
+        self.set_wake_window(Some(self.window.clone()));
+        self.poll_initialization(active);
+        if matches!(self.state, State::Initializing(_) | State::Ready(_)) {
+            if let Some(window) = self.window.upgrade() {
+                window.request_redraw();
+            }
         }
         Ok(())
     }
@@ -164,7 +206,7 @@ where
             completion(Ok(()));
         }
         // Commands sent while the map was not ready got no wake that finds it ready.
-        self.apply_commands();
+        let _ = self.apply_commands(Some(active));
     }
 }
 
@@ -183,6 +225,7 @@ where
     }
     fn suspended(&mut self, _active: &ActiveEventLoop) {
         self.active = false;
+        self.set_wake_window(None);
         let state = std::mem::replace(&mut self.state, State::Dormant);
         self.state = match state {
             State::Ready(mut dispatch) => {
@@ -220,13 +263,23 @@ where
         }
         if matches!(event, WindowEvent::RedrawRequested) {
             self.poll_initialization(active);
+            if !self.apply_commands(Some(active)) {
+                return;
+            }
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 {
                 return;
             }
             if let State::Ready(dispatch) = &mut self.state {
                 match dispatch.redraw(active) {
-                    Ok(()) => self.commands.observe(&mut dispatch.map),
+                    Ok(()) => {
+                        self.commands.observe(&mut dispatch.map);
+                        if dispatch.map.has_ready_work()
+                            || dispatch.map.kernel().apc().has_arrivals()
+                        {
+                            dispatch.map.window().request_redraw();
+                        }
+                    }
                     Err(error) => self.fail(active, WinitApplicationError::Frame(error)),
                 }
             }
@@ -234,8 +287,8 @@ where
             dispatch.window_event(&event, active);
         }
     }
-    fn user_event(&mut self, _active: &ActiveEventLoop, _event: ET) {
-        self.apply_commands();
+    fn user_event(&mut self, active: &ActiveEventLoop, _event: ET) {
+        let _ = self.apply_commands(Some(active));
     }
     fn device_event(&mut self, _active: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if self.active {
@@ -252,6 +305,7 @@ where
         }
     }
     fn exiting(&mut self, _active: &ActiveEventLoop) {
+        self.set_wake_window(None);
         self.commands.close();
         self.state = State::Dormant;
         drop(self.recovery.borrow_mut().take());

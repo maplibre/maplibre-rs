@@ -8,7 +8,7 @@ pub use draw::*;
 pub use indirect::*;
 pub use plugin::*;
 
-use crate::{render::tile_view_pattern::TileShape, tcs::tiles::Tile};
+use crate::{render::tile_view_pattern::ShapeDrawData, style::StyleLayerId, tcs::tiles::Tile};
 
 mod batching;
 mod binned;
@@ -52,9 +52,39 @@ impl<I: PhaseItem> RenderPhase<I> {
         self.items.push(item);
     }
 
+    /// Appends pre-built items in bulk, reusing the destination vector's capacity.
+    pub fn extend_from_slice(&mut self, items: &[I])
+    where
+        I: Clone,
+    {
+        self.items.extend_from_slice(items);
+    }
+
+    /// Borrows the underlying slice of queued items.
+    pub fn items(&self) -> &[I] {
+        &self.items
+    }
+
+    /// Sorts the suffix starting at `start` in place; used by cached phase builders.
+    pub fn sort_tail(&mut self, start: usize) {
+        if start < self.items.len() {
+            let tail = &mut self.items[start..];
+            if !tail.is_sorted_by_key(|d| d.sort_key()) {
+                tail.sort_by_key(|d| d.sort_key());
+            }
+        }
+    }
+
+    /// Returns `true` when items are already ordered by ascending [`PhaseItem::sort_key`].
+    pub fn is_sorted(&self) -> bool {
+        self.items.is_sorted_by_key(|d| d.sort_key())
+    }
+
     /// Sorts by ascending key while preserving insertion order for equal keys.
     pub fn sort(&mut self) {
-        self.items.sort_by_key(|d| d.sort_key());
+        if !self.is_sorted() {
+            self.items.sort_by_key(|d| d.sort_key());
+        }
     }
 
     /// Drops queued items while retaining the vector allocation for the next frame.
@@ -73,36 +103,65 @@ impl<I: PhaseItem> RenderPhase<I> {
     }
 }
 
+/// How a [`LayerItem`] interacts with tile stencil masks in the active render pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MaskGroup {
+    /// Neither tests nor mutates tile stencil masks (`background`, `sky`, `heatmap` composite,
+    /// `ElevatedLine`, translucent 3D extrusions).
+    #[default]
+    Unmasked,
+    /// Tests against the shared `TileKind::Vector` pyramid stencil (`0..=123`) without mutating
+    /// bits `0..=6` (and restores bit `7` to `0` before the layer group finishes).
+    Vector,
+    /// Tests against its own source's [`TileMaskItem`]s and mutates stencil via bitwise inversion
+    /// (`raster`, `hillshade`, `color-relief`).
+    Mutating,
+    /// Invokes custom render commands that may leave arbitrary stencil values.
+    Custom,
+}
+
+/// Sentinel slot index indicating that a [`LayerItem`] or [`TranslucentItem`] is not backed by a
+/// [`RingIndex`](crate::vector::resource::RingIndex) entry.
+pub const UNSET_ENTRY_SLOT: u16 = u16::MAX;
+
 /// Main-pass draw sorted by style index, then interiors before borders within each layer.
+#[derive(Clone, Copy)]
 pub struct LayerItem {
-    /// Command implementation invoked when this item is rendered.
-    pub draw_function: Box<dyn Draw<LayerItem>>,
+    /// Static command implementation invoked when this item is rendered.
+    pub draw_function: &'static dyn Draw<LayerItem>,
     /// Style painter-order index; lower indices are rendered first.
     pub index: u32,
     /// Whether projection-aware raster draws use the seam-expanding mesh variant.
     pub generate_borders: bool,
 
-    /// Style layer ID used to locate matching geometry and paint resources.
-    pub style_layer: String,
+    /// Interned style layer ID used to locate matching geometry and paint resources.
+    pub style_layer: StyleLayerId,
+    /// Direct `O(1)` slot hint into the tile's [`RingIndex`](crate::vector::resource::RingIndex)
+    /// queue, or [`UNSET_ENTRY_SLOT`] when not backed by a buffer pool.
+    pub entry_slot: u16,
 
     /// Tile that owns the geometry or texture used by this draw.
     pub tile: Tile,
-    /// Source transform and metadata range valid for the current frame upload.
-    pub source_shape: TileShape,
+    /// Compact `Copy` source stencil and metadata range valid for the current frame upload.
+    pub source_shape: ShapeDrawData,
     /// Projection uniform the draw binds; drape draws use the flat one.
     pub projection: ProjectionBinding,
+    /// Stencil mask discipline for this draw item.
+    pub mask_group: MaskGroup,
     /// The part of the layer's geometry this draw covers, when features draw in the order of a
     /// sort key across tiles; the whole layer otherwise.
     pub run: Option<SortedRun>,
 }
 
 /// Features of a layer that share a sort key, as a range of its indices.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SortedRun {
     /// The sort key; greater keys draw later.
     pub key: f32,
-    /// Index range relative to the layer's first index.
-    pub range: std::ops::Range<u32>,
+    /// Start index relative to the layer's first index.
+    pub start: u32,
+    /// Exclusive end index relative to the layer's first index.
+    pub end: u32,
 }
 
 impl SortedRun {
@@ -129,7 +188,7 @@ impl PhaseItem for LayerItem {
     }
 
     fn draw_function(&self) -> &dyn Draw<LayerItem> {
-        self.draw_function.as_ref()
+        self.draw_function
     }
 
     fn projection_binding(&self) -> ProjectionBinding {
@@ -138,19 +197,23 @@ impl PhaseItem for LayerItem {
 }
 
 /// Translucent-pass draw sorted by ascending style index; equal indices keep queue order.
+#[derive(Clone, Copy)]
 pub struct TranslucentItem {
-    /// Command implementation invoked when this item is rendered.
-    pub draw_function: Box<dyn Draw<TranslucentItem>>,
+    /// Static command implementation invoked when this item is rendered.
+    pub draw_function: &'static dyn Draw<TranslucentItem>,
     /// Style painter-order index; lower indices are rendered first.
     pub index: u32,
 
-    /// Style layer ID used to locate matching geometry and paint resources.
-    pub style_layer: String,
+    /// Interned style layer ID used to locate matching geometry and paint resources.
+    pub style_layer: StyleLayerId,
+    /// Direct `O(1)` slot hint into the tile's [`RingIndex`](crate::vector::resource::RingIndex)
+    /// queue, or [`UNSET_ENTRY_SLOT`] when not backed by a buffer pool.
+    pub entry_slot: u16,
 
     /// Tile that owns the geometry or texture used by this draw.
     pub tile: Tile,
-    /// Source transform and metadata range valid for the current frame upload.
-    pub source_shape: TileShape,
+    /// Compact `Copy` source stencil and metadata range valid for the current frame upload.
+    pub source_shape: ShapeDrawData,
 }
 
 impl PhaseItem for TranslucentItem {
@@ -161,20 +224,23 @@ impl PhaseItem for TranslucentItem {
     }
 
     fn draw_function(&self) -> &dyn Draw<TranslucentItem> {
-        self.draw_function.as_ref()
+        self.draw_function
     }
 }
 
 /// Stencil draw sorted with seam-expanding masks before tile interiors.
+#[derive(Clone, Copy)]
 pub struct TileMaskItem {
-    /// Command implementation invoked when this item is rendered.
-    pub draw_function: Box<dyn Draw<TileMaskItem>>,
-    /// Source transform and metadata range valid for the current frame upload.
-    pub source_shape: TileShape,
+    /// Static command implementation invoked when this item is rendered.
+    pub draw_function: &'static dyn Draw<TileMaskItem>,
+    /// Compact `Copy` source stencil and metadata range valid for the current frame upload.
+    pub source_shape: ShapeDrawData,
     /// Selects a mesh expanded across tile seams when `true`.
     pub generate_borders: bool,
     /// Projection uniform the draw binds; drape draws use the flat one.
     pub projection: ProjectionBinding,
+    /// Whether this mask belongs to the shared `TileKind::Vector` pyramid.
+    pub is_vector: bool,
 }
 
 impl PhaseItem for TileMaskItem {
@@ -189,7 +255,7 @@ impl PhaseItem for TileMaskItem {
     }
 
     fn draw_function(&self) -> &dyn Draw<TileMaskItem> {
-        self.draw_function.as_ref()
+        self.draw_function
     }
 
     fn projection_binding(&self) -> ProjectionBinding {

@@ -145,15 +145,53 @@ impl BufferPoolSizes {
             && self.feature_metadata == 0
             && self.layer_metadata == 0
     }
+
+    /// Right-sized capacity ceiling for the SDF symbol/icon buffer pool.
+    ///
+    /// Backing slab pages allocate lazily on demand and reclaim empty pages immediately, so
+    /// raising this ceiling costs zero upfront GPU memory while avoiding premature pool saturation
+    /// on dense high-DPR urban label views.
+    pub const fn default_symbols() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                vertices: 524_288,
+                indices: 786_432,
+                feature_metadata: 524_288,
+                layer_metadata: 8_192,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                vertices: 1_048_576,
+                indices: 1_572_864,
+                feature_metadata: 1_048_576,
+                layer_metadata: 16_384,
+            }
+        }
+    }
 }
 
 impl Default for BufferPoolSizes {
     fn default() -> Self {
-        Self {
-            vertices: 10 * 1_000_000,
-            indices: 10 * 1_000_000,
-            feature_metadata: 10 * 1024 * 1000,
-            layer_metadata: 10 * 1024,
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                vertices: 6_000_000,
+                indices: 18_000_000,
+                feature_metadata: 5_000_000,
+                layer_metadata: 65_536,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                vertices: 8_000_000,
+                indices: 24_000_000,
+                feature_metadata: 6_500_000,
+                layer_metadata: 65_536,
+            }
         }
     }
 }
@@ -246,7 +284,7 @@ pub struct RendererSettings {
     pub present_mode: PresentMode,
     /// Edge, in pixels, of the texture each terrain tile's map is drawn into. Each texture
     /// costs four bytes a texel and a third more for mipmaps, so the default of
-    /// [`DRAPE_SIZE`](crate::terrain::resources::DRAPE_SIZE) holds about 21 MiB a tile; a
+    /// [`DRAPE_SIZE`](crate::terrain::resources::DRAPE_SIZE) holds about 5.6 MiB a tile; a
     /// phone, which shares its memory with the GPU, keeps more tiles in less.
     pub terrain_drape_size: u32,
     /// Whether terrain bakes 2D style drapes (`DRAPE_PASS`) or shades procedural DEM relief
@@ -258,7 +296,14 @@ pub struct RendererSettings {
     /// Allocates and populates a persistent single-sample reversed-Z `Depth32Float` attachment
     /// via `DEPTH_COPY` on offscreen targets so hosts can sample or copy depth without `XrFrame`.
     pub depth_readout: bool,
+    /// Omits the 1-tile surround prefetch ring when requesting tiles for stationary one-shot
+    /// offscreen snapshots.
+    pub tight_tile_requests: bool,
 }
+
+/// Resource mirroring [`RendererSettings::tight_tile_requests`] for world-only prefetch helpers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TightTileRequests(pub bool);
 
 impl RendererSettings {
     /// Resolves the active [`TerrainDrapeMode`], honoring legacy `terrain_drape_size` overrides
@@ -303,7 +348,7 @@ impl Default for RendererSettings {
         Self {
             msaa: Msaa::default(),
             buffer_pools: BufferPoolSizes::default(),
-            symbol_pools: BufferPoolSizes::default(),
+            symbol_pools: BufferPoolSizes::default_symbols(),
             terrain_drape_size: crate::terrain::resources::DRAPE_SIZE,
             terrain_drape_mode: TerrainDrapeMode::default(),
             texture_format: None,
@@ -312,6 +357,7 @@ impl Default for RendererSettings {
             present_mode: PresentMode::AutoVsync,
             overdraw_inspector: false,
             depth_readout: false,
+            tight_tile_requests: false,
         }
     }
 }

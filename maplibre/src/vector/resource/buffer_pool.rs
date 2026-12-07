@@ -1,9 +1,9 @@
-//! Paged, coalescing GPU geometry buffer pool.
+//! Paged, coalescing GPU geometry buffer pool with decoupled buffer-class slabs.
 //!
-//! Geometry layers suballocate vertices, indices, per-layer metadata, and per-vertex feature
-//! metadata from fixed-size GPU slab pages allocated on demand up to [`BufferPoolSizes`]. Freed
-//! ranges coalesce immediately in `O(log F)` within their page, and completely empty burst pages
-//! are returned to the GPU automatically.
+//! Geometry layers suballocate compact GPU vertices (`V::Gpu`), `u16`/`u32` indices, shared
+//! per-layer metadata, and optional per-vertex or standalone feature metadata from independent
+//! on-demand GPU slabs up to [`BufferPoolSizes`]. Freed ranges coalesce immediately in `O(log F)`
+//! within their slab, and completely empty burst slabs return to the GPU automatically.
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -15,8 +15,9 @@ use std::{
 
 use bytemuck::Pod;
 use page::{
-    BufferPage, ByteCapacities, ElementStrides, PageAllocation, PageDestroyer, PageFactory,
-    DEFAULT_PAGE_VERTICES,
+    BufferSlab, ElementStrides, FmStorageKind, PageFactory, SlabAllocation, SlabDestroyer,
+    SlabRequest, VertexSlab, DEFAULT_PAGE_FEATURE_META, DEFAULT_PAGE_INDICES,
+    DEFAULT_PAGE_LAYER_META, DEFAULT_PAGE_VERTICES, NO_SLAB,
 };
 
 use crate::{
@@ -24,6 +25,7 @@ use crate::{
     render::{
         resource::{BackingBufferDescriptor, Queue},
         settings::BufferPoolSizes,
+        shaders::PoolVertex,
         tile_view_pattern::HasTile,
     },
     style::layer::StyleLayer,
@@ -37,26 +39,33 @@ pub type PatternRuns = Vec<(u32, Range<u32>)>;
 /// The sort key and index range of each run of features that share a key.
 pub type SortRuns = Vec<(f32, Range<u32>)>;
 
-/// Paged, address-coalescing pool of GPU geometry buffers inspired by Vulkan Memory Allocator
-/// custom pools (`VmaPool`).
+/// Paged, address-coalescing pool of decoupled GPU geometry slabs.
 #[derive(Debug)]
-pub struct BufferPool<Q, B, V, I, TM, FM> {
-    pages: Vec<Option<BufferPage<B>>>,
-    max_capacities: ByteCapacities,
+pub struct BufferPool<Q, B, V: PoolVertex, I, TM, FM> {
+    vertex_slabs: Vec<Option<VertexSlab<B>>>,
+    index_u16_slabs: Vec<Option<BufferSlab<B>>>,
+    index_native_slabs: Vec<Option<BufferSlab<B>>>,
+    layer_slabs: Vec<Option<BufferSlab<B>>>,
+    feature_slabs: Vec<Option<BufferSlab<B>>>,
+    max_elements: BufferPoolSizes,
     max_page_bytes: wgpu::BufferAddress,
     page_factory: Option<PageFactory<B>>,
-    page_destroyer: Option<PageDestroyer<B>>,
+    slab_destroyer: Option<SlabDestroyer<B>>,
+    decoupled_feature_metadata: bool,
+    shared_layer_metadata: bool,
+    enable_u16_indices: bool,
+    zero_initialized_slabs: bool,
 
     index: RingIndex,
-    /// For layers whose pattern varies by feature: the pattern key and index range of each run
-    /// of features sharing one image, relative to the layer's first index.
-    pattern_runs: std::collections::HashMap<(WorldTileCoords, String), PatternRuns>,
-    /// For layers whose features draw in the order of a sort key across tiles: the key and index
-    /// range of each run of features sharing one, relative to the layer's first index.
-    sort_runs: std::collections::HashMap<(WorldTileCoords, String), SortRuns>,
-    /// Advances whenever geometry is allocated or evicted, so cached renders can refresh.
+    shared_vertices:
+        rustc_hash::FxHashMap<(WorldTileCoords, u16, u64, u8), shared::SharedVertexAlloc>,
+    shared_layer_meta:
+        rustc_hash::FxHashMap<(u16, crate::style::StyleLayerId, u8), shared::SharedLayerMetaAlloc>,
+    pattern_runs: rustc_hash::FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), PatternRuns>,
+    sort_runs: rustc_hash::FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), SortRuns>,
+    vertex_scratch: Vec<V::Gpu>,
+    u16_index_scratch: Vec<u16>,
     revision: u64,
-    phantom_v: PhantomData<V>,
     phantom_i: PhantomData<I>,
     phantom_q: PhantomData<Q>,
     phantom_m: PhantomData<TM>,
@@ -72,15 +81,13 @@ pub enum BackingBufferType {
     Indices,
     /// Per-layer paint/index metadata.
     Metadata,
-    /// Per-vertex feature paint metadata (indexed in lockstep with [`Self::Vertices`]).
+    /// Per-vertex or per-instance feature paint metadata.
     FeatureMetadata,
 }
 
 #[derive(Debug)]
 struct BackingBuffer<B> {
-    /// The internal structure which is used for storage
     inner: B,
-    /// The logical usable byte size of `inner`
     inner_size: wgpu::BufferAddress,
 }
 
@@ -104,28 +111,61 @@ fn fitting_buffer_size(
     element.saturating_mul(count).min(largest) / element * element
 }
 
-impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM, FM> {
-    /// Creates a fixed single-page pool backed by pre-created buffer descriptors.
+impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM, FM> {
+    /// Creates a fixed single-slab pool backed by pre-created buffer descriptors.
     pub fn new(
         vertices: BackingBufferDescriptor<B>,
         indices: BackingBufferDescriptor<B>,
         layer_metadata: BackingBufferDescriptor<B>,
         feature_metadata: BackingBufferDescriptor<B>,
     ) -> Self {
-        let strides = ElementStrides::of::<V, I, TM, FM>();
-        let page = BufferPage::new(vertices, indices, layer_metadata, feature_metadata, strides);
-        let max_capacities = page.capacities();
+        let strides = ElementStrides::of::<V::Gpu, I, TM, FM>();
+        let fm_elems = feature_metadata
+            .inner_size
+            .checked_div(strides.feature_metadata)
+            .unwrap_or(0);
+        let (paired_fm, feature_slabs) = if strides.feature_metadata > 0 {
+            (Some(feature_metadata), Vec::new())
+        } else {
+            (
+                None,
+                vec![Some(BufferSlab::new(
+                    feature_metadata,
+                    strides.feature_metadata,
+                ))],
+            )
+        };
+        let v_slab = VertexSlab::new(vertices, paired_fm, strides);
+        let i_slab = BufferSlab::new(indices, strides.index);
+        let lm_slab = BufferSlab::new(layer_metadata, strides.layer_metadata);
+        let max_elements = BufferPoolSizes {
+            vertices: v_slab.element_capacity,
+            indices: i_slab.element_capacity,
+            layer_metadata: lm_slab.element_capacity,
+            feature_metadata: fm_elems,
+        };
         Self {
-            pages: vec![Some(page)],
-            max_capacities,
+            vertex_slabs: vec![Some(v_slab)],
+            index_u16_slabs: Vec::new(),
+            index_native_slabs: vec![Some(i_slab)],
+            layer_slabs: vec![Some(lm_slab)],
+            feature_slabs,
+            max_elements,
             max_page_bytes: u64::MAX,
             page_factory: None,
-            page_destroyer: None,
+            slab_destroyer: None,
+            decoupled_feature_metadata: false,
+            shared_layer_metadata: false,
+            enable_u16_indices: false,
+            zero_initialized_slabs: false,
             index: RingIndex::new(),
+            shared_vertices: Default::default(),
+            shared_layer_meta: Default::default(),
             pattern_runs: Default::default(),
             sort_runs: Default::default(),
+            vertex_scratch: Vec::new(),
+            u16_index_scratch: Vec::new(),
             revision: 0,
-            phantom_v: Default::default(),
             phantom_i: Default::default(),
             phantom_q: Default::default(),
             phantom_m: Default::default(),
@@ -133,32 +173,36 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         }
     }
 
-    /// Creates an on-demand paged pool that allocates pages lazily through `factory` up to
-    /// `sizes` total elements, with each individual buffer capped at `max_page_bytes`.
+    /// Creates an on-demand paged pool that allocates decoupled slabs lazily through `factory` up
+    /// to `sizes` total elements, with each individual buffer capped at `max_page_bytes`.
     pub fn with_page_factory(
         sizes: BufferPoolSizes,
         max_page_bytes: wgpu::BufferAddress,
         factory: impl Fn(BackingBufferType, wgpu::BufferAddress) -> B + 'static,
     ) -> Self {
-        let max_capacities = ByteCapacities {
-            vertices: sizes.vertices.saturating_mul(size_of::<V>() as u64),
-            indices: sizes.indices.saturating_mul(size_of::<I>() as u64),
-            layer_metadata: sizes.layer_metadata.saturating_mul(size_of::<TM>() as u64),
-            feature_metadata: sizes
-                .feature_metadata
-                .saturating_mul(size_of::<FM>() as u64),
-        };
+        let has_any = !sizes.is_empty() && size_of::<V::Gpu>() > 0 && size_of::<I>() > 0;
         Self {
-            pages: Vec::new(),
-            max_capacities,
+            vertex_slabs: Vec::new(),
+            index_u16_slabs: Vec::new(),
+            index_native_slabs: Vec::new(),
+            layer_slabs: Vec::new(),
+            feature_slabs: Vec::new(),
+            max_elements: sizes,
             max_page_bytes,
-            page_factory: (!max_capacities.is_empty()).then(|| PageFactory(Box::new(factory))),
-            page_destroyer: None,
+            page_factory: has_any.then(|| PageFactory(Box::new(factory))),
+            slab_destroyer: None,
+            decoupled_feature_metadata: sizes.feature_metadata < sizes.vertices,
+            shared_layer_metadata: false,
+            enable_u16_indices: false,
+            zero_initialized_slabs: false,
             index: RingIndex::new(),
+            shared_vertices: Default::default(),
+            shared_layer_meta: Default::default(),
             pattern_runs: Default::default(),
             sort_runs: Default::default(),
+            vertex_scratch: Vec::new(),
+            u16_index_scratch: Vec::new(),
             revision: 0,
-            phantom_v: Default::default(),
             phantom_i: Default::default(),
             phantom_q: Default::default(),
             phantom_m: Default::default(),
@@ -166,56 +210,29 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         }
     }
 
-    /// Clears all resident geometry allocations and reclaims excess empty pages.
-    pub fn clear(&mut self) {
-        self.index.clear();
-        self.pattern_runs.clear();
-        self.sort_runs.clear();
-        for page in self.pages.iter_mut().flatten() {
-            page.clear();
-        }
-        self.reclaim_empty_pages(1);
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    /// Drops empty pages beyond `keep_spare` when the pool owns a page factory.
-    ///
-    /// Passing `1` retains one warm page to avoid allocation churn across pan/reload boundaries;
-    /// passing `0` under memory pressure releases all unused GPU pages immediately.
-    pub fn reclaim_empty_pages(&mut self, keep_spare: usize) {
-        if self.page_factory.is_none() {
-            return;
-        }
-        let mut spare_kept = 0usize;
-        for slot in &mut self.pages {
-            let is_empty = slot.as_ref().is_some_and(BufferPage::is_empty);
-            if is_empty {
-                if spare_kept < keep_spare {
-                    spare_kept += 1;
-                } else if let Some(page) = slot.take() {
-                    if let Some(destroyer) = &self.page_destroyer {
-                        (destroyer.0)(&page);
-                    }
-                }
-            }
-        }
-        while matches!(self.pages.last(), Some(None)) {
-            self.pages.pop();
-        }
-    }
-
-    /// Number of currently allocated backing pages.
+    /// Number of currently allocated vertex backing slabs.
     pub fn page_count(&self) -> usize {
-        self.pages.iter().filter(|slot| slot.is_some()).count()
+        self.vertex_slabs
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
     }
 
     /// Whether the pool holds non-zero vertex and index backing capacity.
     pub fn has_capacity(&self) -> bool {
-        self.max_capacities.vertices > 0 && self.max_capacities.indices > 0
+        self.max_elements.vertices > 0
+            && self.max_elements.indices > 0
+            && size_of::<V::Gpu>() > 0
+            && size_of::<I>() > 0
     }
 
     /// Releases GPU geometry when the tile data and its glyph atlas leave the CPU cache.
     pub fn remove_tile(&mut self, coords: WorldTileCoords) {
+        self.remove_tile_with_queue(coords, None);
+    }
+
+    /// Releases GPU geometry for `coords`, cancelling staged writes on reclaimed empty slabs.
+    pub fn remove_tile_with_queue(&mut self, coords: WorldTileCoords, queue: Option<&Q>) {
         self.pattern_runs.retain(|(tile, _), _| *tile != coords);
         self.sort_runs.retain(|(tile, _), _| *tile != coords);
         let removed = self.index.remove_tile(coords);
@@ -223,21 +240,24 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
             for entry in &removed {
                 self.free_entry_ranges(entry);
             }
-            self.reclaim_empty_pages(1);
+            let keep_spare = usize::from(!cfg!(target_arch = "wasm32"));
+            self.reclaim_empty_pages_with_queue(keep_spare, queue);
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
     /// Removes one style layer without evicting other sources at the same coordinates.
     pub fn remove_layer(&mut self, coords: WorldTileCoords, id: &str) {
-        self.pattern_runs.remove(&(coords, id.to_owned()));
-        self.sort_runs.remove(&(coords, id.to_owned()));
-        let removed = self.index.remove_layer(coords, id, None);
+        let layer_id = crate::style::StyleLayerId::intern(id);
+        self.pattern_runs.remove(&(coords, layer_id));
+        self.sort_runs.remove(&(coords, layer_id));
+        let removed = self.index.remove_layer(coords, layer_id, None);
         if !removed.is_empty() {
             for entry in &removed {
                 self.free_entry_ranges(entry);
             }
-            self.reclaim_empty_pages(1);
+            let keep_spare = usize::from(!cfg!(target_arch = "wasm32"));
+            self.reclaim_empty_pages(keep_spare);
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -249,93 +269,53 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         id: &str,
         runs: Option<PatternRuns>,
     ) {
+        let layer_id = crate::style::StyleLayerId::intern(id);
         match runs {
-            Some(runs) => self.pattern_runs.insert((coords, id.to_owned()), runs),
-            None => self.pattern_runs.remove(&(coords, id.to_owned())),
+            Some(runs) => self.pattern_runs.insert((coords, layer_id), runs),
+            None => self.pattern_runs.remove(&(coords, layer_id)),
         };
     }
 
     /// Records, or with `None` forgets, the sort runs of a layer's geometry.
     pub fn set_sort_runs(&mut self, coords: WorldTileCoords, id: &str, runs: Option<SortRuns>) {
+        let layer_id = crate::style::StyleLayerId::intern(id);
         match runs {
-            Some(runs) => self.sort_runs.insert((coords, id.to_owned()), runs),
-            None => self.sort_runs.remove(&(coords, id.to_owned())),
+            Some(runs) => self.sort_runs.insert((coords, layer_id), runs),
+            None => self.sort_runs.remove(&(coords, layer_id)),
         };
     }
 
     /// The sort runs of a layer's geometry, when its features draw in the order of a sort key
     /// across tiles.
+    #[inline]
     pub fn sort_runs(&self, coords: WorldTileCoords, id: &str) -> Option<&[(f32, Range<u32>)]> {
-        self.sort_runs
-            .get(&(coords, id.to_owned()))
-            .map(Vec::as_slice)
+        self.sort_runs_by_id(coords, crate::style::StyleLayerId::intern(id))
+    }
+
+    /// Zero-allocation [`StyleLayerId`](crate::style::StyleLayerId) lookup for [`Self::sort_runs`].
+    #[inline]
+    pub fn sort_runs_by_id(
+        &self,
+        coords: WorldTileCoords,
+        id: crate::style::StyleLayerId,
+    ) -> Option<&[(f32, Range<u32>)]> {
+        self.sort_runs.get(&(coords, id)).map(Vec::as_slice)
     }
 
     /// The pattern runs of a layer's geometry, when its pattern varies by feature.
+    #[inline]
     pub fn pattern_runs(&self, coords: WorldTileCoords, id: &str) -> Option<&[(u32, Range<u32>)]> {
-        self.pattern_runs
-            .get(&(coords, id.to_owned()))
-            .map(Vec::as_slice)
+        self.pattern_runs_by_id(coords, crate::style::StyleLayerId::intern(id))
     }
 
-    #[cfg(test)]
-    fn available_space(&self, typ: BackingBufferType) -> wgpu::BufferAddress {
-        let in_pages = self
-            .pages
-            .iter()
-            .flatten()
-            .map(|page| match typ {
-                BackingBufferType::Vertices => page.vertex_alloc.largest_free_block(),
-                BackingBufferType::Indices => page.index_alloc.largest_free_block(),
-                BackingBufferType::Metadata => page.layer_alloc.largest_free_block(),
-                BackingBufferType::FeatureMetadata => {
-                    let v_stride = size_of::<V>() as u64;
-                    let fm_stride = size_of::<FM>() as u64;
-                    page.vertex_alloc
-                        .largest_free_block()
-                        .checked_div(v_stride)
-                        .unwrap_or(0)
-                        * fm_stride
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        if self.page_factory.is_some() {
-            let unallocated = self
-                .max_capacities
-                .saturating_sub(self.allocated_capacities())
-                .get(typ);
-            in_pages.max(unallocated.min(self.max_page_bytes))
-        } else {
-            in_pages
-        }
-    }
-
-    /// Backing vertex buffer of `entry`'s page.
-    pub fn vertices_for(&self, entry: &IndexEntry) -> &B {
-        &self.page_of(entry).vertices.inner
-    }
-
-    /// Backing index buffer of `entry`'s page.
-    pub fn indices_for(&self, entry: &IndexEntry) -> &B {
-        &self.page_of(entry).indices.inner
-    }
-
-    /// Backing layer-metadata buffer of `entry`'s page.
-    pub fn metadata_for(&self, entry: &IndexEntry) -> &B {
-        &self.page_of(entry).layer_metadata.inner
-    }
-
-    /// Backing feature-metadata buffer of `entry`'s page.
-    pub fn feature_metadata_for(&self, entry: &IndexEntry) -> &B {
-        &self.page_of(entry).feature_metadata.inner
-    }
-
-    #[allow(clippy::expect_used)]
-    fn page_of(&self, entry: &IndexEntry) -> &BufferPage<B> {
-        self.pages[usize::from(entry.page)]
-            .as_ref()
-            .expect("live IndexEntry always references an allocated BufferPage")
+    /// Zero-allocation [`StyleLayerId`](crate::style::StyleLayerId) lookup for [`Self::pattern_runs`].
+    #[inline]
+    pub fn pattern_runs_by_id(
+        &self,
+        coords: WorldTileCoords,
+        id: crate::style::StyleLayerId,
+    ) -> Option<&[(u32, Range<u32>)]> {
+        self.pattern_runs.get(&(coords, id)).map(Vec::as_slice)
     }
 
     /// Number of allocations so far; changes whenever the geometry held changes.
@@ -345,7 +325,7 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
 
     /// Returns `true` when all backing sub-allocation capacities are zero.
     pub fn is_empty(&self) -> bool {
-        self.max_capacities.is_empty()
+        self.max_elements.is_empty()
     }
 
     /// Style layer IDs currently resident at `coords`.
@@ -358,13 +338,23 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         })
     }
 
+    /// Interned [`StyleLayerId`](crate::style::StyleLayerId)s currently resident at `coords`.
+    pub fn loaded_style_layer_ids_at(
+        &self,
+        coords: WorldTileCoords,
+    ) -> rustc_hash::FxHashSet<crate::style::StyleLayerId> {
+        self.index
+            .get_layers(coords)
+            .map(|layers| layers.iter().map(|entry| entry.style_layer_id).collect())
+            .unwrap_or_default()
+    }
+
     /// Whether `style_layer_id` has resident GPU geometry at `coords`.
     pub fn has_layer(&self, coords: WorldTileCoords, style_layer_id: &str) -> bool {
-        self.index.get_layers(coords).is_some_and(|layers| {
-            layers
-                .iter()
-                .any(|entry| entry.style_layer.id == style_layer_id)
-        })
+        let id = crate::style::StyleLayerId::intern(style_layer_id);
+        self.index
+            .get_layers(coords)
+            .is_some_and(|layers| layers.iter().any(|entry| entry.style_layer_id == id))
     }
 
     /// Borrows the spatial/temporal index of resident allocations.
@@ -373,17 +363,32 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
     }
 }
 
-impl<Q, B, V, I, TM, FM> Drop for BufferPool<Q, B, V, I, TM, FM> {
+impl<Q, B, V: PoolVertex, I, TM, FM> Drop for BufferPool<Q, B, V, I, TM, FM> {
     fn drop(&mut self) {
-        if let Some(destroyer) = &self.page_destroyer {
-            for page in self.pages.iter().flatten() {
-                (destroyer.0)(page);
+        if let Some(destroyer) = &self.slab_destroyer {
+            for slab in self.vertex_slabs.iter().flatten() {
+                (destroyer.0)(&slab.vertices.inner);
+                if let Some(fm) = &slab.paired_fm {
+                    (destroyer.0)(&fm.inner);
+                }
+            }
+            for slab in self
+                .index_u16_slabs
+                .iter()
+                .flatten()
+                .chain(self.index_native_slabs.iter().flatten())
+                .chain(self.layer_slabs.iter().flatten())
+                .chain(self.feature_slabs.iter().flatten())
+            {
+                (destroyer.0)(&slab.buffer.inner);
             }
         }
     }
 }
 
-impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> HasTile for BufferPool<Q, B, V, I, TM, FM> {
+impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> HasTile
+    for BufferPool<Q, B, V, I, TM, FM>
+{
     fn has_tile(&self, coords: WorldTileCoords, _world: &World) -> bool {
         self.index().get_layers(coords).is_some()
     }
@@ -409,12 +414,21 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> HasTile for BufferPool<Q,
     }
 }
 
+#[allow(clippy::expect_used)]
+fn live_slab<T>(slabs: &[Option<T>], page: u16) -> &T {
+    slabs[usize::from(page)]
+        .as_ref()
+        .expect("live IndexEntry always references an allocated slab")
+}
+
 mod allocation_error;
 mod allocator;
 mod device;
 mod growth;
 mod index;
 mod page;
+mod reclaim;
+mod shared;
 mod updates;
 mod upload;
 pub use allocation_error::AllocationError;

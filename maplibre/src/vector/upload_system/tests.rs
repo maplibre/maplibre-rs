@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
-use super::layer_translate_tile_units;
+use super::metadata::layer_translate_tile_units;
 use crate::{
     coords::ZoomLevel,
     style::layer::{FillPaint, LayerPaint, TranslateAnchor},
@@ -89,7 +89,7 @@ async fn empty_tiles_do_not_starve_later_geometry_uploads() {
             });
     }
     let wanted = *coords.last().expect("geometry tile");
-    let deferred = super::upload_tessellated_layer(
+    let (deferred, _) = super::upload_tessellated_layer(
         &mut pool,
         &renderer.queue,
         &mut tiles,
@@ -103,7 +103,11 @@ async fn empty_tiles_do_not_starve_later_geometry_uploads() {
                 light: Default::default(),
             },
         ),
-        &mut crate::render::memory_budget::FrameUploads::default(),
+        (
+            &mut crate::render::memory_budget::FrameUploads::default(),
+            false,
+            &mut super::DynPoints::default(),
+        ),
     );
     assert!(!deferred);
     assert!(
@@ -196,25 +200,36 @@ async fn deferred_uploads_keep_parent_stand_in_and_flag_animation() {
         light: Default::default(),
     };
     // Upload parent first, as an earlier low-zoom frame did.
-    assert!(!super::upload_tessellated_layer(
-        &mut pool,
-        &renderer.queue,
-        &mut world.tiles,
-        &style,
-        vec![parent],
-        (&[], paint),
-        &mut crate::render::memory_budget::FrameUploads::default(),
-    ));
+    assert!(
+        !super::upload_tessellated_layer(
+            &mut pool,
+            &renderer.queue,
+            &mut world.tiles,
+            &style,
+            vec![parent],
+            (&[], paint),
+            (
+                &mut crate::render::memory_budget::FrameUploads::default(),
+                false,
+                &mut super::DynPoints::default(),
+            ),
+        )
+        .0
+    );
 
     // Zooming in finishes more children than UPLOADS_PER_FRAME allows in one frame.
-    let deferred = super::upload_tessellated_layer(
+    let (deferred, _) = super::upload_tessellated_layer(
         &mut pool,
         &renderer.queue,
         &mut world.tiles,
         &style,
         children.clone(),
         (&[], paint),
-        &mut crate::render::memory_budget::FrameUploads::default(),
+        (
+            &mut crate::render::memory_budget::FrameUploads::default(),
+            false,
+            &mut super::DynPoints::default(),
+        ),
     );
     assert!(deferred, "remaining children must request another frame");
 
@@ -402,14 +417,18 @@ async fn peripheral_tiles_never_evict_focus_tile_or_thrash_saturated_pool() {
         light: Default::default(),
     };
     for _frame in 0..4 {
-        let deferred = super::upload_tessellated_layer(
+        let (deferred, _) = super::upload_tessellated_layer(
             &mut pool,
             &renderer.queue,
             &mut tiles,
             &style,
             source_tiles.clone(),
             (&[], paint),
-            &mut crate::render::memory_budget::FrameUploads::default(),
+            (
+                &mut crate::render::memory_budget::FrameUploads::default(),
+                false,
+                &mut super::DynPoints::default(),
+            ),
         );
         assert!(
             !deferred,
@@ -429,14 +448,18 @@ async fn peripheral_tiles_never_evict_focus_tile_or_thrash_saturated_pool() {
 
     // Once the camera pans so `source_tiles[2..4]` become the focus, the old tiles are evicted.
     let panned = vec![source_tiles[2], source_tiles[3]];
-    let deferred = super::upload_tessellated_layer(
+    let (deferred, _) = super::upload_tessellated_layer(
         &mut pool,
         &renderer.queue,
         &mut tiles,
         &style,
         panned.clone(),
         (&[], paint),
-        &mut crate::render::memory_budget::FrameUploads::default(),
+        (
+            &mut crate::render::memory_budget::FrameUploads::default(),
+            false,
+            &mut super::DynPoints::default(),
+        ),
     );
     assert!(!deferred);
     assert!(pool.get_loaded_style_layers_at(panned[0]).is_some());
