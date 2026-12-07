@@ -7,8 +7,11 @@
 
 use std::time::Duration;
 
+use thiserror::Error;
+
 use crate::{
     context::MapContext,
+    projection::ProjectionType,
     render::view_state::{ExternalView, ExternalViewError, ViewState},
     tcs::system::SystemResult,
 };
@@ -19,17 +22,39 @@ pub enum ViewSource {
     /// The map's own camera, steered by the gesture handlers and the pose API.
     #[default]
     MapView,
-    /// Matrices supplied by the host, for head tracking or one eye of a stereo pair.
+    /// An eye supplied by the host, for head tracking or one eye of a stereo pair.
     External(ExternalView),
 }
 
+/// Why a frame's view cannot be applied.
+#[derive(Error, Debug, Clone, Copy, PartialEq)]
+pub enum FrameInputError {
+    /// The external view was refused.
+    #[error(transparent)]
+    External(#[from] ExternalViewError),
+}
+
 /// What the host knows about the frame it is about to render.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FrameInput {
     /// Time since the host started; animated properties read it.
     pub timestamp: Duration,
     /// Where the frame's view comes from.
     pub view: ViewSource,
+    /// How far beyond an external eye's frustum tiles are requested, as a factor on its
+    /// tangents: one requests what the frame shows, more keeps tiles ready for where a head
+    /// may turn before they could load. Ignored for the map's own view.
+    pub request_overscan: f64,
+}
+
+impl Default for FrameInput {
+    fn default() -> Self {
+        Self {
+            timestamp: Duration::ZERO,
+            view: ViewSource::MapView,
+            request_overscan: 1.0,
+        }
+    }
 }
 
 impl FrameInput {
@@ -39,38 +64,53 @@ impl FrameInput {
     }
 }
 
-/// Applies the frame input to the view state.
+/// Applies the frame input to the view state, with the style's projection deciding whether
+/// an external eye is placed on the globe or over the flat map.
 ///
-/// A map view keeps what the handlers set and drops any external projection. An external view
-/// that cannot be applied leaves the view state as it was.
+/// A map view keeps what the handlers set and drops any external eye. An external view that
+/// cannot be applied leaves the view state as it was.
 pub fn apply_frame_input(
     input: &FrameInput,
     view_state: &mut ViewState,
-) -> Result<(), ExternalViewError> {
+    projection: &ProjectionType,
+) -> Result<(), FrameInputError> {
     match &input.view {
         ViewSource::MapView => {
             view_state.clear_external_view();
             Ok(())
         }
-        ViewSource::External(external) => view_state.set_external_view(*external),
+        ViewSource::External(external) => {
+            view_state.set_external_view(*external, projection)?;
+            view_state.set_request_overscan(input.request_overscan);
+            Ok(())
+        }
     }
 }
 
 /// Applies the [`FrameInput`] a host wrote; a host that writes none keeps the map view.
 ///
-/// A rejected external view is logged and the frame falls back to the map view, so one bad
-/// pose from a tracker never blanks the screen.
+/// A rejected external view is logged and retains the last valid external view, so a
+/// tracking failure cannot switch projection or start an unrelated tile covering.
 pub fn frame_input_system(
     MapContext {
-        world, view_state, ..
+        world,
+        view_state,
+        style,
+        ..
     }: &mut MapContext,
 ) -> SystemResult {
+    super::eye_covering::snapshot_lod_history(world);
     let Some(input) = world.resources.get::<FrameInput>() else {
         return Ok(());
     };
-    if let Err(error) = apply_frame_input(input, view_state) {
-        tracing::error!(%error, "external view rejected; the frame keeps the map view");
-        view_state.clear_external_view();
+    let projection = style
+        .projection
+        .as_ref()
+        .map_or_else(ProjectionType::default, |specification| {
+            specification.projection_type.clone()
+        });
+    if let Err(error) = apply_frame_input(input, view_state, &projection) {
+        tracing::error!(%error, "host view rejected; preserving the last valid view");
     }
     Ok(())
 }

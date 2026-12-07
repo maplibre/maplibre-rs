@@ -1,6 +1,6 @@
 //! Terrain: elevation tiles from `raster-dem` sources, draped rendering, and elevation queries.
 
-use std::{collections::HashSet, marker::PhantomData, rc::Rc};
+use std::{marker::PhantomData, rc::Rc};
 
 use crate::{
     coords::WorldTileCoords,
@@ -23,14 +23,15 @@ pub mod coverage;
 pub mod dem;
 mod drape_cache;
 mod drape_pass;
-mod drape_targets;
+pub(crate) mod drape_targets;
 mod draw;
 pub mod elevation;
 pub mod interaction;
+mod loaded_dem;
 pub mod mesh;
-mod populate_world_system;
+pub(crate) mod populate_world_system;
 mod queue_system;
-mod request_system;
+pub(crate) mod request_system;
 mod resource_system;
 pub mod resources;
 pub mod rtt;
@@ -46,6 +47,8 @@ pub use drape_targets::is_drapeable;
 pub use draw::draw_terrain;
 pub use elevation::elevation_at_world;
 pub use interaction::{GestureAnchor, TerrainHit};
+use loaded_dem::DemRevision;
+pub use loaded_dem::LoadedDem;
 use populate_world_system::PopulateWorldSystem;
 use request_system::RequestSystem;
 pub use request_system::{dem_ancestor_coords, dem_tile_coords, fetch_dem_apc};
@@ -54,28 +57,6 @@ pub use transferables::{
     DefaultDemTransferables, DefaultLayerDem, DefaultLayerDemMissing, DemMessageTag,
     DemTransferables, LayerDem, LayerDemMissing,
 };
-
-/// A decoded DEM tile together with its neighbour bookkeeping.
-#[derive(Debug)]
-pub struct LoadedDem {
-    /// Decoded samples.
-    pub tile: DemTile,
-    /// Neighbours whose edge samples already replaced this tile's replicated border.
-    pub backfilled: HashSet<WorldTileCoords>,
-    /// Advances whenever the samples change, so the GPU copy can follow.
-    pub revision: u32,
-}
-
-impl LoadedDem {
-    /// Wraps a freshly decoded tile with no neighbours filled in yet.
-    pub fn new(tile: DemTile) -> Self {
-        Self {
-            tile,
-            backfilled: HashSet::new(),
-            revision: 0,
-        }
-    }
-}
 
 /// Elevation data of one `raster-dem` tile as it moves through the pipeline.
 ///

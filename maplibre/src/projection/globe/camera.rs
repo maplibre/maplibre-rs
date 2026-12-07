@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     coords::{LatLon, TileCoords, EXTENT},
-    projection::body::Body,
     projection::{
+        body::Body,
         globe::globe_radius_pixels,
         renderer_data::{compute_globe_clipping_plane, GlobeViewGeometry, ProjectionDataError},
     },
@@ -99,6 +99,12 @@ pub enum GlobeCameraError {
         /// Invalid vertical offset.
         y: f64,
     },
+    /// An external eye sits on or under the surface, where no horizon exists.
+    #[error("the eye is {distance} radii from the globe center, on or below the surface")]
+    EyeBelowSurface {
+        /// Distance of the eye from the globe center in radii.
+        distance: f64,
+    },
     /// The derived projection matrix cannot be inverted.
     #[error("globe view-projection matrix is not invertible")]
     NonInvertibleViewProjection,
@@ -123,8 +129,11 @@ pub struct GlobeCameraState {
     camera_position: Vector3<f64>,
     clipping_plane: Vector4<f64>,
     globe_radius_pixels: f64,
+    camera_to_center_distance: f64,
     near_z: f64,
     far_z: f64,
+    /// Whether the camera is an eye a host placed rather than one derived from map angles.
+    external_eye: bool,
 }
 
 impl GlobeCameraState {
@@ -163,8 +172,10 @@ impl GlobeCameraState {
             camera_position,
             clipping_plane,
             globe_radius_pixels: radius,
+            camera_to_center_distance,
             near_z: NEAR_Z,
             far_z,
+            external_eye: false,
         })
     }
 
@@ -203,6 +214,12 @@ impl GlobeCameraState {
         self.camera_position
     }
 
+    /// Whether the camera is an eye a host placed, whose position and height are its own
+    /// rather than derived from the map center, pitch and distance.
+    pub fn is_external_eye(&self) -> bool {
+        self.external_eye
+    }
+
     /// Returns the geographic center used to orient the globe.
     pub fn center(&self) -> LatLon {
         self.options.center
@@ -230,7 +247,7 @@ impl GlobeCameraState {
 
     /// Returns the camera distance to the map center in screen pixels.
     pub fn camera_to_center_distance(&self) -> f64 {
-        camera_to_center_distance(self.options)
+        self.camera_to_center_distance
     }
 
     /// Returns the normalized horizon plane in unit-globe coordinates.
@@ -500,6 +517,10 @@ fn camera_position(options: GlobeCameraOptions, camera_distance: f64, radius: f6
     position = Matrix3::from_angle_x(Deg(-options.center.latitude)) * position;
     Matrix3::from_angle_y(Rad(options.center.longitude.to_radians())) * position
 }
+
+mod external;
+
+pub use external::ExternalGlobeEye;
 
 #[cfg(test)]
 mod tests;

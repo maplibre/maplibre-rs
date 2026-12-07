@@ -95,7 +95,7 @@ fn samples_the_correct_part_of_a_parent_dem_tile() {
     // The rendered z2 tile (1, 1) is the bottom-right child of the z1 DEM tile (0, 0).
     let index = TerrainCoverageIndex::build([tile(1, 1, 2)], &tiles, &source(1.0));
 
-    // The centre of that child sits at 75% of both parent axes: sample (3, 3) of a 4x4 grid.
+    // The centre of that child sits at 75% of both parent axes: sample coordinates (2.5, 2.5) in the parent grid.
     let sample = index.sample(&tiles, 0.375, 0.375);
 
     assert_eq!(
@@ -103,7 +103,7 @@ fn samples_the_correct_part_of_a_parent_dem_tile() {
         TerrainSample {
             covered: true,
             dem_loaded: true,
-            elevation: 330.0,
+            elevation: 275.0,
         }
     );
 }
@@ -186,4 +186,25 @@ fn an_empty_index_covers_nothing() {
     assert!(index.is_empty());
     assert!(!index.sample(&tiles, 0.5, 0.5).covered);
     assert_eq!(index.tile_elevation_range(tile(0, 0, 0)), None);
+}
+
+#[test]
+fn camera_clearance_samples_fine_cached_terrain_outside_rendered_tiles() {
+    let mut tiles = Tiles::default();
+    load(&mut tiles, tile(0, 0, 0), gradient_tile(100.0));
+    load(&mut tiles, tile(0, 0, 3), gradient_tile(5000.0));
+    let index = TerrainCoverageIndex::build([tile(3, 3, 2)], &tiles, &source(1.0));
+    assert_eq!(index.elevation_at(&tiles, 0.01, 0.01), None);
+    assert!(
+        index
+            .elevation_cached(&tiles, 0.01, 0.01)
+            .expect("cached mountain")
+            >= 5000.0
+    );
+    assert!(
+        index
+            .elevation_cached(&tiles, 0.4, 0.4)
+            .expect("coarse fallback")
+            < 1000.0
+    );
 }

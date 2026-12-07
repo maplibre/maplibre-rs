@@ -2,15 +2,15 @@
 
 use std::collections::HashSet;
 
+use super::{
+    textures::{SymbolTextures, TextureContext},
+    SymbolPipeline,
+};
 use crate::{
     context::MapContext,
-    coords::ViewRegion,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        projection::view_region_for_projection,
         shaders::{SDFShaderFeatureMetadata, ShaderLayerMetadata},
-        tile_view_pattern::DEFAULT_TILE_SIZE,
-        view_state::ViewStatePadding,
         Renderer,
     },
     sdf::{SymbolBufferPool, SymbolLayerData, SymbolLayersDataComponent},
@@ -29,38 +29,39 @@ pub fn upload_system(
         world,
         style,
         view_state,
-        renderer: Renderer { queue, .. },
+        renderer: Renderer { device, queue, .. },
         ..
     }: &mut MapContext,
 ) -> SystemResult {
-    let view_region = view_region_for_projection(
-        style,
-        view_state,
-        world,
-        view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-        ViewStatePadding::Loose,
-    )
-    .map_err(|error| {
-        tracing::error!(%error, "unable to select symbol upload tiles");
-        SystemError::Setup
-    })?;
-
-    let Some(Initialized(symbol_buffer_pool)) = world
-        .resources
-        .query_mut::<&mut Eventually<SymbolBufferPool>>()
+    if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+        return Ok(());
+    }
+    let visible = super::covering::upload_tiles(world);
+    let Some((Initialized(symbol_buffer_pool), textures, Initialized(pipeline))) =
+        world.resources.query_mut::<(
+            &mut Eventually<SymbolBufferPool>,
+            &mut SymbolTextures,
+            &Eventually<SymbolPipeline>,
+        )>()
     else {
         return Err(SystemError::Dependencies);
     };
 
-    let zoom = view_state.zoom().level();
+    textures.retain(&world.tiles);
+    let zoom = view_state.style_zoom().level();
 
-    if let Some(view_region) = &view_region {
+    {
         upload_symbol_layer(
             symbol_buffer_pool,
-            queue,
+            textures,
+            &TextureContext {
+                device,
+                queue,
+                pipeline: &pipeline.combined,
+            },
             &mut world.tiles,
             style,
-            view_region,
+            &visible,
             zoom,
         );
     }
@@ -68,70 +69,94 @@ pub fn upload_system(
     Ok(())
 }
 
-// TODO cleanup, duplicated
 fn upload_symbol_layer(
     symbol_buffer_pool: &mut SymbolBufferPool,
-    queue: &wgpu::Queue,
+    textures: &mut SymbolTextures,
+    gpu: &TextureContext<'_>,
     tiles: &mut Tiles,
     style: &Style,
-    view_region: &ViewRegion,
+    visible: &[crate::coords::WorldTileCoords],
     zoom: f32,
 ) {
-    // Upload all tessellated layers which are in view
-    for coords in view_region.iter() {
-        let Some(vector_layers) = tiles.query_mut::<&SymbolLayersDataComponent>(coords) else {
+    let mut bytes = crate::render::memory_budget::UploadBudget::new(8 << 20);
+    for &coords in visible {
+        crate::vector::content::ensure(tiles, coords);
+        let Some((layers, pending)) = tiles.query_mut::<(
+            &mut SymbolLayersDataComponent,
+            &mut crate::vector::content::LayerReplacements,
+        )>(coords) else {
             continue;
         };
-
-        let loaded_layers: HashSet<String> = symbol_buffer_pool
+        let loaded: HashSet<String> = symbol_buffer_pool
             .get_loaded_style_layers_at(coords)
             .unwrap_or_default()
             .into_iter()
-            .map(str::to_string)
+            .map(str::to_owned)
             .collect();
-
-        for style_layer in &style.layers {
-            let Some(SymbolLayerData {
-                coords,
-                new_buffer: buffer,
-                ..
-            }) = pending_layer_data(&vector_layers.layers, &loaded_layers, style_layer)
-            else {
-                continue;
-            };
-
-            // One opacity entry per vertex, visible until collision detection hides a label;
-            // the features of a layout that does not attribute quads to labels cover no
-            // vertices, so the vertex count is the only reliable size.
-            let feature_metadata =
-                vec![SDFShaderFeatureMetadata { opacity: 1.0 }; buffer.buffer.vertices.len()];
-
-            // FIXME avoid uploading empty indices
-            if buffer.buffer.indices.is_empty() {
-                continue;
+        for style_layer in style
+            .layers
+            .iter()
+            .filter(|layer| layer.is_visible_at(f64::from(zoom)))
+        {
+            if let Some(committed) = layers
+                .layers
+                .iter()
+                .find(|layer| layer.style_layer_id == style_layer.id)
+            {
+                prepare_atlas(textures, gpu, committed, style_layer, zoom);
             }
-
-            // Extract text-size from style (default 16.0 per MapLibre GL JS spec)
-            let text_size = match &style_layer.paint {
-                Some(LayerPaint::Symbol(paint)) => paint
-                    .text_size
-                    .as_ref()
-                    .and_then(|s| s.evaluate_at_zoom(f64::from(zoom)))
-                    .unwrap_or(16.0),
-                _ => 16.0,
+            let replacement = pending
+                .symbols
+                .iter()
+                .position(|layer| layer.style_layer_id == style_layer.id);
+            let upload = replacement
+                .map(|index| &pending.symbols[index])
+                .or_else(|| pending_layer_data(&layers.layers, &loaded, style_layer));
+            let layer = upload.or_else(|| {
+                layers
+                    .layers
+                    .iter()
+                    .find(|layer| layer.style_layer_id == style_layer.id)
+            });
+            let Some(layer) = layer else {
+                continue;
             };
-
-            log::debug!("Allocating geometry at {coords}");
-            symbol_buffer_pool.allocate_layer_geometry(
-                queue,
-                *coords,
-                style_layer.clone(),
-                buffer,
-                // The line width slot carries the text size for the SDF pipeline.
-                ShaderLayerMetadata::new(style_layer.index as f32, text_size, [0.0; 2]),
-                &feature_metadata,
-            );
+            if upload.is_some() {
+                let buffer = &layer.buffer;
+                let size = buffer.buffer.vertices.len()
+                    * (size_of::<crate::render::shaders::ShaderSymbolVertex>()
+                        + size_of::<SDFShaderFeatureMetadata>())
+                    + buffer.buffer.indices.len() * size_of::<u32>();
+                if !bytes.take(size) {
+                    return;
+                }
+                if !upload_geometry(symbol_buffer_pool, gpu, coords, style_layer, buffer) {
+                    continue;
+                }
+            }
+            prepare_atlas(textures, gpu, layer, style_layer, zoom);
+            if let Some(index) = replacement {
+                crate::vector::content::commit_symbols(layers, pending.symbols.remove(index));
+            }
         }
+    }
+}
+
+fn prepare_atlas(
+    textures: &mut SymbolTextures,
+    gpu: &TextureContext<'_>,
+    layer: &SymbolLayerData,
+    style: &StyleLayer,
+    zoom: f32,
+) {
+    if let (Some(LayerPaint::Symbol(paint)), Some(atlas)) = (&style.paint, &layer.atlas) {
+        textures.prepare(
+            gpu,
+            (layer.coords, style.id.clone()),
+            atlas,
+            paint,
+            f64::from(zoom),
+        );
     }
 }
 
@@ -153,3 +178,39 @@ fn pending_layer_data<'a>(
 
 #[cfg(test)]
 mod tests;
+
+fn upload_geometry(
+    symbol_buffer_pool: &mut SymbolBufferPool,
+    gpu: &TextureContext<'_>,
+    coords: crate::coords::WorldTileCoords,
+    style_layer: &StyleLayer,
+    buffer: &crate::vector::tessellation::OverAlignedVertexBuffer<
+        crate::render::shaders::ShaderSymbolVertex,
+        u32,
+    >,
+) -> bool {
+    // Collision placement supplies elevation before a new label can become visible.
+    let feature_metadata = vec![SDFShaderFeatureMetadata::default(); buffer.buffer.vertices.len()];
+
+    if buffer.buffer.indices.is_empty() {
+        symbol_buffer_pool.remove_layer(coords, &style_layer.id);
+        return true;
+    }
+
+    tracing::debug!(%coords, "allocating symbol geometry");
+    if let Err(error) = symbol_buffer_pool.replace_layer_geometry(
+        gpu.queue,
+        coords,
+        style_layer.clone(),
+        buffer,
+        ShaderLayerMetadata::new(style_layer.index as f32, 0.0, [0.0; 2]),
+        &feature_metadata,
+    ) {
+        tracing::error!(%coords, %error, "tile geometry upload failed");
+        return false;
+    }
+    true
+}
+
+#[cfg(all(test, feature = "headless", not(target_arch = "wasm32")))]
+mod retry;

@@ -1,9 +1,15 @@
-use std::{collections::HashSet, marker::PhantomData};
+//! Selects loaded source shapes and owns the tile metadata allocation.
+
+use std::{
+    collections::{HashMap, HashSet},
+    marker::PhantomData,
+};
 
 use crate::{
     coords::{ViewRegion, WorldTileCoords, Zoom, ZoomLevel},
     io::tile_sources::TileKind,
     projection::renderer_data::tile_mercator_coordinates,
+    raster::RasterSourceId,
     render::{
         camera::ViewProjection,
         resource::{BackingBufferDescriptor, Queue},
@@ -14,13 +20,11 @@ use crate::{
 };
 
 /// The tiles of every raster source, as its own covering selected them.
-pub type RasterCoverings = [(String, Vec<WorldTileCoords>)];
+pub type RasterCoverings = [(RasterSourceId, Vec<WorldTileCoords>)];
 
-// FIXME: If network is very slow, this pattern size can
-// increase dramatically.
-// E.g. imagine if a pattern for zoom level 18 is drawn
-// when completely zoomed out.
+/// Default number of metadata entries allocated for a tile view pattern.
 pub const DEFAULT_TILE_VIEW_PATTERN_SIZE: wgpu::BufferAddress = 512;
+/// Maximum descendant depth used when no complete source coverage is loaded.
 pub const CHILDREN_SEARCH_DEPTH: usize = 4;
 /// How many zoom levels down a complete set of finer tiles is preferred over a coarser parent.
 pub const COMPLETE_CHILDREN_SEARCH_DEPTH: usize = 2;
@@ -43,7 +47,7 @@ impl<B> BackingBuffer<B> {
 pub struct TileViewPattern<Q, B> {
     view_tiles: Vec<ViewTile>,
     view_tiles_buffer: BackingBuffer<B>,
-    /// Metadata entries written by the last `upload_pattern`; extra entries follow them.
+    /// Occupied entries, including appended metadata; a view-pattern upload starts a new frame.
     uploaded: u64,
     phantom_q: PhantomData<Q>,
 }
@@ -59,6 +63,7 @@ pub struct TileMetadataOverflow {
 }
 
 impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
+    /// Takes ownership of a metadata buffer whose descriptor capacity is measured in bytes.
     pub fn new(view_tiles_buffer: BackingBufferDescriptor<B>) -> Self {
         Self {
             view_tiles: Vec::with_capacity(64),
@@ -71,16 +76,15 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
         }
     }
 
-    /// Appends metadata entries after this frame's view tiles and returns their buffer ranges.
-    ///
-    /// Drape draws use these entries to place source shapes inside a tile texture instead of on
-    /// the screen; call after [`Self::upload_pattern`] so the view entries stay intact.
-    /// Number of extra metadata entries that still fit behind the uploaded pattern.
+    /// Number of metadata entries still available in this frame.
     pub fn remaining_metadata_capacity(&self) -> usize {
         let capacity = self.view_tiles_buffer.inner_size / size_of::<ShaderTileMetadata>() as u64;
         capacity.saturating_sub(self.uploaded) as usize
     }
 
+    /// Appends entries without changing ranges returned by earlier appends in this frame.
+    /// Call after [`Self::upload_pattern`]; the next pattern upload invalidates these ranges.
+    /// Returns an overflow error without writing or reserving entries if they do not all fit.
     pub fn upload_extra_metadata(
         &mut self,
         queue: &Q,
@@ -104,6 +108,7 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
             offset,
             bytemuck::cast_slice(entries),
         );
+        self.uploaded = requested;
         Ok((0..entries.len() as u64)
             .map(|index| offset + index * STRIDE..offset + (index + 1) * STRIDE)
             .collect())
@@ -125,12 +130,12 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
     ) -> Vec<ViewTile> {
         let mut view_tiles = Vec::with_capacity(self.view_tiles.len());
         let mut vector_parents = HashSet::new();
-        let mut raster_parents = HashSet::new();
-        let raster_sources = sources.of_kind(TileKind::Raster);
-        let covering: Vec<WorldTileCoords> = raster_coverings
-            .iter()
-            .flat_map(|(_, tiles)| tiles.iter().copied())
-            .collect();
+        let mut raster_parents = HashMap::new();
+        let covering: Vec<_> = if raster_coverings.is_empty() {
+            vec![(RasterSourceId::default(), Vec::new())]
+        } else {
+            raster_coverings.to_vec()
+        };
 
         for coords in view_region.iter() {
             if coords.build_quad_key().is_none() {
@@ -143,15 +148,28 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 world,
                 &mut vector_parents,
             );
-            let covered: Vec<WorldTileCoords> = covering_shapes_for(coords, &covering)
-                .into_iter()
-                .filter(|source| raster_sources.has_tile(*source, world))
+            let raster = covering
+                .iter()
+                .map(|(source, covering)| {
+                    let availability = super::SourceTiles {
+                        source,
+                        availability: sources.of_kind(TileKind::Raster),
+                    };
+                    let covered = covering_shapes_for(coords, covering)
+                        .into_iter()
+                        .filter(|tile| availability.has_tile(*tile, world))
+                        .collect();
+                    let shapes = raster_shapes(
+                        &availability,
+                        coords,
+                        covered,
+                        zoom,
+                        world,
+                        raster_parents.entry(source.clone()).or_default(),
+                    );
+                    (source.clone(), shapes)
+                })
                 .collect();
-            let raster = if covered.is_empty() {
-                source_shapes(&raster_sources, coords, zoom, world, &mut raster_parents)
-            } else {
-                shapes_from_tiles(coords, covered, zoom)
-            };
             view_tiles.push(ViewTile {
                 target: coords,
                 vector,
@@ -162,19 +180,25 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
         view_tiles
     }
 
+    /// Replaces the CPU-side view tiles; call [`Self::upload_pattern`] before drawing them.
     pub fn update_pattern(&mut self, mut view_tiles: Vec<ViewTile>) {
         self.view_tiles.clear();
         self.view_tiles.append(&mut view_tiles)
     }
 
+    /// Iterates view tiles in covering order; source shapes may reference shared ancestors.
     pub fn iter(&self) -> impl Iterator<Item = &ViewTile> + '_ {
         self.view_tiles.iter()
     }
 
+    /// Borrows the backing metadata buffer, including space reserved for extra entries.
     pub fn buffer(&self) -> &B {
         &self.view_tiles_buffer.inner
     }
 
+    /// Writes this frame's view metadata and resets the append cursor.
+    /// Shapes exceeding capacity lose their buffer ranges and are skipped for this frame.
+    /// Viewport dimensions and `style_zoom` determine screen-pixel line widths.
     #[tracing::instrument(skip_all)]
     pub fn upload_pattern(
         &mut self,
@@ -182,6 +206,7 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
         view_proj: &ViewProjection,
         viewport_width: f32,
         viewport_height: f32,
+        style_zoom: Zoom,
     ) {
         let capacity = (self.view_tiles_buffer.inner_size
             / std::mem::size_of::<ShaderTileMetadata>() as wgpu::BufferAddress)
@@ -198,14 +223,11 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 return;
             }
             shape.set_buffer_range(buffer.len() as u64);
-            // TODO: Name `ShaderTileMetadata` is unfortunate here, because for raster rendering it actually is a layer
             let transform = view_proj
                 .to_model_view_projection(shape.transform)
                 .downcast()
-                .into(); // TODO: move this calculation to update() fn above
+                .into();
             buffer.push(ShaderTileMetadata {
-                // We are casting here from 64bit to 32bit, because 32bit is more performant and is
-                // better supported.
                 transform,
                 zoom_factor: shape.zoom_factor as f32,
                 viewport_width,
@@ -216,13 +238,17 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                         .into_tile(crate::style::source::TileAddressingScheme::XYZ),
                 )
                 .into(),
+                line_width_scale: 1.0,
+                line_units_per_pixel: 8.0 * style_zoom.scale_to_tile(&shape.coords()) as f32,
                 clip_antimeridian: u32::from(u8::from(shape.coords().z) == 0),
             });
         };
 
         for view_tile in &mut self.view_tiles {
             view_tile.vector.for_each_mut(&mut add_to_buffer);
-            view_tile.raster.for_each_mut(&mut add_to_buffer);
+            for (_, shapes) in &mut view_tile.raster {
+                shapes.for_each_mut(&mut add_to_buffer);
+            }
         }
 
         if skipped > 0 {
@@ -238,6 +264,27 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
     }
 }
 
+fn raster_shapes<T: HasTile>(
+    sources: &T,
+    coords: WorldTileCoords,
+    covered: Vec<WorldTileCoords>,
+    zoom: Zoom,
+    world: &World,
+    used_parents: &mut HashSet<WorldTileCoords>,
+) -> SourceShapes {
+    let covered = super::coverage::disjoint_tiles(coords, covered);
+    let complete = super::coverage::covers_target(coords, &covered)
+        .then(|| covered.clone())
+        .or_else(|| super::coverage::loaded_cover(sources, coords, world));
+    if let Some(tiles) = complete {
+        selected_shapes(coords, tiles, zoom, used_parents)
+    } else if !covered.is_empty() {
+        selected_shapes(coords, covered, zoom, used_parents)
+    } else {
+        source_shapes(sources, coords, zoom, world, used_parents)
+    }
+}
+
 /// The loaded shapes nearest to `coords` in the pyramid: the tile itself, complete children,
 /// a parent, or whatever children exist. A parent already standing in for another view tile
 /// is not drawn twice.
@@ -248,38 +295,27 @@ fn source_shapes<T: HasTile>(
     world: &World,
     used_parents: &mut HashSet<WorldTileCoords>,
 ) -> SourceShapes {
-    if container.has_tile(coords, world) {
-        SourceShapes::SourceEqTarget(TileShape::new(coords, zoom))
-    } else if let Some(children_coords) =
-        container.get_complete_children(coords, world, COMPLETE_CHILDREN_SEARCH_DEPTH)
+    match super::coverage::loaded_cover(container, coords, world)
+        .or_else(|| container.get_available_children(coords, world, CHILDREN_SEARCH_DEPTH))
     {
-        SourceShapes::Children(
-            children_coords
-                .iter()
-                .map(|child_coord| TileShape::new(*child_coord, zoom))
-                .collect(),
-        )
-    } else if let Some(parent_coords) = container.get_available_parent(coords, world) {
-        log::debug!("Could not find data at {coords}. Falling back to {parent_coords}");
-        // Suppose the map only offers zoom levels 0-14. A pattern for z=18 finds no tiles
-        // and looks for parents; many view tiles then share one parent, drawn once.
-        if !used_parents.insert(parent_coords) {
+        Some(tiles) => selected_shapes(coords, tiles, zoom, used_parents),
+        None => SourceShapes::None,
+    }
+}
+
+fn selected_shapes(
+    coords: WorldTileCoords,
+    tiles: Vec<WorldTileCoords>,
+    zoom: Zoom,
+    used_parents: &mut HashSet<WorldTileCoords>,
+) -> SourceShapes {
+    if let [parent] = tiles.as_slice() {
+        // Adjacent view tiles sharing an ancestor must not blend that ancestor repeatedly.
+        if parent.z < coords.z && !used_parents.insert(*parent) {
             return SourceShapes::None;
         }
-        SourceShapes::Parent(TileShape::new(parent_coords, zoom))
-    } else if let Some(children_coords) =
-        container.get_available_children(coords, world, CHILDREN_SEARCH_DEPTH)
-    {
-        log::debug!("Could not find data at {coords}. Falling back children: {children_coords:?}");
-        SourceShapes::Children(
-            children_coords
-                .iter()
-                .map(|child_coord| TileShape::new(*child_coord, zoom))
-                .collect(),
-        )
-    } else {
-        SourceShapes::None
     }
+    shapes_from_tiles(coords, tiles, zoom)
 }
 
 /// Shapes for covering tiles that overlap `coords`: the tile itself, its descendants, or the

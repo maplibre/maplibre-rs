@@ -1,28 +1,20 @@
 //! GPU-facing projection data shared by tile shaders.
 
 use bytemuck_derive::{Pod, Zeroable};
-use cgmath::Matrix4;
+use cgmath::{Matrix4, Point2};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 use crate::{
-    coords::{LatLon, ViewRegion, WorldTileCoords, ZoomLevel, TILE_SIZE},
-    io::tile_sources::{covering_zoom, TileKind},
-    projection::body::Body,
+    coords::{LatLon, TILE_SIZE},
     projection::{
+        body::Body,
         globe::{
             camera::{GlobeCameraError, GlobeCameraOptions, GlobeCameraState},
-            covering::{TileElevationProvider, TileElevationRange},
-            covering_tiles::{
-                covering_tiles, elevation_for_tile_culling, GlobeCoveringError,
-                GlobeCoveringOptions, SourceZoomRange, ZoomRounding,
-            },
+            covering_tiles::GlobeCoveringError,
             lat_lon_to_unit_sphere,
         },
-        mercator::{
-            covering_tiles as mercator_covering_tiles, MercatorCoveringError,
-            MercatorCoveringOptions,
-        },
+        mercator::MercatorCoveringError,
         renderer_data::{
             compose_projection_data, ProjectionDataParams, ProjectionMatrices,
             RendererProjectionData,
@@ -31,17 +23,14 @@ use crate::{
     render::{
         render_phase::ProjectionBinding,
         shaders::{Mat4x4f32, Vec4f32},
-        view_state::{ViewState, ViewStatePadding},
+        view_state::ViewState,
     },
-    style::{source::Source, Style},
-    tcs::world::World,
-    terrain::coverage::{IndexedTileElevation, TerrainCoverageIndex},
+    style::Style,
 };
-
-/// GL JS's feature-height allowance for tiles near the horizon.
-const ASSUMED_MAX_FEATURE_HEIGHT_METERS: f64 = 500.0;
-const MAX_MERCATOR_HORIZON_DEGREES: f64 = 89.25;
-const TILE_CULLING_HORIZON_ONSET_DEGREES: f64 = 15.0;
+mod covering;
+pub use covering::{
+    covering_region, raster_source_regions, view_region_for_projection, CoveringRequest,
+};
 
 /// View-wide globe projection values uploaded as a uniform buffer.
 #[repr(C)]
@@ -58,7 +47,8 @@ pub struct ShaderProjectionData {
     pub center_clip_w: f32,
     /// Radius of the body in metres, which scales elevations onto the unit sphere.
     pub radius_meters: f32,
-    padding: f32,
+    /// Whether viewport symbols use a world-up basis for a tracked external eye.
+    pub external_view: f32,
 }
 
 impl ShaderProjectionData {
@@ -70,7 +60,7 @@ impl ShaderProjectionData {
             transition: data.projection_transition,
             center_clip_w: 1.0,
             radius_meters: Body::EARTH.radius_meters as f32,
-            padding: 0.0,
+            external_view: 0.0,
         }
     }
 }
@@ -83,7 +73,7 @@ impl Default for ShaderProjectionData {
             transition: 0.0,
             center_clip_w: 1.0,
             radius_meters: Body::EARTH.radius_meters as f32,
-            padding: 0.0,
+            external_view: 0.0,
         }
     }
 }
@@ -185,7 +175,7 @@ pub enum ProjectionStateError {
         source: MercatorCoveringError,
     },
     /// Globe camera state could not be constructed.
-    #[error("failed to construct globe camera state")]
+    #[error("failed to construct globe camera state: {source}")]
     GlobeCamera {
         /// Underlying camera error.
         #[source]
@@ -217,6 +207,7 @@ pub fn projection_data_for_view(
     let radius_meters = view_state.body().radius_meters as f32;
     if transition == 0.0 {
         return Ok(ShaderProjectionData {
+            external_view: f32::from(view_state.has_external_view()),
             center_clip_w: mercator_center_w,
             radius_meters,
             ..ShaderProjectionData::default()
@@ -248,248 +239,11 @@ pub fn projection_data_for_view(
         },
     );
     Ok(ShaderProjectionData {
+        external_view: f32::from(view_state.has_external_view()),
         center_clip_w: mercator_center_w + (globe_center_w - mercator_center_w) * transition,
         radius_meters,
         ..ShaderProjectionData::from_renderer_data(data)
     })
-}
-
-/// Which tiles a covering asks for: the nominal level, the fractional zoom the distance rule
-/// starts from, and the rounding and zoom range of the source the tiles come from. The view
-/// and vector sources use the map zoom floored; a raster source adjusts the zoom for its tile
-/// size and rounds, as GL JS gives every source its own tile manager.
-#[derive(Clone, Copy, Debug)]
-pub struct CoveringRequest {
-    /// Level selected where the zoom does not vary per tile.
-    pub level: ZoomLevel,
-    /// Fractional zoom at the view center, already adjusted for the source tile size.
-    pub requested_zoom: f64,
-    /// How a per-tile zoom becomes a level.
-    pub rounding: ZoomRounding,
-    /// Levels the source serves.
-    pub zoom_range: SourceZoomRange,
-}
-
-impl CoveringRequest {
-    /// The request for the view tiles at `level`.
-    pub fn view(level: ZoomLevel, zoom: f64) -> Self {
-        Self {
-            level,
-            requested_zoom: zoom,
-            rounding: ZoomRounding::Floor,
-            zoom_range: SourceZoomRange::default(),
-        }
-    }
-
-    /// The request for a raster source of `tile_size` pixels: 256-pixel tiles sit one level
-    /// below the 512-pixel view tiles, and the level is rounded rather than floored.
-    pub fn raster_source(
-        zoom: f64,
-        tile_size: f64,
-        minzoom: Option<u8>,
-        maxzoom: Option<u8>,
-    ) -> Self {
-        let zoom_range = SourceZoomRange::from_style(minzoom, maxzoom);
-        let level = ZoomLevel::new(covering_zoom(zoom, TileKind::Raster, tile_size));
-        Self {
-            level: zoom_range.cap(level),
-            requested_zoom: zoom + (TILE_SIZE / tile_size).log2(),
-            rounding: ZoomRounding::Round,
-            zoom_range,
-        }
-    }
-}
-
-/// Selects the visible region using the projection declared by the current style.
-pub fn view_region_for_projection(
-    style: &Style,
-    view_state: &ViewState,
-    world: &World,
-    visible_level: ZoomLevel,
-    padding: ViewStatePadding,
-) -> Result<Option<ViewRegion>, ProjectionStateError> {
-    covering_region(
-        style,
-        view_state,
-        world,
-        CoveringRequest::view(visible_level, view_state.zoom().value()),
-        padding,
-    )
-}
-
-/// The tiles each raster source used by a visible layer covers, following that source's tile
-/// size, rounding and zoom range through the same covering as the view.
-pub fn raster_source_regions(
-    style: &Style,
-    view_state: &ViewState,
-    world: &World,
-    padding: ViewStatePadding,
-) -> Result<Vec<(String, Vec<WorldTileCoords>)>, ProjectionStateError> {
-    let zoom = view_state.zoom().value();
-    let mut regions = Vec::new();
-    for (name, source) in &style.sources {
-        // Imagery is read by raster layers, elevation tiles by the DEM-shaded layers.
-        let (tile_size, minzoom, maxzoom, layer_types): (f64, _, _, &[&str]) = match source {
-            Source::Raster(raster) => (
-                raster.tile_size.map_or(TILE_SIZE, f64::from),
-                raster.minzoom,
-                raster.maxzoom,
-                &["raster"],
-            ),
-            Source::RasterDem(dem) => (
-                f64::from(dem.tile_size),
-                dem.minzoom,
-                dem.maxzoom,
-                &["hillshade", "color-relief"],
-            ),
-            _ => continue,
-        };
-        let used = style.layers.iter().any(|layer| {
-            layer_types.contains(&layer.type_.as_str())
-                && layer.source.as_deref() == Some(name)
-                && layer.is_visible_at(zoom)
-        });
-        if !used {
-            continue;
-        }
-        let request = CoveringRequest::raster_source(zoom, tile_size, minzoom, maxzoom);
-        let tiles = covering_region(style, view_state, world, request, padding)?.map_or_else(
-            Vec::new,
-            |region| {
-                region
-                    .iter()
-                    .filter(|coords| coords.build_quad_key().is_some())
-                    .collect()
-            },
-        );
-        regions.push((name.clone(), tiles));
-    }
-    Ok(regions)
-}
-
-/// Selects the tiles of a request under the projection declared by the current style.
-pub fn covering_region(
-    style: &Style,
-    view_state: &ViewState,
-    world: &World,
-    request: CoveringRequest,
-    padding: ViewStatePadding,
-) -> Result<Option<ViewRegion>, ProjectionStateError> {
-    if !request.zoom_range.serves(request.level) {
-        return Ok(None);
-    }
-    let uses_globe = style.projection.as_ref().is_some_and(|specification| {
-        specification
-            .projection_type
-            .uses_globe_rendering(view_state.zoom().value())
-    });
-    if !uses_globe {
-        return mercator_view_region(style, view_state, world, request, padding);
-    }
-    let visible_level = request.level;
-    let camera = globe_camera_for_view(view_state)?;
-    let options = GlobeCoveringOptions {
-        zoom: visible_level,
-        requested_zoom: request.requested_zoom,
-        variable_zoom: u8::from(visible_level) > 4,
-        rounding: request.rounding,
-        zoom_range: request.zoom_range,
-        padding: match padding {
-            ViewStatePadding::Loose => 1,
-            ViewStatePadding::Tight => 0,
-        },
-        max_tiles: 512,
-    };
-    let fallback = TileElevationRange {
-        min_meters: 0.0,
-        max_meters: elevation_for_tile_culling(&camera, view_state.center_elevation()),
-    };
-    let elevation = tile_elevation(style, world, fallback);
-    let tiles = covering_tiles(&camera, options, elevation.as_ref())
-        .map_err(|source| ProjectionStateError::GlobeCovering { source })?;
-    Ok(Some(ViewRegion::from_tiles(tiles, visible_level, 512)))
-}
-
-/// Culling bounds per tile: the loaded DEM's range where terrain has one, else `fallback`,
-/// the range GL JS assumes for tiles without elevation data.
-fn tile_elevation<'a>(
-    style: &Style,
-    world: &'a World,
-    fallback: TileElevationRange,
-) -> Box<dyn TileElevationProvider + 'a> {
-    match world.resources.get::<TerrainCoverageIndex>() {
-        Some(index) if style.terrain.is_some() => {
-            Box::new(IndexedTileElevation { index, fallback })
-        }
-        _ => Box::new(fallback),
-    }
-}
-
-/// Selects Mercator tiles: the ground-plane bounding box for flat views, or frustum culling
-/// with distance-based zoom once terrain is on or the pitch exceeds GL JS's constant-zoom limit.
-fn mercator_view_region(
-    style: &Style,
-    view_state: &ViewState,
-    world: &World,
-    request: CoveringRequest,
-    padding: ViewStatePadding,
-) -> Result<Option<ViewRegion>, ProjectionStateError> {
-    let visible_level = request.level;
-    let pitch_degrees = view_state.camera().get_pitch().0.to_degrees().abs();
-    let fov_degrees = view_state.field_of_view().0.to_degrees();
-    let needs_frustum =
-        style.terrain.is_some() || pitch_degrees > max_constant_zoom_pitch(fov_degrees);
-    if !needs_frustum {
-        return Ok(view_state.create_view_region(visible_level, padding));
-    }
-    let elevation = tile_elevation(
-        style,
-        world,
-        mercator_elevation_range(view_state, pitch_degrees, fov_degrees),
-    );
-    let tiles = mercator_covering_tiles(
-        view_state,
-        MercatorCoveringOptions {
-            zoom: visible_level,
-            requested_zoom: request.requested_zoom,
-            variable_zoom: true,
-            rounding: request.rounding,
-            zoom_range: request.zoom_range,
-            padding: match padding {
-                ViewStatePadding::Loose => 1,
-                ViewStatePadding::Tight => 0,
-            },
-            max_tiles: 512,
-        },
-        elevation.as_ref(),
-    )
-    .map_err(|source| ProjectionStateError::MercatorCovering { source })?;
-    Ok(Some(ViewRegion::from_tiles(tiles, visible_level, 512)))
-}
-
-/// Pitch above which GL JS varies zoom per tile: 78.5 degrees minus half the field of view,
-/// clamped to 60 degrees.
-fn max_constant_zoom_pitch(fov_degrees: f64) -> f64 {
-    (78.5 - fov_degrees / 2.0).clamp(0.0, 60.0)
-}
-
-/// Elevation range of the tile boxes without terrain: the center elevation plus GL JS's
-/// feature-height allowance near the horizon.
-fn mercator_elevation_range(
-    view_state: &ViewState,
-    pitch_degrees: f64,
-    fov_degrees: f64,
-) -> TileElevationRange {
-    let bottom_edge_above_horizontal =
-        MAX_MERCATOR_HORIZON_DEGREES - pitch_degrees - fov_degrees * 0.5;
-    let proximity = ((TILE_CULLING_HORIZON_ONSET_DEGREES - bottom_edge_above_horizontal)
-        / TILE_CULLING_HORIZON_ONSET_DEGREES)
-        .clamp(0.0, 1.0);
-    let elevation = view_state.center_elevation() + proximity * ASSUMED_MAX_FEATURE_HEIGHT_METERS;
-    TileElevationRange {
-        min_meters: elevation.min(0.0),
-        max_meters: elevation.max(0.0),
-    }
 }
 
 /// Constructs the vertical-perspective camera matching the current map view.
@@ -499,19 +253,27 @@ pub fn globe_camera_for_view(
     let world_size = TILE_SIZE * 2.0_f64.powf(view_state.zoom().value());
     let camera_position = view_state.camera().position();
     let center = mercator_world_to_lat_lon(camera_position.x, camera_position.y, world_size);
-    GlobeCameraState::new(GlobeCameraOptions {
+    let external_eye = view_state.external_globe_eye();
+    let options = GlobeCameraOptions {
         width: view_state.width(),
         height: view_state.height(),
-        field_of_view_degrees: view_state.field_of_view().0.to_degrees(),
+        field_of_view_degrees: external_eye.map_or_else(
+            || view_state.field_of_view().0.to_degrees(),
+            |eye| eye.frustum.vertical_field_of_view().0.to_degrees(),
+        ),
         center,
         world_size,
         bearing_degrees: view_state.camera().get_bearing().0.to_degrees(),
         pitch_degrees: view_state.camera().get_pitch().0.to_degrees(),
-        roll_degrees: 0.0,
-        center_offset: view_state.center_offset(),
-
+        roll_degrees: external_eye.map_or(0.0, |_| view_state.camera().get_roll().0.to_degrees()),
+        center_offset: external_eye
+            .map_or_else(|| view_state.center_offset(), |_| Point2::new(0.0, 0.0)),
         body: view_state.body(),
-    })
+    };
+    match external_eye {
+        Some(eye) => GlobeCameraState::from_external_eye(options, eye),
+        None => GlobeCameraState::new(options),
+    }
     .map_err(|source| ProjectionStateError::GlobeCamera { source })
 }
 
@@ -526,3 +288,7 @@ pub(crate) fn mercator_world_to_lat_lon(x: f64, y: f64, world_size: f64) -> LatL
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "projection/coverage/tests.rs"]
+mod coverage_tests;

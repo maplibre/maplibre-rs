@@ -3,16 +3,10 @@ use crate::{
         eventually::{Eventually, Eventually::Initialized},
         projection::ProjectionGpuResources,
         render_phase::{PhaseItem, RenderCommand, RenderCommandResult, TranslucentItem},
-        resource::TrackedRenderPass,
-        tile_view_pattern::WgpuTileViewPattern,
         INDEX_FORMAT,
     },
-    sdf::{
-        resource::{GlyphTexture, SymbolTerrainFallback},
-        SymbolBufferPool, SymbolPipeline,
-    },
+    sdf::{textures::SymbolTextures, SymbolBufferPool, SymbolPipeline},
     tcs::world::World,
-    terrain::resources::TerrainResources,
 };
 
 pub struct SetSymbolPipeline;
@@ -20,24 +14,26 @@ impl<P: PhaseItem> RenderCommand<P> for SetSymbolPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some((
-            Initialized(GlyphTexture { ref bind_group, .. }),
-            Initialized(symbol_pipeline),
-            Initialized(projection_resources),
-        )) = world.resources.query::<(
-            &Eventually<GlyphTexture>,
-            &Eventually<SymbolPipeline>,
-            &Eventually<ProjectionGpuResources>,
-        )>()
+        let Some((Initialized(symbol_pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<SymbolPipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
         else {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_render_pipeline(symbol_pipeline);
+        pass.set_pipeline(&symbol_pipeline.combined);
         pass.set_bind_group(0, projection_resources.bind_group(), &[]);
-        pass.set_bind_group(1, bind_group, &[]);
+        let Some(Initialized(depth)) = world
+            .resources
+            .get::<Eventually<super::depth::SymbolDepth>>()
+        else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_bind_group(2, &depth.binding, &[]);
         RenderCommandResult::Success
     }
 }
@@ -47,12 +43,13 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
     fn render<'w>(
         world: &'w World,
         item: &TranslucentItem,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some((Initialized(symbol_buffer_pool), Initialized(tile_view_pattern))) =
+        let Some((Initialized(symbol_buffer_pool), covering, Initialized(pipeline))) =
             world.resources.query::<(
                 &Eventually<SymbolBufferPool>,
-                &Eventually<WgpuTileViewPattern>,
+                &super::covering::SymbolCovering,
+                &Eventually<SymbolPipeline>,
             )>()
         else {
             return RenderCommandResult::Failure;
@@ -69,20 +66,20 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
             return RenderCommandResult::Failure;
         };
 
-        let source_shape = &item.source_shape;
+        let Some(binding) = world
+            .resources
+            .get::<SymbolTextures>()
+            .and_then(|textures| textures.binding(item.tile.coords, &item.style_layer))
+        else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_bind_group(1, &binding.group, &[]);
 
-        let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
+        let Some(tile_view_pattern_buffer) = item.source_shape.buffer_range() else {
             return RenderCommandResult::Failure;
         };
 
-        // Uses stencil value of requested tile and the shape of the requested tile
-        let reference = source_shape.coords().stencil_reference_value_3d() as u32;
-
-        tracing::trace!(
-            "Drawing layer {:?} at {}",
-            entry.style_layer.source_layer,
-            entry.coords
-        );
+        let reference = item.source_shape.coords().stencil_reference_value_3d() as u32;
 
         let index_range = entry.indices_buffer_range();
 
@@ -103,10 +100,7 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
                 .vertices()
                 .slice(entry.vertices_buffer_range()),
         );
-        pass.set_vertex_buffer(
-            1,
-            tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
-        );
+        pass.set_vertex_buffer(1, covering.buffer.slice(tile_view_pattern_buffer));
         pass.set_vertex_buffer(
             2,
             symbol_buffer_pool
@@ -120,38 +114,24 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
                 .slice(entry.feature_metadata_buffer_range()),
         );
 
-        pass.draw_indexed(entry.indices_range(), 0, 0..1);
+        draw_indices(pass, pipeline, entry.indices_range(), binding.separate_halo);
         RenderCommandResult::Success
     }
 }
 
-/// Binds the terrain tile the symbols stand on at group 2, or the flat stand-in.
-pub struct SetSymbolTerrain;
-impl RenderCommand<TranslucentItem> for SetSymbolTerrain {
-    fn render<'w>(
-        world: &'w World,
-        item: &TranslucentItem,
-        pass: &mut TrackedRenderPass<'w>,
-    ) -> RenderCommandResult {
-        let terrain_draw = world
-            .resources
-            .get::<Eventually<TerrainResources>>()
-            .and_then(|terrain| match terrain {
-                Initialized(terrain) => terrain.draw_for(item.tile.coords),
-                _ => None,
-            });
-        if let Some(draw) = terrain_draw {
-            pass.set_bind_group(2, &draw.bind_group, &[draw.uniform_offset]);
-            return RenderCommandResult::Success;
-        }
-        let Some(Initialized(fallback)) =
-            world.resources.get::<Eventually<SymbolTerrainFallback>>()
-        else {
-            return RenderCommandResult::Failure;
-        };
-        pass.set_bind_group(2, fallback.bind_group(), &[0]);
-        RenderCommandResult::Success
+fn draw_indices<'w>(
+    pass: &mut wgpu::RenderPass<'w>,
+    pipeline: &'w SymbolPipeline,
+    indices: std::ops::Range<u32>,
+    separate_halo: bool,
+) {
+    if separate_halo {
+        // All halos must precede fills so an adjacent glyph cannot cover a finished stroke.
+        pass.set_pipeline(&pipeline.halo);
+        pass.draw_indexed(indices.clone(), 0, 0..1);
+        pass.set_pipeline(&pipeline.fill);
     }
+    pass.draw_indexed(indices, 0, 0..1);
 }
 
-pub type DrawSymbols = (SetSymbolPipeline, SetSymbolTerrain, DrawSymbol);
+pub type DrawSymbols = (SetSymbolPipeline, DrawSymbol);

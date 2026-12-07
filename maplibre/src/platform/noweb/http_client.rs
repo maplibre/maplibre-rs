@@ -1,3 +1,5 @@
+//! Native HTTP source loading with optional disk caching and typed retry classification.
+
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -13,6 +15,8 @@ const USER_AGENT: &str = concat!(
     " (+https://github.com/maplibre/maplibre-rs)"
 );
 
+/// Cloneable HTTP transport that fetches complete bodies and preserves HTTP or network causes.
+/// A configured cache directory enables the HTTP cache middleware; clones share the client.
 #[derive(Clone)]
 pub struct ReqwestHttpClient {
     client: ClientWithMiddleware,
@@ -20,18 +24,27 @@ pub struct ReqwestHttpClient {
 
 impl From<reqwest::Error> for SourceFetchError {
     fn from(err: reqwest::Error) -> Self {
-        SourceFetchError(Box::new(err))
+        if err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() {
+            SourceFetchError::temporary(err)
+        } else {
+            SourceFetchError(Box::new(err))
+        }
     }
 }
 
 impl From<reqwest_middleware::Error> for SourceFetchError {
     fn from(err: reqwest_middleware::Error) -> Self {
-        SourceFetchError(Box::new(err))
+        match err {
+            reqwest_middleware::Error::Reqwest(error) => error.into(),
+            other => SourceFetchError(Box::new(other)),
+        }
     }
 }
 
 impl ReqwestHttpClient {
-    /// cache_path: Under which path should we cache requests.
+    /// Creates a client, optionally storing cacheable responses under `cache_path`.
+    /// `None` disables the disk cache. If client configuration fails, construction logs
+    /// a warning and falls back to Reqwest's default client.
     pub fn new<P>(cache_path: Option<P>) -> Self
     where
         P: Into<PathBuf>,
@@ -69,6 +82,7 @@ impl HttpClient for ReqwestHttpClient {
         if response.status() == StatusCode::NOT_FOUND {
             return Err(SourceFetchError::not_found(url));
         }
+        let status = response.status().as_u16();
         match response.error_for_status() {
             Ok(response) => {
                 if response.status() == StatusCode::NOT_MODIFIED {
@@ -79,7 +93,7 @@ impl HttpClient for ReqwestHttpClient {
 
                 Ok(Vec::from(body.as_ref()))
             }
-            Err(e) => Err(SourceFetchError(Box::new(e))),
+            Err(error) => Err(SourceFetchError::http_response(url, status, error)),
         }
     }
 }

@@ -7,29 +7,38 @@
 //! for the next tile that needs one.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
 };
 
 use crate::{coords::WorldTileCoords, terrain::drape_targets::TargetSpec};
 
 /// Largest number of released textures kept for reuse.
-const MAX_FREE_TEXTURES: usize = 64;
+const MAX_FREE_TEXTURES: usize = 8;
 
-/// Revisions of the sources drawn into drape textures; any change redraws every texture.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct SourceRevisions {
-    /// Advances whenever a raster tile texture is bound.
-    pub raster: u64,
-    /// Advances whenever vector geometry is allocated or evicted.
-    pub vector: u64,
+/// What of a source tile is on the GPU right now, so a drape redraws when its own tile's
+/// content arrives or leaves and not when any other tile's does.
+pub(crate) trait SourceContent {
+    /// Identity of the uploaded style-layer geometry, or `None` when it has no allocation.
+    fn vector_layer_revision(&self, coords: WorldTileCoords, layer_id: &str) -> Option<u64>;
+    /// Revision of the raster binding, or `None` while no texture is uploaded.
+    fn raster_revision(&self, coords: WorldTileCoords, layer: &str) -> Option<u64>;
+    /// Identity of the evaluated uniforms used by a DEM-shaded layer.
+    fn dem_layer_fingerprint(&self, layer: &str) -> Option<u64>;
 }
 
 /// Fingerprint of everything that decides a drape texture's content.
-pub fn fingerprint(spec: &TargetSpec, revisions: SourceRevisions, clear: wgpu::Color) -> u64 {
+pub(crate) fn fingerprint(
+    spec: &TargetSpec,
+    content: &impl SourceContent,
+    clear: wgpu::Color,
+    paint_zoom: f64,
+) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     spec.coords.hash(&mut hasher);
-    revisions.hash(&mut hasher);
+    crate::vector::upload_system::drape_paint_zoom(paint_zoom)
+        .to_bits()
+        .hash(&mut hasher);
     for component in [clear.r, clear.g, clear.b, clear.a] {
         component.to_bits().hash(&mut hasher);
     }
@@ -41,10 +50,18 @@ pub fn fingerprint(spec: &TargetSpec, revisions: SourceRevisions, clear: wgpu::C
             layer.id.hash(&mut hasher);
             layer.index.hash(&mut hasher);
             layer.coords.hash(&mut hasher);
+            content
+                .vector_layer_revision(layer.coords, &layer.id)
+                .hash(&mut hasher);
         }
-        for (id, index, _) in &shape.raster_layers {
+        for (id, index, dem) in &shape.raster_layers {
             id.hash(&mut hasher);
             index.hash(&mut hasher);
+            dem.hash(&mut hasher);
+            content.raster_revision(shape.source, id).hash(&mut hasher);
+            if *dem {
+                content.dem_layer_fingerprint(id).hash(&mut hasher);
+            }
         }
     }
     hasher.finish()
@@ -52,12 +69,34 @@ pub fn fingerprint(spec: &TargetSpec, revisions: SourceRevisions, clear: wgpu::C
 
 struct Entry<T> {
     texture: T,
-    fingerprint: u64,
+    fingerprint: Option<u64>,
+    has_content: bool,
 }
 
-/// Drape textures by view tile, with a free list of released ones.
+impl<T> Entry<T> {
+    fn acquire(&mut self, fingerprint: u64) -> DrapeState {
+        let state = if !self.has_content {
+            DrapeState::New
+        } else if self.fingerprint == Some(fingerprint) {
+            DrapeState::Unchanged
+        } else {
+            DrapeState::Changed
+        };
+        self.fingerprint = Some(fingerprint);
+        self.has_content = true;
+        state
+    }
+}
+
+/// Released textures kept with their content, newest first, so a tile that leaves the view
+/// and returns, as tiles do when the head turns, is not drawn again.
+const PARKED_TEXTURES: usize = 8;
+
+/// Drape textures by view tile, with the textures of tiles that left the view parked with
+/// their content and a free list of blank ones.
 pub struct DrapeCache<T> {
     entries: HashMap<WorldTileCoords, Entry<T>>,
+    parked: VecDeque<(WorldTileCoords, Entry<T>)>,
     free: Vec<T>,
 }
 
@@ -65,41 +104,92 @@ impl<T> Default for DrapeCache<T> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            parked: VecDeque::new(),
             free: Vec::new(),
         }
     }
 }
 
+/// What a tile's texture holds when it is acquired for a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrapeState {
+    /// The content of the same sources; nothing to draw.
+    Unchanged,
+    /// Older content of the tile, to be drawn again.
+    Changed,
+    /// Whatever the texture held before, another tile's content or nothing; to be drawn
+    /// before it shows.
+    New,
+    /// No texture: none is spare and the memory budget allows no new one. The tile draws
+    /// with an ancestor's drape until one frees up.
+    Withheld,
+}
+
 impl<T> DrapeCache<T> {
-    /// Ensures `coords` has a texture and reports whether it must be drawn this frame: a
-    /// tile with an unchanged fingerprint keeps its content.
+    /// Ensures `coords` has a texture and reports what it holds: a tile with an unchanged
+    /// fingerprint keeps its content.
     pub fn acquire(
         &mut self,
         coords: WorldTileCoords,
         fingerprint: u64,
+        may_create: bool,
         create: impl FnOnce() -> T,
-    ) -> bool {
+    ) -> DrapeState {
         match self.entries.get_mut(&coords) {
-            Some(entry) if entry.fingerprint == fingerprint => false,
-            Some(entry) => {
-                entry.fingerprint = fingerprint;
-                true
-            }
+            Some(entry) => entry.acquire(fingerprint),
             None => {
-                let texture = self.free.pop().unwrap_or_else(create);
+                if let Some(index) = self.parked.iter().position(|(parked, _)| *parked == coords) {
+                    if let Some((_, mut entry)) = self.parked.remove(index) {
+                        let state = entry.acquire(fingerprint);
+                        self.entries.insert(coords, entry);
+                        return state;
+                    }
+                }
+                // A spare texture first, then a new one while the budget allows; past the
+                // budget the texture parked longest ago gives up its content, and with none
+                // parked the tile goes without.
+                let texture = match self.free.pop() {
+                    Some(texture) => texture,
+                    None if may_create => create(),
+                    None => match self.parked.pop_back() {
+                        Some((_, entry)) => entry.texture,
+                        None => return DrapeState::Withheld,
+                    },
+                };
                 self.entries.insert(
                     coords,
                     Entry {
                         texture,
-                        fingerprint,
+                        fingerprint: Some(fingerprint),
+                        has_content: true,
                     },
                 );
-                true
+                DrapeState::New
             }
         }
     }
 
-    /// Releases the textures of tiles not in `keep` into the free list.
+    /// Textures held, parked and spare together.
+    pub fn total_textures(&self) -> usize {
+        self.entries.len() + self.parked.len() + self.free.len()
+    }
+
+    /// Drops every parked and spare texture, for a host short of memory.
+    pub fn shed_spares(&mut self) {
+        self.parked.clear();
+        self.free.clear();
+    }
+
+    /// Cancels an acquired draw, preserving whether the texture has valid tile content.
+    pub fn defer(&mut self, coords: WorldTileCoords, state: DrapeState) {
+        if let Some(entry) = self.entries.get_mut(&coords) {
+            entry.fingerprint = None;
+            entry.has_content = state != DrapeState::New;
+        }
+    }
+
+    /// Parks the textures of tiles not in `keep` with their content; the oldest parked ones
+    /// go to the free list, and beyond that are dropped.
     pub fn retain(&mut self, keep: &HashSet<WorldTileCoords>) {
         let dropped: Vec<WorldTileCoords> = self
             .entries
@@ -109,6 +199,11 @@ impl<T> DrapeCache<T> {
             .collect();
         for coords in dropped {
             if let Some(entry) = self.entries.remove(&coords) {
+                self.parked.push_front((coords, entry));
+            }
+        }
+        while self.parked.len() > PARKED_TEXTURES {
+            if let Some((_, entry)) = self.parked.pop_back() {
                 if self.free.len() < MAX_FREE_TEXTURES {
                     self.free.push(entry.texture);
                 }
@@ -118,19 +213,25 @@ impl<T> DrapeCache<T> {
 
     /// Texture of a view tile, if it has one.
     pub fn get(&self, coords: WorldTileCoords) -> Option<&T> {
-        self.entries.get(&coords).map(|entry| &entry.texture)
+        self.entries
+            .get(&coords)
+            .filter(|entry| entry.has_content)
+            .map(|entry| &entry.texture)
     }
 
     /// Number of tiles holding a texture.
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Number of released textures waiting for reuse.
-    #[cfg(test)]
     pub fn free_len(&self) -> usize {
         self.free.len()
+    }
+
+    /// Number of textures parked with the content of tiles that left the view.
+    pub fn parked_len(&self) -> usize {
+        self.parked.len()
     }
 }
 

@@ -17,6 +17,7 @@ use crate::{
 pub fn resource_system(
     MapContext {
         world,
+        style,
         renderer:
             Renderer {
                 device,
@@ -39,25 +40,32 @@ pub fn resource_system(
             format: surface.surface_format(),
         };
 
-        RasterResources::new(
-            Msaa { samples: 1 },
-            device,
-            TilePipeline::new(
-                "raster_pipeline".into(),
-                *settings,
-                shader.describe_vertex(),
-                shader.describe_fragment(),
-                true,
-                false,
-                true,
-                false,
-                surface.is_multisampling_supported(settings.msaa),
-                true,
-                false,
-            )
-            .describe_render_pipeline()
-            .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]),
+        let mut descriptor = TilePipeline::new(
+            "raster_pipeline".into(),
+            *settings,
+            shader.describe_vertex(),
+            shader.describe_fragment(),
+            crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: false,
+                debug_stencil: false,
+                wireframe: false,
+                multisampling: surface.is_multisampling_supported(settings.msaa),
+                textured: true,
+            },
         )
+        .describe_render_pipeline();
+        if let Some(state) = &mut descriptor.depth_stencil {
+            // Tile references occupy the low seven bits, so even root reference zero is consumed.
+            state.stencil.front.pass_op = wgpu::StencilOperation::Invert;
+            state.stencil.back.pass_op = wgpu::StencilOperation::Invert;
+        }
+        let pipeline = descriptor
+            .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
+        RasterResources::new(Msaa { samples: 1 }, device, pipeline)
     });
+    if let Initialized(resources) = raster_resources {
+        resources.update_layer_sources(style);
+    }
     Ok(())
 }

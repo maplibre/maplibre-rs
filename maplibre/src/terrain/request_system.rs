@@ -7,7 +7,12 @@ use crate::{
     coords::WorldTileCoords,
     environment::{Environment, OffscreenKernel},
     io::{
-        apc::{AsyncProcedureCall, AsyncProcedureFuture, Context, Input, ProcedureError},
+        apc::{
+            AsyncProcedureCall, AsyncProcedureFuture, AttemptContext, Context, Input,
+            ProcedureError,
+        },
+        tile_backpressure::request_budget,
+        tile_retry::{self, RequestDisposition, RequestKind, TileRequestOutcome},
         tile_sources::missing_tile_fallback,
     },
     kernel::Kernel,
@@ -25,6 +30,14 @@ use crate::{
         DemTileComponent,
     },
 };
+
+/// The terrain coverage queued for drawing; requests must include these coarsened tiles.
+#[derive(Default)]
+pub(crate) struct DrapeRequests(pub(crate) Vec<WorldTileCoords>);
+
+/// Tiles prepared just outside the displayed covering, after visible requests.
+#[derive(Default)]
+pub(crate) struct DrapePrefetchRequests(pub(crate) Vec<WorldTileCoords>);
 
 /// Zoom levels between a draped tile and the DEM tile it samples, as in GL JS `deltaZoom`.
 const DELTA_ZOOM: u8 = 1;
@@ -112,62 +125,89 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             view_state,
             world,
             view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-            ViewStatePadding::Loose,
-        )
-        .map_err(|error| {
-            tracing::error!(%error, "unable to select DEM request tiles");
-            SystemError::Setup
-        })?
+            ViewStatePadding::Tight,
+        )?
         else {
             return Ok(());
         };
 
         let mut requested = HashSet::new();
-        let wanted: Vec<WorldTileCoords> = view_region
-            .iter()
-            .filter_map(|coords| dem_tile_coords(coords, dem.minzoom, dem.maxzoom))
-            .flat_map(|coords| {
-                [
-                    Some(coords),
-                    dem_ancestor_coords(coords, dem.minzoom),
-                    missing_dem_fallback(&world.tiles, coords, dem.minzoom),
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .collect();
+        let mut budget = request_budget(world);
+        let drapes = world
+            .resources
+            .get::<DrapeRequests>()
+            .map(|requests| requests.0.clone())
+            .unwrap_or_default();
+        let prefetch = world
+            .resources
+            .get::<DrapePrefetchRequests>()
+            .map(|requests| requests.0.clone())
+            .unwrap_or_default();
+        let mut wanted = request_order(
+            view_region.iter().chain(drapes),
+            &world.tiles,
+            dem.minzoom,
+            dem.maxzoom,
+        );
+        wanted.extend(request_order(
+            prefetch.into_iter(),
+            &world.tiles,
+            dem.minzoom,
+            dem.maxzoom,
+        ));
         for coords in wanted {
             if coords.build_quad_key().is_none() || !requested.insert(coords) {
                 continue;
             }
-            if world.tiles.query::<&DemTileComponent>(coords).is_some() {
-                continue;
-            }
-            let Some(mut tile) = world.tiles.spawn_mut(coords) else {
-                continue;
-            };
-            tile.insert(DemTileComponent::Pending);
-            tracing::debug!(%coords, "DEM tile request started");
-
-            if let Err(error) =
-                self.kernel.apc().call(
-                    Input::TileRequest {
-                        coords,
-                        style: style.clone(),
-                    },
-                    fetch_dem_apc::<
-                        E::OffscreenKernelEnvironment,
-                        T,
-                        <E::AsyncProcedureCall as AsyncProcedureCall<
-                            E::OffscreenKernelEnvironment,
-                        >>::Context,
-                    >,
-                )
+            if world.tiles.query::<&DemTileComponent>(coords).is_some()
+                && !tile_retry::due(world, coords, RequestKind::Dem)
             {
-                tracing::error!(%coords, ?error, "unable to schedule DEM tile request");
+                continue;
             }
+            // The rest wait for a later frame, once tiles in flight have landed.
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            self.request(coords, style, world)?;
         }
 
+        Ok(())
+    }
+}
+
+impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
+    fn request(
+        &self,
+        coords: WorldTileCoords,
+        style: &crate::style::Style,
+        world: &mut crate::tcs::world::World,
+    ) -> SystemResult {
+        let exists = world.tiles.query::<&DemTileComponent>(coords).is_some();
+        let attempt = tile_retry::next_attempt(world);
+        let Some(mut tile) = world.tiles.spawn_mut(coords) else {
+            return Err(SystemError::InvalidTile { coords });
+        };
+        self.kernel
+            .apc()
+            .call(
+                Input::TrackedTileRequest {
+                    attempt,
+                    coords,
+                    style: style.clone(),
+                },
+                fetch_dem_apc::<E::OffscreenKernelEnvironment, T, _>,
+            )
+            .map_err(|source| SystemError::TileRequest {
+                kind: "DEM",
+                coords,
+                source,
+            })?;
+        if !exists {
+            tile.insert(DemTileComponent::Pending);
+        }
+        tile_retry::started(world, coords, RequestKind::Dem, attempt);
+        tracing::debug!(%coords, "DEM tile request accepted");
         Ok(())
     }
 }
@@ -179,12 +219,12 @@ pub fn fetch_dem_apc<K: OffscreenKernel, T: DemTransferables, C: Context + Clone
     kernel: K,
 ) -> AsyncProcedureFuture {
     Box::pin(async move {
-        let Input::TileRequest { coords, style } = input else {
-            return Err(ProcedureError::IncompatibleInput);
-        };
+        let (coords, style, attempt) = input.into_tile_request();
+        let context = AttemptContext::new(context, attempt);
         let Some(dem) = dem_source(&style) else {
             return Ok(());
         };
+        let mut retry = false;
         let image = match kernel.source_client().fetch(&coords, &dem.source).await {
             Ok(data) => match image::load_from_memory(&data) {
                 Ok(image) => Some(image.to_rgba8()),
@@ -198,6 +238,7 @@ pub fn fetch_dem_apc<K: OffscreenKernel, T: DemTransferables, C: Context + Clone
                 None
             }
             Err(error) => {
+                retry = error.is_retryable();
                 tracing::error!(
                     %coords,
                     source = %dem.name,
@@ -214,9 +255,52 @@ pub fn fetch_dem_apc<K: OffscreenKernel, T: DemTransferables, C: Context + Clone
             None => context
                 .send_back(T::LayerDemMissing::build_from(coords))
                 .map_err(ProcedureError::Send),
-        }
+        }?;
+        context
+            .send_back(TileRequestOutcome {
+                coords,
+                kind: RequestKind::Dem,
+                attempt,
+                disposition: if retry {
+                    RequestDisposition::Retry
+                } else {
+                    RequestDisposition::Complete
+                },
+            })
+            .map_err(ProcedureError::Send)
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+// Foreground DEMs must not queue behind coarse textures: their resolutions are independent.
+fn request_order(
+    tiles: impl Iterator<Item = WorldTileCoords>,
+    loaded: &Tiles,
+    minzoom: u8,
+    maxzoom: u8,
+) -> Vec<WorldTileCoords> {
+    let mut seen = HashSet::new();
+    let fine: Vec<_> = tiles
+        .filter_map(|coords| dem_tile_coords(coords, minzoom, maxzoom))
+        .filter(|coords| seen.insert(*coords))
+        .collect();
+    let mut result = Vec::new();
+    for coords in &fine {
+        if let Some(parent) = dem_ancestor_coords(*coords, minzoom) {
+            if seen.insert(parent) {
+                result.push(parent);
+            }
+        }
+    }
+    // One coarse tile brackets the local terrain while fine tiles arrive.
+    let remaining = result.split_off(result.len().min(1));
+    result.extend(fine.iter().copied());
+    result.extend(remaining);
+    result.extend(
+        fine.into_iter()
+            .filter_map(|coords| missing_dem_fallback(loaded, coords, minzoom)),
+    );
+    result
+}

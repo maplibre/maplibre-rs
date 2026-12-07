@@ -5,27 +5,31 @@ use thiserror::Error;
 
 use super::{Mat4x4f32, Shader, ShaderTileMetadata};
 use crate::{
-    projection::body::Body,
-    projection::globe::camera::GlobeCameraState,
+    projection::{body::Body, globe::camera::GlobeCameraState},
     render::resource::{FragmentState, VertexBufferLayout, VertexState},
     style::light::{LightError, LightSpecification},
 };
 
+/// Background color, painter index and viewport horizon supplied per draw.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct BackgroundLayerMetadata {
+    /// Encoded-sRGB background color with straight alpha.
     pub color: [f32; 4],
+    /// Style painter-order index carried by the instance layout.
     pub z_index: f32,
     /// Keeps the horizon sixteen-byte aligned.
     pub padding: [f32; 3],
     /// Horizon point in screen pixels with y up, then the unit normal pointing into the sky;
     /// the flat map ends there, as the tiles GL JS draws the background on do.
     pub horizon: [f32; 4],
-    /// Viewport height in pixels.
+    /// Viewport height in X, terrain-enabled flag in Y, then two unused components.
     pub viewport: [f32; 4],
 }
 
+/// Fullscreen background clipped to the flat map's horizon.
 pub struct BackgroundShader {
+    /// Format of the color attachment receiving the background.
     pub format: wgpu::TextureFormat,
 }
 
@@ -127,7 +131,7 @@ pub struct SkyLayerMetadata {
     pub horizon_color: [f32; 4],
     /// Horizon point in screen pixels with y up, then the unit normal pointing into the sky.
     pub horizon: [f32; 4],
-    /// Blend width above the horizon in pixels, the globe transition, the viewport height.
+    /// Blend width in pixels, globe transition, viewport height, and reversed sky depth.
     pub blend: [f32; 4],
 }
 
@@ -287,6 +291,11 @@ fn globe_background_buffers() -> Vec<VertexBufferLayout> {
                     offset: wgpu::VertexFormat::Float32x4.size(),
                     format: wgpu::VertexFormat::Float32,
                     shader_location: 10,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::offset_of!(BackgroundLayerMetadata, viewport) as u64,
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 11,
                 },
             ],
         },

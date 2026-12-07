@@ -1,3 +1,5 @@
+//! Evaluates visible background paint and queues sky and atmosphere draws.
+
 use wgpu::util::DeviceExt;
 
 use crate::{
@@ -25,6 +27,9 @@ pub struct BackgroundBuffers {
 
 use super::render_commands::{DrawAtmosphere, DrawBackground, DrawGlobeBackground, DrawSky};
 
+/// Appends visible background, sky and atmosphere items and uploads their frame metadata.
+/// Returns `Dependencies` if the required phases are absent, or `Setup` if atmosphere
+/// camera or shader metadata cannot be constructed. Existing phase items are not cleared.
 pub fn queue_system(
     MapContext {
         world,
@@ -48,7 +53,7 @@ pub fn queue_system(
     let sky_metadata = style
         .sky
         .as_ref()
-        .filter(|_| projection_transition < 1.0)
+        .filter(|_| projection_transition < 1.0 || view_state.opaque_environment())
         .map(|sky| sky_metadata(sky, view_state, projection_transition));
 
     {
@@ -77,8 +82,13 @@ pub fn queue_system(
                 color: c,
                 z_index,
                 padding: [0.0; 3],
-                horizon: horizon_line(view_state),
-                viewport: [view_state.height() as f32, 0.0, 0.0, 0.0],
+                horizon: view_state.horizon_line().to_shader(),
+                viewport: [
+                    view_state.height() as f32,
+                    f32::from(style.terrain.is_some()),
+                    0.0,
+                    0.0,
+                ],
             });
 
             let draw_function: Box<dyn crate::render::render_phase::Draw<LayerItem>> = if uses_globe
@@ -91,7 +101,6 @@ pub fn queue_system(
                 projection: ProjectionBinding::View,
                 draw_function,
                 index: layer.index,
-                is_line: false,
                 generate_borders: false,
                 style_layer: layer.id.clone(),
                 source_shape: crate::render::tile_view_pattern::TileShape::default(),
@@ -109,7 +118,6 @@ pub fn queue_system(
                 projection: ProjectionBinding::View,
                 draw_function: Box::new(DrawState::<LayerItem, DrawSky>::new()),
                 index: background_index,
-                is_line: false,
                 generate_borders: false,
                 style_layer: "sky".to_string(),
                 source_shape: crate::render::tile_view_pattern::TileShape::default(),
@@ -137,8 +145,13 @@ pub fn queue_system(
                 color: [0.0; 4],
                 z_index: 0.0,
                 padding: [0.0; 3],
-                horizon: horizon_line(view_state),
-                viewport: [view_state.height() as f32, 0.0, 0.0, 0.0],
+                horizon: view_state.horizon_line().to_shader(),
+                viewport: [
+                    view_state.height() as f32,
+                    f32::from(style.terrain.is_some()),
+                    0.0,
+                    0.0,
+                ],
             });
         }
         let buffer = renderer
@@ -164,6 +177,8 @@ pub fn queue_system(
             )
             .into(),
             clip_antimeridian: 1,
+            line_width_scale: 1.0,
+            line_units_per_pixel: 8.0 * view_state.zoom().scale_to_tile(&coords) as f32,
         };
         let tile_metadata_buffer =
             renderer
@@ -229,29 +244,25 @@ fn sky_metadata(
 ) -> crate::render::shaders::SkyLayerMetadata {
     let colors = sky.colors_at(view_state.zoom().value());
     let height = view_state.height();
+    // Zero depth denotes absent content to the host compositor. This distant positive
+    // depth keeps sky coverage valid without visible parallax at the headset near plane.
     crate::render::shaders::SkyLayerMetadata {
         sky_color: colors.sky,
         horizon_color: colors.horizon,
-        horizon: horizon_line(view_state),
+        horizon: view_state.horizon_line().to_shader(),
         blend: [
             (f64::from(colors.sky_horizon_blend) * height / 2.0) as f32,
-            projection_transition,
+            if view_state.opaque_environment() {
+                0.0
+            } else {
+                projection_transition
+            },
             height as f32,
-            0.0,
+            if view_state.has_external_view() {
+                1.0e-8
+            } else {
+                0.0
+            },
         ],
     }
-}
-
-/// The horizon on screen: a point in pixels with y up and the unit normal pointing into the
-/// sky, turned with the roll as GL JS `skyUniformValues` computes them.
-fn horizon_line(view_state: &crate::render::view_state::ViewState) -> [f32; 4] {
-    let roll = view_state.camera().get_roll().0;
-    let (width, height) = (view_state.width(), view_state.height());
-    let horizon = view_state.mercator_horizon();
-    [
-        (width / 2.0 - horizon * roll.sin()) as f32,
-        (height / 2.0 + horizon * roll.cos()) as f32,
-        -roll.sin() as f32,
-        roll.cos() as f32,
-    ]
 }

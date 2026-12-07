@@ -38,6 +38,16 @@ const MAX_CENTER_ITERATIONS: usize = 10;
 /// Distance error in metres below which the center search stops.
 const CENTER_TOLERANCE_METERS: f64 = 1e-12;
 
+/// How many heights ahead an eye's center may lie; beyond that the ground near the horizon
+/// would sling the center and the zoom by kilometres per degree of head pitch, and a glance
+/// up would request tiles at a wildly different zoom.
+const EYE_CENTER_REACH_HEIGHTS: f64 = 5.0;
+/// The reach in metres is kept within these bounds: near the ground the center stays far
+/// enough ahead that the covering reaches the horizon, and from high up it stays near enough
+/// that the center's latitude remains on the map.
+const MIN_EYE_CENTER_REACH_METERS: f64 = 10_000.0;
+const MAX_EYE_CENTER_REACH_METERS: f64 = 50_000.0;
+
 impl ViewState {
     /// Places the camera at `pose`.
     ///
@@ -45,9 +55,36 @@ impl ViewState {
     /// follows the camera's distance to it, so a pose beyond the pitch limit is clamped to it.
     pub fn set_camera_pose(&mut self, pose: CameraPose) {
         let pitch = Rad::from(pose.pitch).0;
-        let bearing = Rad::from(pose.bearing).0;
         let (distance_meters, elevation) =
             distance_to_center_from_altitude(pose.altitude_meters, self.center_elevation(), pitch);
+        self.place_camera(pose, distance_meters, elevation);
+    }
+
+    /// Places a host's eye at `pose`. The center is where the gaze meets the anchor elevation,
+    /// at most `EYE_CENTER_REACH_HEIGHTS` heights ahead; a gaze nearer the horizon than that
+    /// keeps the center at that reach and leaves the center elevation alone, so a head
+    /// turning up to the horizon moves the center smoothly instead of snapping it to a fixed
+    /// distance in the air.
+    pub(super) fn set_eye_pose(&mut self, pose: CameraPose, anchor_elevation: f64) {
+        let pitch = Rad::from(pose.pitch).0;
+        let dz = -pitch.cos();
+        let elevation = anchor_elevation;
+        // Sampled terrain at the gaze center must not feed back into the next frame's
+        // center search: steep slopes can make a stationary eye oscillate between LODs.
+        let above_ground = pose.altitude_meters - anchor_elevation;
+        let reach = (EYE_CENTER_REACH_HEIGHTS * above_ground.abs())
+            .clamp(MIN_EYE_CENTER_REACH_METERS, MAX_EYE_CENTER_REACH_METERS);
+        let distance_meters = if dz * above_ground < 0.0 {
+            (-above_ground / dz).min(reach)
+        } else {
+            reach
+        };
+        self.place_camera(pose, distance_meters, elevation);
+    }
+
+    fn place_camera(&mut self, pose: CameraPose, distance_meters: f64, elevation: f64) {
+        let pitch = Rad::from(pose.pitch).0;
+        let bearing = Rad::from(pose.bearing).0;
         let (dx, dy, _) = camera_direction(pitch, bearing);
         let camera = mercator_from_lat_lon(pose.position);
         let circumference = self.body().circumference_meters();
@@ -69,22 +106,54 @@ impl ViewState {
                 break;
             }
         }
-        let zoom = Zoom::new(
+        let zoom = self.zoom_for_center_distance_units(distance_units);
+        self.set_center_elevation(elevation);
+        self.set_center_and_angles(
+            lat_lon_at_mercator(center),
+            zoom,
+            pose.bearing,
+            pose.pitch,
+            pose.roll,
+        );
+    }
+
+    /// The zoom at which the camera sits `distance_meters` from a center at `center`, the
+    /// definition a pose and an external eye share.
+    pub(super) fn zoom_for_center_distance(&self, distance_meters: f64, center: LatLon) -> Zoom {
+        let meters_per_unit =
+            self.body().circumference_meters() * center.latitude.to_radians().cos();
+        self.zoom_for_center_distance_units(distance_meters / meters_per_unit)
+    }
+
+    /// The zoom at which the camera sits `distance_units` Mercator units from the center.
+    fn zoom_for_center_distance_units(&self, distance_units: f64) -> Zoom {
+        Zoom::new(
             (self.height()
                 / 2.0
                 / (self.field_of_view().0 / 2.0).tan()
                 / distance_units
                 / TILE_SIZE)
                 .log2(),
-        );
+        )
+    }
+
+    /// Moves the map center and the camera angles, leaving the center elevation as it is.
+    pub(super) fn set_center_and_angles(
+        &mut self,
+        center: LatLon,
+        zoom: Zoom,
+        bearing: Deg<f64>,
+        pitch: Deg<f64>,
+        roll: Deg<f64>,
+    ) {
         let world_size = TILE_SIZE * 2f64.powf(zoom.value());
+        let center = mercator_from_lat_lon(center);
         self.update_zoom(zoom);
-        self.set_center_elevation(elevation);
         let camera = self.camera_mut();
         camera.move_to(Point2::new(center.x * world_size, center.y * world_size));
-        camera.set_bearing(pose.bearing);
-        camera.set_pitch(pose.pitch);
-        camera.set_roll(pose.roll);
+        camera.set_bearing(bearing);
+        camera.set_pitch(pitch);
+        camera.set_roll(roll);
     }
 
     /// Where the camera stands and where it looks.

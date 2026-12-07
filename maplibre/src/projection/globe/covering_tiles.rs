@@ -128,12 +128,6 @@ pub(crate) enum Intersection {
     Full,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct StackEntry {
-    pub(crate) tile: TileCoords,
-    pub(crate) fully_visible: bool,
-}
-
 /// Selects canonical tiles intersecting both the camera frustum and visible globe hemisphere.
 ///
 /// `elevation` supplies the elevation range of each tile's culling volume.
@@ -142,54 +136,92 @@ pub fn covering_tiles(
     options: GlobeCoveringOptions,
     elevation: &dyn TileElevationProvider,
 ) -> Result<Vec<WorldTileCoords>, GlobeCoveringError> {
+    covering_tiles_with_history(camera, options, elevation, None)
+}
+
+pub(crate) fn covering_tiles_with_history(
+    camera: &GlobeCameraState,
+    options: GlobeCoveringOptions,
+    elevation: &dyn TileElevationProvider,
+    history: Option<&crate::projection::lod_history::LodHistory>,
+) -> Result<Vec<WorldTileCoords>, GlobeCoveringError> {
     if usize::from(u8::from(options.zoom)) >= MAX_ZOOM {
         return Err(GlobeCoveringError::UnsupportedZoom {
             zoom: u8::from(options.zoom),
         });
     }
-    let mut stack = vec![StackEntry {
-        tile: TileCoords::from((0, 0, ZoomLevel::new(0))),
-        fully_visible: false,
-    }];
-    let mut visible = Vec::new();
+    if options.max_tiles == 0 {
+        return Ok(Vec::new());
+    }
     let lod = lod::LodContext::new(camera, options.requested_zoom);
     let frustum = GlobeFrustum::from_camera(camera);
-
-    while let Some(entry) = stack.pop() {
-        let bounds = globe_tile_bounding_volume(
-            entry.tile,
-            elevation.elevation_range(entry.tile),
-            camera.body(),
-        )
-        .map_err(|source| GlobeCoveringError::TileBounds { source })?;
-        let intersection = if entry.fully_visible {
+    let priority = if camera.is_external_eye() {
+        super::unit_sphere_to_lat_lon(camera.camera_position())
+    } else {
+        camera.center()
+    };
+    let inspect = |tile: WorldTileCoords, fully_visible| -> Result<_, GlobeCoveringError> {
+        let tile = TileCoords::from((tile.x as u32, tile.y as u32, tile.z));
+        let bounds =
+            globe_tile_bounding_volume(tile, elevation.elevation_range(tile), camera.body())
+                .map_err(|source| GlobeCoveringError::TileBounds { source })?;
+        let intersection = if fully_visible {
             Intersection::Full
         } else {
             tile_intersection(&frustum, camera.clipping_plane(), &bounds)
         };
         if intersection == Intersection::None {
-            continue;
+            return Ok(None);
         }
-        let target_zoom = options.zoom_range.cap(if options.variable_zoom {
-            lod.zoom_for_tile(entry.tile, options.rounding)
+        let target = options.zoom_range.cap(if options.variable_zoom {
+            lod.stable_zoom_for_tile(tile, options.rounding, history)
         } else {
             options.zoom
         });
-        if entry.tile.z >= target_zoom {
-            if options.zoom_range.serves(entry.tile.z) {
-                visible.push(WorldTileCoords {
-                    x: entry.tile.x as i32,
-                    y: entry.tile.y as i32,
-                    z: entry.tile.z,
-                });
-            }
-            continue;
-        }
-        push_children(&mut stack, entry.tile, intersection == Intersection::Full);
-    }
-
-    sort_by_center(&mut visible, camera.center(), options.zoom);
+        Ok(Some(crate::projection::tile_covering::Refinement {
+            target,
+            fully_visible: intersection == Intersection::Full,
+        }))
+    };
+    let mut visible = if camera.is_external_eye() {
+        crate::projection::tile_covering::bounded(
+            options.max_tiles,
+            options.zoom_range.min,
+            priority,
+            inspect,
+        )?
+    } else {
+        unbounded_covering(options.zoom_range.min, inspect)?
+    };
+    sort_by_center(&mut visible, priority);
     Ok(add_padding(visible, options.padding, options.max_tiles))
+}
+
+pub(crate) fn unbounded_covering<E>(
+    min_zoom: u8,
+    mut inspect: impl FnMut(
+        WorldTileCoords,
+        bool,
+    ) -> Result<Option<crate::projection::tile_covering::Refinement>, E>,
+) -> Result<Vec<WorldTileCoords>, E> {
+    let mut stack = vec![(WorldTileCoords::from((0, 0, ZoomLevel::new(0))), false)];
+    let mut visible = Vec::new();
+    while let Some((tile, fully_visible)) = stack.pop() {
+        let Some(refinement) = inspect(tile, fully_visible)? else {
+            continue;
+        };
+        if tile.z >= refinement.target {
+            if u8::from(tile.z) >= min_zoom {
+                visible.push(tile);
+            }
+        } else {
+            stack.extend(
+                tile.get_children()
+                    .map(|child| (child, refinement.fully_visible)),
+            );
+        }
+    }
+    Ok(visible)
 }
 
 /// Returns the conservative elevation used to retain features near the frustum horizon.
@@ -239,43 +271,22 @@ fn combine_intersections(left: Intersection, right: Intersection) -> Intersectio
     }
 }
 
-pub(crate) fn push_children(stack: &mut Vec<StackEntry>, tile: TileCoords, fully_visible: bool) {
-    let child_zoom = ZoomLevel::new(u8::from(tile.z).saturating_add(1));
-    for index in 0..4 {
-        stack.push(StackEntry {
-            tile: TileCoords::from((tile.x * 2 + index % 2, tile.y * 2 + index / 2, child_zoom)),
-            fully_visible,
-        });
-    }
-}
-
-pub(crate) fn sort_by_center(
-    tiles: &mut [WorldTileCoords],
-    center: LatLon,
-    nominal_zoom: ZoomLevel,
-) {
+pub(crate) fn sort_by_center(tiles: &mut [WorldTileCoords], center: LatLon) {
     let center_x = center.longitude / 360.0 + 0.5;
     let latitude = center.latitude.to_radians();
     let center_y = (1.0 - latitude.tan().asinh() / std::f64::consts::PI) * 0.5;
     tiles.sort_by(|left, right| {
-        distance_squared(*left, center_x, center_y, nominal_zoom).total_cmp(&distance_squared(
-            *right,
-            center_x,
-            center_y,
-            nominal_zoom,
-        ))
+        distance_squared(*left, center_x, center_y)
+            .total_cmp(&distance_squared(*right, center_x, center_y))
+            .then_with(|| left.cmp(right))
     });
 }
 
-fn distance_squared(
-    tile: WorldTileCoords,
-    center_x: f64,
-    center_y: f64,
-    nominal_zoom: ZoomLevel,
-) -> f64 {
-    let count = 2_f64.powi(i32::from(u8::from(nominal_zoom)));
-    let dx = center_x * count - 0.5 - f64::from(tile.x);
-    let dy = center_y * count - 0.5 - f64::from(tile.y);
+fn distance_squared(tile: WorldTileCoords, center_x: f64, center_y: f64) -> f64 {
+    let count = 2_f64.powi(i32::from(u8::from(tile.z)));
+    let dx = center_x - (f64::from(tile.x) + 0.5) / count;
+    let dx = dx - dx.round();
+    let dy = center_y - (f64::from(tile.y) + 0.5) / count;
     dx * dx + dy * dy
 }
 
@@ -290,8 +301,11 @@ pub(crate) fn add_padding(
     if padding <= 0 {
         return visible.into_iter().take(max_tiles).collect();
     }
-    let mut seen = HashSet::new();
-    let mut padded = Vec::new();
+    let mut padded: Vec<_> = visible.iter().take(max_tiles).copied().collect();
+    let mut seen: HashSet<_> = padded.iter().copied().collect();
+    if padded.len() == max_tiles {
+        return padded;
+    }
     for tile in visible {
         let count = 1_i64 << u8::from(tile.z);
         for delta_x in -padding..=padding {
@@ -319,3 +333,11 @@ pub(crate) fn add_padding(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "covering_tiles/priority/tests.rs"]
+mod priority_tests;
+
+#[cfg(test)]
+#[path = "covering_tiles/budget/tests.rs"]
+mod budget_tests;

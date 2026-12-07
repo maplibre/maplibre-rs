@@ -82,8 +82,8 @@ pub fn subdivide_line_segment(
         .filter(|fraction| *fraction > 0.0 && *fraction < 1.0)
         .map(|fraction| {
             [
-                (start[0] + delta[0] * fraction).round(),
-                (start[1] + delta[1] * fraction).round(),
+                start[0] + delta[0] * fraction,
+                start[1] + delta[1] * fraction,
             ]
         })
         .collect::<Vec<_>>();
@@ -110,7 +110,7 @@ where
     let input = buffer.indices[index_start..].to_vec();
     buffer.indices.truncate(index_start);
     let mut vertices = HashMap::new();
-    for triangle in input.chunks_exact(3) {
+    for triangle in input.as_chunks::<3>().0 {
         let points = triangle_points(&buffer.vertices, triangle)?;
         subdivide_triangle(
             buffer,

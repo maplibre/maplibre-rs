@@ -1,26 +1,32 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     coords::WorldTileCoords,
+    raster::RasterSourceId,
     render::{resource::Texture, settings::Msaa, tile_view_pattern::HasTile},
+    style::Style,
     tcs::world::World,
 };
 
-/// Holds the resources necessary for the raster tiles such as the
-/// * sampler
-/// * texture
-/// * pipeline
-/// * bindgroups
+/// Raster pipeline and sampler with independent bindings for each source and tile.
+/// Raster imagery and DEM shading share storage without sharing source identities.
 pub struct RasterResources {
     sampler: wgpu::Sampler,
     msaa: Msaa,
     pipeline: wgpu::RenderPipeline,
-    bound_textures: HashMap<WorldTileCoords, wgpu::BindGroup>,
+    bound_textures: HashMap<RasterSourceId, HashMap<WorldTileCoords, (wgpu::BindGroup, u64)>>,
+    layer_sources: HashMap<String, RasterSourceId>,
+    /// Sources whose textures carry a border of neighbour samples for slope shading.
+    dem_sources: HashSet<RasterSourceId>,
+    /// For each bordered texture, the sides whose border holds a real neighbour's samples.
+    border_sides: HashMap<RasterSourceId, HashMap<WorldTileCoords, u16>>,
     /// Advances whenever a texture is bound, so cached renders of raster tiles can refresh.
     revision: u64,
 }
 
 impl RasterResources {
+    /// Creates an empty texture registry with linear filtering.
+    /// `msaa` controls textures allocated by `create_texture`, not the supplied pipeline.
     pub fn new(msaa: Msaa, device: &wgpu::Device, pipeline: wgpu::RenderPipeline) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -28,7 +34,7 @@ impl RasterResources {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         Self {
@@ -36,15 +42,20 @@ impl RasterResources {
             msaa,
             pipeline,
             bound_textures: Default::default(),
+            layer_sources: Default::default(),
+            dem_sources: Default::default(),
+            border_sides: Default::default(),
             revision: 0,
         }
     }
 
-    /// Number of texture bindings so far; changes whenever a raster tile becomes drawable.
+    /// Wrapping generation advanced by each binding insertion or replacement; removal leaves it unchanged.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Allocates an uninitialized texture with this registry's sample count.
+    /// Dimensions are texels; invalid format, usage or dimension combinations fail wgpu validation.
     pub fn create_texture(
         &mut self,
         label: wgpu::Label,
@@ -57,50 +68,181 @@ impl RasterResources {
         Texture::new(label, device, format, width, height, self.msaa, usage)
     }
 
-    pub fn get_bound_texture(&self, coords: &WorldTileCoords) -> Option<&wgpu::BindGroup> {
-        self.bound_textures.get(coords)
+    /// Borrows the current texture/sampler binding, or `None` before upload or after eviction.
+    pub fn get_bound_texture(
+        &self,
+        source: &RasterSourceId,
+        coords: &WorldTileCoords,
+    ) -> Option<&wgpu::BindGroup> {
+        self.bound_textures
+            .get(source)?
+            .get(coords)
+            .map(|(binding, _)| binding)
     }
 
-    /// Releases the texture of a tile that left the store. The revision stays put: no drape
-    /// in view drew from it, so nothing needs redrawing.
+    pub(crate) fn texture_revision(&self, layer: &str, coords: WorldTileCoords) -> Option<u64> {
+        self.bound_textures
+            .get(self.layer_sources.get(layer)?)?
+            .get(&coords)
+            .map(|(_, revision)| *revision)
+    }
+
+    /// Drops every source binding at these coordinates without advancing the insertion generation.
     pub fn remove_texture(&mut self, coords: WorldTileCoords) {
-        self.bound_textures.remove(&coords);
+        for textures in self.bound_textures.values_mut() {
+            textures.remove(&coords);
+        }
+        for sides in self.border_sides.values_mut() {
+            sides.remove(&coords);
+        }
     }
 
-    /// Creates a bind group for each fetched raster tile and store it inside a hashmap.
+    /// Inserts or replaces the texture/sampler binding at group one of the raster pipeline.
+    /// The bind group retains the texture view after the supplied wrapper is dropped.
     pub fn bind_texture(
         &mut self,
         device: &wgpu::Device,
+        source: &RasterSourceId,
         coords: &WorldTileCoords,
         texture: Texture,
     ) {
         self.revision = self.revision.wrapping_add(1);
-        self.bound_textures.insert(
-            *coords,
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                layout: &self.pipeline.get_bind_group_layout(1),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&texture.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-                label: None,
-            }),
-        );
+        self.bound_textures
+            .entry(source.clone())
+            .or_default()
+            .insert(
+                *coords,
+                (
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        layout: &self.pipeline.get_bind_group_layout(1),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&texture.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                        ],
+                        label: None,
+                    }),
+                    self.revision,
+                ),
+            );
     }
 
+    /// Drops one source binding while retaining other sources at these coordinates.
+    pub fn remove_source_texture(&mut self, source: &RasterSourceId, coords: WorldTileCoords) {
+        if let Some(textures) = self.bound_textures.get_mut(source) {
+            textures.remove(&coords);
+        }
+        if let Some(sides) = self.border_sides.get_mut(source) {
+            sides.remove(&coords);
+        }
+    }
+
+    pub(crate) fn update_layer_sources(&mut self, style: &Style) {
+        self.layer_sources.clear();
+        self.dem_sources = style
+            .sources
+            .iter()
+            .filter(|(_, source)| matches!(source, crate::style::source::Source::RasterDem(_)))
+            .map(|(name, _)| RasterSourceId::from(name.as_str()))
+            .collect();
+        for group in crate::io::tile_sources::source_layer_groups(
+            style,
+            crate::io::tile_sources::TileKind::Raster,
+        ) {
+            let source = RasterSourceId::new(group.source_name);
+            for layer in group.layers {
+                self.layer_sources.insert(layer.id, source.clone());
+            }
+        }
+    }
+
+    /// Records which sides of a freshly uploaded bordered texture hold a neighbour's samples.
+    pub(crate) fn set_border_sides(
+        &mut self,
+        source: &RasterSourceId,
+        coords: WorldTileCoords,
+        sides: u16,
+    ) {
+        self.border_sides
+            .entry(source.clone())
+            .or_default()
+            .insert(coords, sides);
+    }
+
+    /// Drops the texture of a tile whose data changed, and the neighbour textures that carry
+    /// its old or replicated edge in their border.
+    pub(crate) fn tile_data_changed(&mut self, source: &RasterSourceId, coords: WorldTileCoords) {
+        let reloaded = self.get_bound_texture(source, &coords).is_some();
+        self.remove_source_texture(source, coords);
+        if self.has_border(source) {
+            self.refresh_neighbour_borders(source, coords, reloaded);
+        }
+    }
+
+    /// Drops the bordered textures around a tile whose samples they lack, so they upload again
+    /// with the real edge. A tile that already had a texture is reloading, and its neighbours
+    /// may hold stale samples, so all of them go.
+    pub(crate) fn refresh_neighbour_borders(
+        &mut self,
+        source: &RasterSourceId,
+        coords: WorldTileCoords,
+        reloaded: bool,
+    ) {
+        for (neighbour, (dx, dy)) in crate::terrain::backfill::neighbours(coords) {
+            let toward_tile = crate::raster::dem_border::side_bit(-dx, -dy);
+            let sides = self
+                .border_sides
+                .get(source)
+                .and_then(|sides| sides.get(&neighbour))
+                .copied()
+                .unwrap_or(0);
+            if reloaded || sides & toward_tile == 0 {
+                self.remove_source_texture(source, neighbour);
+            }
+        }
+    }
+
+    /// Whether textures of this source are uploaded with a one-texel border.
+    pub(crate) fn has_border(&self, source: &RasterSourceId) -> bool {
+        self.dem_sources.contains(source)
+    }
+
+    pub(crate) fn layer_source(&self, layer: &str) -> Option<&RasterSourceId> {
+        self.layer_sources.get(layer)
+    }
+
+    pub(crate) fn layer_texture(
+        &self,
+        layer: &str,
+        coords: &WorldTileCoords,
+    ) -> Option<&wgpu::BindGroup> {
+        self.get_bound_texture(self.layer_source(layer)?, coords)
+    }
+
+    /// Borrows the raster pipeline whose group-one layout defines the texture bindings.
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
         &self.pipeline
     }
 }
 
 impl HasTile for RasterResources {
+    fn has_source_tile(
+        &self,
+        source: &RasterSourceId,
+        coords: WorldTileCoords,
+        _world: &World,
+    ) -> bool {
+        self.get_bound_texture(source, &coords).is_some()
+    }
+
     fn has_tile(&self, coords: WorldTileCoords, _world: &World) -> bool {
-        self.bound_textures.contains_key(&coords)
+        self.bound_textures
+            .values()
+            .any(|textures| textures.contains_key(&coords))
     }
 }

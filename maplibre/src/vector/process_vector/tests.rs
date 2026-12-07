@@ -122,7 +122,11 @@ fn tessellated(messages: Vec<Message>) -> Vec<DefaultLayerTessellated> {
     messages
         .into_iter()
         .filter(|message| message.has_tag(DefaultLayerTessellated::message_tag()))
-        .map(|message| *message.into_transferable::<DefaultLayerTessellated>())
+        .map(|message| {
+            *message
+                .into_transferable::<DefaultLayerTessellated>()
+                .expect("matching message payload")
+        })
         .collect()
 }
 
@@ -139,7 +143,11 @@ fn maximum_index_x(bytes: &[u8]) -> f64 {
     let indexed = process(bytes, line_layer(None))
         .into_iter()
         .find(|message| message.has_tag(DefaultLayerIndexed::message_tag()))
-        .map(|message| *message.into_transferable::<DefaultLayerIndexed>())
+        .map(|message| {
+            *message
+                .into_transferable::<DefaultLayerIndexed>()
+                .expect("matching message payload")
+        })
         .expect("index message");
     let TileIndex::Linear { list } = indexed.to_tile_index() else {
         panic!("worker index is linear");
@@ -217,6 +225,7 @@ fn an_unsupported_filter_reports_the_layer_missing_instead_of_guessing() {
         .map(|message| {
             message
                 .into_transferable::<DefaultLayerMissing>()
+                .expect("matching message payload")
                 .layer_name()
                 .to_string()
         })
@@ -301,7 +310,11 @@ fn label_texts(layout: Option<serde_json::Value>) -> Vec<String> {
     process(&labelled_point_tile(), symbol_layer(layout))
         .into_iter()
         .filter(|message| message.has_tag(DefaultSymbolLayerTessellated::message_tag()))
-        .map(|message| *message.into_transferable::<DefaultSymbolLayerTessellated>())
+        .map(|message| {
+            *message
+                .into_transferable::<DefaultSymbolLayerTessellated>()
+                .expect("matching message payload")
+        })
         .flat_map(|layer| layer.features.into_iter().map(|feature| feature.str))
         .collect()
 }
@@ -386,4 +399,36 @@ fn chart_annotation_expressions_read_text_and_numbers() {
             "{text_field}"
         );
     }
+}
+
+#[test]
+fn invalid_tile_retains_coordinates_and_the_protobuf_decoder_cause() {
+    use std::error::Error;
+    fn assert_cause<E: Error + 'static>(error: &dyn Error, expected: E) {
+        let actual = error
+            .source()
+            .expect("decoder cause")
+            .downcast_ref::<E>()
+            .expect("original decoder type");
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    let coords = WorldTileCoords::from((7, 3, 4_u8.into()));
+    let bytes = [255];
+    let error = process_vector_tile(
+        &bytes,
+        VectorTileRequest {
+            coords,
+            layers: Default::default(),
+            projection: ProjectionType::Mercator,
+        },
+        &mut ProcessVectorContext::<DefaultVectorTransferables, _>::new(
+            CollectingContext::default(),
+        ),
+    )
+    .expect_err("invalid protobuf");
+    assert_cause(
+        &error,
+        Tile::decode(bytes.as_slice()).expect_err("decoder rejects bytes"),
+    );
+    assert!(error.to_string().contains(&coords.to_string()));
 }

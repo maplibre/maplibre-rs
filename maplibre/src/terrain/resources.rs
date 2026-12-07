@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
+    sync::Arc,
 };
 
 use bytemuck_derive::{Pod, Zeroable};
@@ -10,18 +11,29 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     coords::WorldTileCoords,
-    render::{resource::Texture, settings::Msaa},
+    render::{
+        resource::{MipmapGenerator, Texture},
+        settings::Msaa,
+    },
     terrain::{
-        dem::DemTile,
         drape_cache::DrapeCache,
         mesh::{create_terrain_mesh, TERRAIN_MESH_SIZE},
     },
 };
 
+mod bindings;
+mod drapes;
+mod elevation_textures;
+
+use elevation_textures::DemTexture;
+
 /// Edge length in pixels of one drape texture; twice the tile size, as GL JS `qualityFactor`.
 pub const DRAPE_SIZE: u32 = 1024;
 /// Byte stride between per-tile uniform blocks, the WebGPU dynamic offset alignment.
-pub const UNIFORM_STRIDE: u64 = 256;
+pub const UNIFORM_STRIDE: u64 = 2560;
+// A block that outgrows its stride would overwrite the next tile's; the stride is a
+// multiple of the 256-byte offset alignment every backend accepts.
+const _: () = assert!(std::mem::size_of::<TerrainTileUniforms>() as u64 <= UNIFORM_STRIDE);
 /// Largest number of terrain tiles drawn in one frame.
 const UNIFORM_CAPACITY: u64 = 1024;
 
@@ -31,8 +43,15 @@ const UNIFORM_CAPACITY: u64 = 1024;
 pub struct TerrainTileUniforms {
     /// GPU view projection times the tile transform.
     pub transform: [[f32; 4]; 4],
+    /// Tile-centred globe projection, with the large translation resolved in f64.
+    pub globe_transform: [[f32; 4]; 4],
+    /// Centre latitude sine/cosine, radians per tile unit, and radius; zero radius disables it.
+    pub globe_origin: [f32; 4],
     /// Maps tile coordinates to unit coordinates of the sampled DEM tile.
     pub dem_matrix: [[f32; 4]; 4],
+    /// Maps the tile's unit coordinates into the drape texture drawn for it, which is an
+    /// ancestor's while the tile's own is not drawn yet.
+    pub drape_matrix: [[f32; 4]; 4],
     /// Mercator offset and scale of the tile for the globe path.
     pub tile_mercator_coords: [f32; 4],
     /// Channel factors and base shift decoding DEM pixels to metres.
@@ -43,16 +62,21 @@ pub struct TerrainTileUniforms {
     pub exaggeration: f32,
     /// Distance in metres the skirt vertices drop below the surface.
     pub skirt_length: f32,
-    /// Keeps the block a multiple of sixteen bytes.
-    pub padding: f32,
+    /// Strength of directional relief lighting, zero for unlit map styles.
+    pub relief_strength: f32,
     /// Premultiplied fog colour.
     pub fog_color: [f32; 4],
     /// Premultiplied horizon colour the fog blends into.
     pub horizon_color: [f32; 4],
-    /// Fog depth range in pixels, then the ground blend and the horizon blend.
+    /// Fog depth range (metres for external eyes, otherwise pixels), then blend thresholds.
     pub fog_range: [f32; 4],
-    /// Fog opacity at the current pitch and whether the map is a globe.
+    /// Fog opacity, globe flag, fallback surface flag, and radial fog flag.
     pub fog_opacity: [f32; 4],
+    /// Background color while a tile has no valid drape texture.
+    pub surface_color: [f32; 4],
+    /// Tile origin relative to the eye in metres, and metres per tile coordinate.
+    pub fog_position: [f32; 4],
+    pub(crate) edge_heights: super::queue_system::edges::EdgeHeights,
 }
 
 /// The fog of a frame, shared by every terrain tile, as GL JS `terrainUniformValues` takes it.
@@ -62,9 +86,9 @@ pub struct TerrainFog {
     pub fog_color: [f32; 4],
     /// Premultiplied horizon colour.
     pub horizon_color: [f32; 4],
-    /// Distances in pixels the fog depth runs between.
+    /// Near fog distance in metres for external eyes, otherwise pixels.
     pub near: f32,
-    /// Far end of the fog depth in pixels.
+    /// Far fog distance in the same units as `near`.
     pub far: f32,
     /// Fog depth at which the ground starts to take the fog colour.
     pub ground_blend: f32,
@@ -80,8 +104,9 @@ pub struct TerrainFog {
 pub struct TerrainDraw {
     /// The terrain tile drawn.
     pub coords: WorldTileCoords,
-    /// Uniform block, DEM texture and drape texture of the tile.
-    pub bind_group: wgpu::BindGroup,
+    /// Uniform block, DEM texture and drape texture of the tile, shared with the cache that
+    /// keeps it for the next frame.
+    pub bind_group: Arc<wgpu::BindGroup>,
     /// Dynamic offset of the tile's uniform block.
     pub uniform_offset: u32,
 }
@@ -98,15 +123,20 @@ pub struct DrapeScratch {
 pub struct TerrainResources {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
+    mipmaps: MipmapGenerator,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
     uniform_buffer: wgpu::Buffer,
-    dem_textures: HashMap<WorldTileCoords, (Texture, u32)>,
+    dem_textures: HashMap<WorldTileCoords, DemTexture>,
     empty_dem: Texture,
     drapes: DrapeCache<Texture>,
     drape_scratch: Option<DrapeScratch>,
     draws: Vec<TerrainDraw>,
+    /// Bind groups by DEM and drape texture, kept across frames: creating one per tile per
+    /// frame is a hundred a frame, and on Metal the memory behind them is returned only
+    /// slowly, so the footprint climbs for as long as the map is looked at.
+    bind_groups: HashMap<(wgpu::Texture, wgpu::Texture), Arc<wgpu::BindGroup>>,
     msaa: Msaa,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -188,9 +218,13 @@ impl TerrainResources {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            // Drapes are seen at grazing angles at the horizon; anisotropy keeps their
+            // detail along the view direction while the mip levels stop the shimmer.
+            anisotropy_clamp: 16,
             ..Default::default()
         });
+        let mipmaps = MipmapGenerator::new(device, color_format);
         // A fresh texture reads as zero, which decodes to sea level with a zero unpack vector.
         let empty_dem = Texture::new(
             Some("empty DEM"),
@@ -204,6 +238,7 @@ impl TerrainResources {
         Self {
             pipeline,
             sampler,
+            mipmaps,
             vertex_buffer,
             index_buffer,
             index_count: mesh.indices.len() as u32,
@@ -213,6 +248,7 @@ impl TerrainResources {
             drapes: DrapeCache::default(),
             drape_scratch: None,
             draws: Vec::new(),
+            bind_groups: HashMap::new(),
             msaa,
             color_format,
             depth_format,
@@ -244,102 +280,17 @@ impl TerrainResources {
         self.msaa
     }
 
-    /// Whether a DEM tile has been uploaded.
-    pub fn has_dem_texture(&self, coords: WorldTileCoords) -> bool {
-        self.dem_textures.contains_key(&coords)
-    }
-
-    /// Revision of the uploaded copy of a DEM tile, if any.
-    pub fn dem_revision(&self, coords: WorldTileCoords) -> Option<u32> {
-        self.dem_textures
-            .get(&coords)
-            .map(|(_, revision)| *revision)
-    }
-
-    /// Uploads the bordered pixels of a decoded DEM tile, reusing its texture across revisions.
-    pub fn upload_dem(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        coords: WorldTileCoords,
-        dem: &DemTile,
-        revision: u32,
-    ) {
-        let reusable = self
+    /// Bytes of drape textures, held and free, and of DEM textures.
+    pub fn texture_bytes(&self) -> (usize, usize) {
+        let (held, free) = self.drape_counts();
+        // Four bytes a texel, and a mip chain adds a third.
+        let drape = (DRAPE_SIZE as usize).pow(2) * 4 * 4 / 3;
+        let dem = self
             .dem_textures
-            .remove(&coords)
-            .map(|(texture, _)| texture)
-            .filter(|texture| texture.size.width == dem.stride());
-        let texture = reusable.unwrap_or_else(|| {
-            Texture::new(
-                Some("DEM tile"),
-                device,
-                wgpu::TextureFormat::Rgba8Unorm,
-                dem.stride(),
-                dem.stride(),
-                Msaa { samples: 1 },
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            )
-        });
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            dem.pixels(),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * dem.stride()),
-                rows_per_image: Some(dem.stride()),
-            },
-            texture.size,
-        );
-        self.dem_textures.insert(coords, (texture, revision));
-    }
-
-    /// Releases the DEM texture of a tile that left the store.
-    pub fn drop_dem(&mut self, coords: WorldTileCoords) {
-        self.dem_textures.remove(&coords);
-    }
-
-    /// DEM texture of a tile, or the flat stand-in while it loads.
-    pub fn dem_texture(&self, coords: Option<WorldTileCoords>) -> &Texture {
-        coords
-            .and_then(|coords| self.dem_textures.get(&coords))
-            .map_or(&self.empty_dem, |(texture, _)| texture)
-    }
-
-    /// Gives a view tile a drape texture and reports whether it must be redrawn this frame.
-    pub fn acquire_drape(
-        &mut self,
-        device: &wgpu::Device,
-        coords: WorldTileCoords,
-        fingerprint: u64,
-    ) -> bool {
-        let format = self.color_format;
-        self.drapes.acquire(coords, fingerprint, || {
-            Texture::new(
-                Some("drape texture"),
-                device,
-                format,
-                DRAPE_SIZE,
-                DRAPE_SIZE,
-                Msaa { samples: 1 },
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            )
-        })
-    }
-
-    /// Releases the drape textures of tiles that left the view for reuse.
-    pub fn retain_drapes(&mut self, keep: &HashSet<WorldTileCoords>) {
-        self.drapes.retain(keep);
-    }
-
-    /// Drape texture of a view tile.
-    pub fn drape_texture(&self, coords: WorldTileCoords) -> Option<&Texture> {
-        self.drapes.get(coords)
+            .values()
+            .map(|dem| (dem.texture.size.width * dem.texture.size.height * 4) as usize)
+            .sum();
+        ((held + free) * drape, dem)
     }
 
     /// Creates the scratch attachments used by every drape pass.
@@ -398,44 +349,21 @@ impl TerrainResources {
         count
     }
 
-    /// Binds the uniform block window, a DEM texture and a drape texture for one tile.
-    pub fn create_bind_group(
-        &self,
-        device: &wgpu::Device,
-        dem: &Texture,
-        drape: &Texture,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain tile"),
-            layout: &self.pipeline.get_bind_group_layout(1),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniform_buffer,
-                        offset: 0,
-                        size: NonZeroU64::new(std::mem::size_of::<TerrainTileUniforms>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dem.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&drape.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
-    }
-
     /// Replaces this frame's terrain draws.
     pub fn set_draws(&mut self, draws: Vec<TerrainDraw>) {
         self.draws = draws;
+        // A bind group keeps its textures alive; only the ones this frame draws with stay.
+        #[allow(
+            clippy::mutable_key_type,
+            reason = "wgpu hashes immutable resource identity, independent of internal synchronization"
+        )]
+        let used: HashSet<wgpu::BindGroup> = self
+            .draws
+            .iter()
+            .map(|draw| draw.bind_group.as_ref().clone())
+            .collect();
+        self.bind_groups
+            .retain(|_, group| used.contains(group.as_ref()));
     }
 
     /// Terrain draws of the current frame.

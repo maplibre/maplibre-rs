@@ -71,12 +71,16 @@ pub fn queue_system(
 
             if let Some(layer_entries) = buffer_pool_index.get_layers(source_shape.coords()) {
                 for layer_entry in layer_entries {
-                    if !layer_entry.style_layer.is_visible_at(zoom) {
+                    if !layer_entry
+                        .style_layer
+                        .is_visible_at(view_state.style_zoom().value())
+                    {
                         continue;
                     }
-                    let is_line = layer_entry.style_layer.type_ == "line";
                     let draw_function: Box<dyn crate::render::render_phase::Draw<LayerItem>> =
                         match layer_entry.style_layer.type_.as_str() {
+                            // The heatmap plugin draws these into a density target instead.
+                            "heatmap" => continue,
                             "line" => Box::new(DrawState::<LayerItem, DrawLineTiles>::new()),
                             "circle" => Box::new(DrawState::<LayerItem, DrawCircleTiles>::new()),
                             _ => Box::new(DrawState::<LayerItem, DrawVectorTiles>::new()),
@@ -86,7 +90,6 @@ pub fn queue_system(
                         projection: ProjectionBinding::View,
                         draw_function,
                         index: layer_entry.style_layer.index,
-                        is_line,
                         generate_borders: false,
                         style_layer: layer_entry.style_layer.id.clone(),
                         tile: Tile {

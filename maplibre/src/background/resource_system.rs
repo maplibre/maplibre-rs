@@ -1,3 +1,5 @@
+//! GPU pipeline initialization for background paint, sky and atmosphere.
+
 use crate::{
     context::MapContext,
     render::{
@@ -8,6 +10,9 @@ use crate::{
     },
 };
 
+/// Initializes missing pipelines using the surface format and supported multisampling.
+/// Returns `Dependencies` unless all pipeline slots and initialized projection resources
+/// are present. Already initialized pipelines are retained.
 pub fn resource_system(
     MapContext {
         world,
@@ -48,13 +53,14 @@ pub fn resource_system(
             *settings,
             shader.describe_vertex(),
             shader.describe_fragment(),
-            true,                                              // depth stencil used
-            false,                                             // update stencil
-            true,  // debug stencil (Always pass stencil)
-            false, // wireframe
-            surface.is_multisampling_supported(settings.msaa), // multisampling
-            false, // raster
-            false, // glyph
+            crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: false,
+                debug_stencil: true,
+                wireframe: false,
+                multisampling: surface.is_multisampling_supported(settings.msaa),
+                textured: false,
+            },
         )
         .describe_render_pipeline()
         .initialize(device);
@@ -71,14 +77,16 @@ pub fn resource_system(
             *settings,
             shader.describe_vertex(),
             shader.describe_fragment(),
-            true,
-            false,
-            true,
-            false,
-            surface.is_multisampling_supported(settings.msaa),
-            false,
-            false,
+            crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: false,
+                debug_stencil: true,
+                wireframe: false,
+                multisampling: surface.is_multisampling_supported(settings.msaa),
+                textured: false,
+            },
         )
+        .with_depth_write()
         .describe_render_pipeline()
         .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
         GlobeBackgroundRenderPipeline(pipeline)
@@ -93,13 +101,14 @@ pub fn resource_system(
             *settings,
             shader.describe_vertex(),
             shader.describe_fragment(),
-            false,
-            false,
-            true,
-            false,
-            surface.is_multisampling_supported(settings.msaa),
-            false,
-            false,
+            crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: false,
+                debug_stencil: true,
+                wireframe: false,
+                multisampling: surface.is_multisampling_supported(settings.msaa),
+                textured: false,
+            },
         )
         .describe_render_pipeline()
         .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
@@ -110,21 +119,22 @@ pub fn resource_system(
         let shader = SkyShader {
             format: surface.surface_format(),
         };
-        // The sky draws in the main pass, so it carries the depth-stencil state of that pass
-        // without testing or writing either.
+        // The host compositor needs depth for the opaque sky as well as terrain.
         let pipeline = TilePipeline::new(
             "sky_pipeline".into(),
             *settings,
             shader.describe_vertex(),
             shader.describe_fragment(),
-            true,
-            false,
-            true,
-            false,
-            surface.is_multisampling_supported(settings.msaa),
-            false,
-            false,
+            crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: false,
+                debug_stencil: true,
+                wireframe: false,
+                multisampling: surface.is_multisampling_supported(settings.msaa),
+                textured: false,
+            },
         )
+        .with_depth_write()
         .describe_render_pipeline()
         .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
         SkyRenderPipeline(pipeline)

@@ -1,5 +1,9 @@
+//! Viewport, camera and elevation state used for projection and tile visibility.
+
+#![deny(missing_docs, deprecated)]
+
 use std::{
-    f64,
+    f64::consts,
     ops::{Deref, DerefMut},
 };
 
@@ -22,19 +26,21 @@ use crate::{
 const VIEW_REGION_PADDING: i32 = 1;
 const MAX_N_TILES: usize = 512;
 /// Pitch beyond which the Mercator plane has no usable horizon.
-const MAX_MERCATOR_HORIZON_ANGLE: Rad<f64> = Rad(89.25 * f64::consts::PI / 180.0);
+const MAX_MERCATOR_HORIZON_ANGLE: Rad<f64> = Rad(89.25 * consts::PI / 180.0);
 /// Keeps some scene below the camera renderable when terrain dips under it.
 const MIN_RENDER_DISTANCE_BELOW_CAMERA_METERS: f64 = 100.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Tile padding around the Mercator view's projected ground bounds.
 pub enum ViewStatePadding {
-    // This is helpful for loading a set of tiles.
+    /// Include one extra row and column on each side for tile prefetching.
     Loose,
-    // This is helpful for rendering a set of tiles.
+    /// Use the projected bounds without extra tile padding.
     Tight,
 }
 
-#[derive(Clone)] // TODO: Remove
+/// Camera, viewport and terrain reference state for one map view.
+#[derive(Clone)]
 pub struct ViewState {
     zoom: ChangeObserver<Zoom>,
     camera: ChangeObserver<Camera>,
@@ -51,11 +57,27 @@ pub struct ViewState {
     center_elevation_frozen: bool,
     /// The body the map is drawn on; its radius turns metres into pixels.
     body: Body,
-    /// Projection supplied by the host with an external view, used in place of the perspective.
-    external_projection: Option<Matrix4<f64>>,
+    /// The eye a host supplied, which replaces the map's perspective and, on the globe, its
+    /// camera.
+    external_eye: Option<ExternalEye>,
+    /// Factor on the external eye's frustum tangents for tile requests.
+    request_overscan: f64,
+    opaque_environment: bool,
 }
 
 impl ViewState {
+    /// Whether an external view replaces its surroundings and needs continuous sky coverage.
+    pub fn opaque_environment(&self) -> bool {
+        self.has_external_view() && self.opaque_environment
+    }
+
+    /// Sets the host's background coverage intent independently of the map projection.
+    pub fn set_opaque_environment(&mut self, opaque: bool) {
+        self.opaque_environment = opaque;
+    }
+
+    /// Creates a view with physical-pixel dimensions and a center in world pixels at `zoom`.
+    /// Initial bearing, roll, padding and terrain elevations are zero; `fovy` is the full angle.
     pub fn new<F: Into<Rad<f64>>, P: Into<Deg<f64>>>(
         window_size: PhysicalSize,
         position: WorldCoords,
@@ -83,8 +105,25 @@ impl ViewState {
             min_elevation: 0.0,
             center_elevation_frozen: false,
             body: Body::default(),
-            external_projection: None,
+            external_eye: None,
+            request_overscan: 1.0,
+            opaque_environment: false,
         }
+    }
+
+    /// Sets how far beyond an external eye's frustum tiles are requested, as a factor on its
+    /// tangents; one requests what the frame shows.
+    pub fn set_request_overscan(&mut self, factor: f64) {
+        self.request_overscan = if factor.is_finite() && factor >= 1.0 {
+            factor
+        } else {
+            1.0
+        };
+    }
+
+    /// How far beyond an external eye's frustum tiles are requested.
+    pub fn request_overscan(&self) -> f64 {
+        self.request_overscan
     }
 
     /// The body the map is drawn on.
@@ -142,30 +181,40 @@ impl ViewState {
     /// Pixels per metre at the map center, so elevation in metres maps onto world pixels.
     pub fn pixels_per_meter(&self) -> f64 {
         let world_size = TILE_SIZE * 2.0_f64.powf(self.zoom.value());
-        let latitude = (f64::consts::PI * (1.0 - 2.0 * self.camera.position().y / world_size))
+        let latitude = (consts::PI * (1.0 - 2.0 * self.camera.position().y / world_size))
             .sinh()
             .atan();
         world_size / (self.body.circumference_meters() * latitude.cos())
     }
+    /// Sets padding in the same pixel units as the stored viewport dimensions.
     pub fn set_edge_insets(&mut self, edge_insets: EdgeInsets) {
         self.edge_insets = edge_insets;
     }
 
+    /// Returns the padding that shifts the viewport's apparent map center.
     pub fn edge_insets(&self) -> &EdgeInsets {
         &self.edge_insets
     }
 
+    /// Viewport width and height in pixels.
+    pub fn viewport_size(&self) -> (f64, f64) {
+        (self.width, self.height)
+    }
+
+    /// Replaces the viewport dimensions with logical pixels without changing the camera or padding.
     pub fn resize(&mut self, size: LogicalSize) {
         self.width = size.width() as f64;
         self.height = size.height() as f64;
     }
 
+    /// Covers the Mercator ground bounds at `visible_level`, with iteration capped at 512 tiles.
+    /// Returns `None` if the projection cannot be inverted or has no usable ground bounds.
     pub fn create_view_region(
         &self,
         visible_level: ZoomLevel,
         padding: ViewStatePadding,
     ) -> Option<ViewRegion> {
-        self.view_region_bounding_box(&self.view_projection().invert())
+        self.view_region_bounding_box(&self.inverted_view_projection().ok()?)
             .map(|bounding_box| {
                 ViewRegion::new(
                     bounding_box,
@@ -185,13 +234,17 @@ impl ViewState {
     pub fn mercator_horizon(&self) -> f64 {
         let pitch = self.camera.get_pitch().0.abs();
         self.camera_to_center_distance()
-            * ((f64::consts::FRAC_PI_2 - pitch).tan() * 0.85)
+            * ((consts::FRAC_PI_2 - pitch).tan() * 0.85)
                 .min((MAX_MERCATOR_HORIZON_ANGLE.0 - pitch).tan())
     }
 
     /// Distances in pixels the fog depth spans: from the camera's distance to sea level, where
-    /// the map center sits, to the far plane, as the GL JS fog matrix takes them.
+    /// the map center sits, to the far plane, as the GL JS fog matrix takes them. An external
+    /// eye's fog is fixed by its height instead.
     pub fn fog_depth_range(&self) -> (f64, f64) {
+        if let Some(range) = self.eye_fog_depth_range() {
+            return range;
+        }
         let distance = self.camera_to_center_distance();
         let limited_pitch = self
             .camera
@@ -203,6 +256,18 @@ impl ViewState {
             .max(distance + self.center_elevation * self.pixels_per_meter() / limited_pitch.cos());
         let (_, far_z) = self.depth_range(self.center_offset());
         (camera_to_sea_level, far_z)
+    }
+
+    /// How much of the fog shows: GL JS fades it in as the horizon comes into view between 60
+    /// and 70 degrees of pitch, while an external eye's wide frame has the horizon in view at
+    /// almost any pitch, so its fog is always on.
+    pub fn fog_opacity(&self) -> f32 {
+        if self.external_eye.is_some() {
+            return 1.0;
+        }
+        crate::style::sky::SkySpecification::fog_blend_opacity(
+            self.camera.get_pitch().0.to_degrees(),
+        )
     }
 
     /// Near and far clip distances in pixels, following GL JS `_calculateNearFarZIfNeeded`.
@@ -227,7 +292,7 @@ impl ViewState {
             camera_to_sea_level
         };
 
-        let ground_angle = f64::consts::FRAC_PI_2 + pitch;
+        let ground_angle = consts::FRAC_PI_2 + pitch;
         // A rolled view reaches further along the screen diagonal than the vertical field of
         // view alone, so the far plane widens the field of view with the roll as GL JS does.
         let roll = self.camera.get_roll().0;
@@ -237,17 +302,17 @@ impl ViewState {
         let fov_above_center = rolled_fov * (0.5 + center_offset.y / self.height);
         let surface_distance = |fov: f64| {
             fov.sin() * lowest_plane
-                / (f64::consts::PI - ground_angle - fov)
-                    .clamp(0.01, f64::consts::PI - 0.01)
+                / (consts::PI - ground_angle - fov)
+                    .clamp(0.01, consts::PI - 0.01)
                     .sin()
         };
         let top_half_surface_distance = surface_distance(fov_above_center);
 
         let horizon = distance
-            * ((f64::consts::FRAC_PI_2 - pitch).tan() * 0.85)
+            * ((consts::FRAC_PI_2 - pitch).tan() * 0.85)
                 .min((MAX_MERCATOR_HORIZON_ANGLE.0 - pitch).tan());
         let horizon_angle = (horizon / distance).atan();
-        let min_fov_center_to_horizon = f64::consts::FRAC_PI_2 - MAX_MERCATOR_HORIZON_ANGLE.0;
+        let min_fov_center_to_horizon = consts::FRAC_PI_2 - MAX_MERCATOR_HORIZON_ANGLE.0;
         let fov_center_to_horizon = if horizon_angle > min_fov_center_to_horizon {
             2.0 * horizon_angle * (0.5 + center_offset.y / (horizon * 2.0))
         } else {
@@ -256,12 +321,12 @@ impl ViewState {
         let top_half_horizon_distance = surface_distance(fov_center_to_horizon);
 
         let top_half = top_half_surface_distance.min(top_half_horizon_distance);
-        let far_z =
-            ((f64::consts::FRAC_PI_2 - limited_pitch).cos() * top_half + lowest_plane) * 1.01;
+        let far_z = ((consts::FRAC_PI_2 - limited_pitch).cos() * top_half + lowest_plane) * 1.01;
         let near_z = self.height / 50.0;
         (near_z, far_z)
     }
 
+    /// Orbit distance in pixels derived from the viewport height and vertical field of view.
     pub fn camera_to_center_distance(&self) -> f64 {
         let height = self.height;
 
@@ -284,12 +349,12 @@ impl ViewState {
         center - Vector2::new(self.width, self.height) / 2.0
     }
 
-    /// This function matches how maplibre-gl-js implements perspective and cameras at the time
-    /// of the mapbox -> maplibre fork: [src/geo/transform.ts#L680](https://github.com/maplibre/maplibre-gl-js/blob/e78ad7944ef768e67416daa4af86b0464bd0f617/src/geo/transform.ts#L680)
+    /// Projects world x/y in pixels and elevation in metres into clip space with depth `[0, w]`.
+    /// CPU unprojection uses this unreversed depth; GPU rendering uses [`Self::gpu_view_projection`].
     #[tracing::instrument(skip_all)]
     pub fn view_projection(&self) -> ViewProjection {
         let camera_matrix = self.camera_matrix();
-        match self.external_projection {
+        match self.external_projection() {
             // The host's projection expects a camera space with y up; the map's camera space
             // has y down and flips the clip space afterwards instead.
             Some(projection) => {
@@ -306,6 +371,9 @@ impl ViewState {
     /// World z is metres above sea level: shift the center elevation to the orbit point, then
     /// scale metres to pixels before the camera transform, as GL JS does.
     fn camera_matrix(&self) -> Matrix4<f64> {
+        if let Some(external) = self.external_camera_matrix() {
+            return external;
+        }
         self.camera.calc_matrix(self.camera_to_center_distance())
             * Matrix4::from_nonuniform_scale(1.0, 1.0, self.pixels_per_meter())
             * Matrix4::from_translation(Vector3::new(0.0, 0.0, -self.center_elevation))
@@ -338,23 +406,6 @@ impl ViewState {
         Vector3::new(eye.x / eye.w, eye.y / eye.w, eye.z / eye.w)
     }
 
-    /// Corners of the view frustum in world space: four on the far plane, then four on the
-    /// near plane, each ordered top-left, top-right, bottom-right, bottom-left on screen.
-    pub fn frustum_corners(&self) -> [Vector3<f64>; 8] {
-        let inverted = self.view_projection().invert();
-        let corners = [
-            (0.0, 0.0),
-            (self.width, 0.0),
-            (self.width, self.height),
-            (0.0, self.height),
-        ];
-        std::array::from_fn(|index| {
-            let (x, y) = corners[index % 4];
-            let depth = if index < 4 { 1.0 } else { 0.0 };
-            self.window_to_world(&Vector3::new(x, y, depth), &inverted)
-        })
-    }
-
     /// Returns the view projection in GPU clip conventions, which adds reversed-Z depth.
     ///
     /// CPU unprojection keeps [`Self::view_projection`], whose far plane sits at depth one.
@@ -362,14 +413,17 @@ impl ViewState {
         ViewProjection(REVERSED_Z * self.view_projection().0)
     }
 
+    /// Returns the continuous zoom that defines the world-pixel scale.
     pub fn zoom(&self) -> Zoom {
         *self.zoom
     }
 
+    /// Whether zoom differs from the stored reference by more than 0.05, or no reference exists.
     pub fn did_zoom_change(&self) -> bool {
         self.zoom.did_change(0.05)
     }
 
+    /// Sets zoom without rescaling the world-pixel center; [`Self::zoom_to`] preserves its location.
     pub fn update_zoom(&mut self, new_zoom: Zoom) {
         *self.zoom = new_zoom;
         tracing::debug!(zoom = new_zoom.value(), "zoom changed");
@@ -386,456 +440,48 @@ impl ViewState {
         self.update_zoom(new_zoom);
     }
 
+    /// Borrows the map's orbit camera, which is retained while an external view is active.
     pub fn camera(&self) -> &Camera {
         self.camera.deref()
     }
 
+    /// Mutably borrows the orbit camera without updating the change-detection reference.
     pub fn camera_mut(&mut self) -> &mut Camera {
         self.camera.deref_mut()
     }
 
+    /// Whether a position component or angle differs by over 0.05 pixels or radians, respectively.
+    /// Returns true before a reference is stored; pitch-limit changes alone are not compared.
     pub fn did_camera_change(&self) -> bool {
         self.camera.did_change(0.05)
     }
 
+    /// Stores the current camera and zoom as references for subsequent change detection.
     pub fn update_references(&mut self) {
         self.camera.update_reference();
         self.zoom.update_reference();
     }
 
-    /// A transform which can be used to transform between clip and window space.
-    /// Adopted from [here](https://docs.microsoft.com/en-us/windows/win32/direct3d9/viewports-and-clipping#viewport-rectangle) (Direct3D).
-    pub(crate) fn clip_to_window_transform(&self) -> Matrix4<f64> {
-        let min_depth = 0.0;
-        let max_depth = 1.0;
-        let x = 0.0;
-        let y = 0.0;
-        let ox = x + self.width / 2.0;
-        let oy = y + self.height / 2.0;
-        let oz = min_depth;
-        let pz = max_depth - min_depth;
-        Matrix4::from_cols(
-            Vector4::new(self.width / 2.0, 0.0, 0.0, 0.0),
-            Vector4::new(0.0, -self.height / 2.0, 0.0, 0.0),
-            Vector4::new(0.0, 0.0, pz, 0.0),
-            Vector4::new(ox, oy, oz, 1.0),
-        )
-    }
-
-    /// Transforms coordinates in clip space to window coordinates.
-    ///
-    /// Adopted from [here](https://docs.microsoft.com/en-us/windows/win32/dxtecharts/the-direct3d-transformation-pipeline) (Direct3D).
-    pub(crate) fn clip_to_window(&self, clip: &Vector4<f64>) -> Vector4<f64> {
-        #[rustfmt::skip]
-        let ndc = Vector4::new(
-            clip.x / clip.w,
-            clip.y / clip.w,
-            clip.z / clip.w,
-            1.0
-        );
-
-        self.clip_to_window_transform() * ndc
-    }
-
-    /// The way how maplibre converts from clip to window space: https://github.com/maplibre/maplibre-native/blob/4add9ead08799577a37c465b8cb1266676b6c41e/src/mbgl/text/collision_index.cpp/#L437-L438
-    pub(crate) fn clip_to_window_maplibre(&self, clip: &Vector4<f64>) -> Vector4<f64> {
-        assert_eq!(clip.z, 0.0);
-        return Vector4::new(
-            ((clip.x / clip.w + 1.) / 2.) * self.width,
-            ((-clip.y / clip.w + 1.) / 2.) * self.height,
-            0.0,
-            1.0,
-        );
-    }
-
-    /// Alternative implementation to `clip_to_window`. Transforms coordinates in clip space to
-    /// window coordinates.
-    ///
-    /// Adopted from [here](https://www.khronos.org/registry/vulkan/specs/1.2-extensions/man/html/VkViewport.html)
-    /// and [here](https://matthewwellings.com/blog/the-new-vulkan-coordinate-system/) (Vulkan).
-    fn clip_to_window_vulkan(&self, clip: &Vector4<f64>) -> Vector3<f64> {
-        #[rustfmt::skip]
-            let ndc = Vector4::new(
-            clip.x / clip.w,
-            clip.y / clip.w,
-            clip.z / clip.w,
-            1.0
-        );
-
-        let min_depth = 0.0;
-        let max_depth = 1.0;
-
-        let x = 0.0;
-        let y = 0.0;
-        let ox = x + self.width / 2.0;
-        let oy = y + self.height / 2.0;
-        let oz = min_depth;
-        let px = self.width;
-        let py = self.height;
-        let pz = max_depth - min_depth;
-        let xd = ndc.x;
-        let yd = ndc.y;
-        let zd = ndc.z;
-        Vector3::new(px / 2.0 * xd + ox, py / 2.0 * yd + oy, pz * zd + oz)
-    }
-
-    /// Order of transformations reversed: https://computergraphics.stackexchange.com/questions/6087/screen-space-coordinates-to-eye-space-conversion/6093
-    /// `w` is lost.
-    ///
-    /// OpenGL explanation: https://www.khronos.org/opengl/wiki/Compute_eye_space_from_window_space#From_window_to_ndc
-    fn window_to_world(
-        &self,
-        window: &Vector3<f64>,
-        inverted_view_proj: &InvertedViewProjection,
-    ) -> Vector3<f64> {
-        #[rustfmt::skip]
-            let fixed_window = Vector4::new(
-            window.x,
-            window.y,
-            window.z,
-            1.0
-        );
-
-        let ndc = self.clip_to_window_transform().invert().unwrap() * fixed_window;
-        let unprojected = inverted_view_proj.project(ndc);
-
-        Vector3::new(
-            unprojected.x / unprojected.w,
-            unprojected.y / unprojected.w,
-            unprojected.z / unprojected.w,
-        )
-    }
-
-    /// Alternative implementation to `window_to_world`
-    ///
-    /// Adopted from [here](https://docs.rs/nalgebra-glm/latest/src/nalgebra_glm/ext/matrix_projection.rs.html#164-181).
-    fn window_to_world_nalgebra(
-        window: &Vector3<f64>,
-        inverted_view_proj: &InvertedViewProjection,
-        width: f64,
-        height: f64,
-    ) -> Vector3<f64> {
-        let pt = Vector4::new(
-            2.0 * (window.x - 0.0) / width - 1.0,
-            2.0 * (height - window.y - 0.0) / height - 1.0,
-            window.z,
-            1.0,
-        );
-        let unprojected = inverted_view_proj.project(pt);
-
-        Vector3::new(
-            unprojected.x / unprojected.w,
-            unprojected.y / unprojected.w,
-            unprojected.z / unprojected.w,
-        )
-    }
-
-    /// Unprojects a window position at a clip depth in `0..=1` into world pixels with metres of
-    /// elevation on `z`.
-    pub fn window_to_world_at_depth(
-        &self,
-        window: &Vector2<f64>,
-        depth: f64,
-        inverted_view_proj: &InvertedViewProjection,
-    ) -> Vector3<f64> {
-        self.window_to_world(&Vector3::new(window.x, window.y, depth), inverted_view_proj)
-    }
-
-    /// Gets the world coordinates for the specified `window` coordinates on the horizontal plane
-    /// `elevation` metres above sea level.
-    pub fn window_to_world_at_elevation(
-        &self,
-        window: &Vector2<f64>,
-        inverted_view_proj: &InvertedViewProjection,
-        elevation: f64,
-    ) -> Option<Vector2<f64>> {
-        let near_world = self.window_to_world_at_depth(window, 0.0, inverted_view_proj);
-        let far_world = self.window_to_world_at_depth(window, 1.0, inverted_view_proj);
-        let dz = far_world.z - near_world.z;
-        if dz.abs() <= f64::EPSILON {
-            return None;
-        }
-        let u = (elevation - near_world.z) / dz;
-        let result = near_world + u * (far_world - near_world);
-        (result.x.is_finite() && result.y.is_finite()).then_some(Vector2::new(result.x, result.y))
-    }
-
-    /// Gets the world coordinates for the specified `window` coordinates on the `z=0` plane.
-    pub fn window_to_world_at_ground(
-        &self,
-        window: &Vector2<f64>,
-        inverted_view_proj: &InvertedViewProjection,
-        bound: bool,
-    ) -> Option<Vector2<f64>> {
-        let near_world =
-            self.window_to_world(&Vector3::new(window.x, window.y, 0.0), inverted_view_proj);
-
-        let far_world =
-            self.window_to_world(&Vector3::new(window.x, window.y, 1.0), inverted_view_proj);
-
-        // for z = 0 in world coordinates
-        // Idea comes from: https://dondi.lmu.build/share/cg/unproject-explained.pdf
-        let u = -near_world.z / (far_world.z - near_world.z);
-        if !bound || (0.0..=1.01).contains(&u) {
-            let result = near_world + u * (far_world - near_world);
-            Some(Vector2::new(result.x, result.y))
-        } else {
-            None
-        }
-    }
-
-    /// Calculates an [`Aabb2`] bounding box which contains at least the visible area on the `z=0`
-    /// plane. One can think of it as being the bounding box of the geometry which forms the
-    /// intersection between the viewing frustum and the `z=0` plane.
-    ///
-    /// This implementation works in the world 3D space. It casts rays from the corners of the
-    /// window to calculate intersections points with the `z=0` plane. Then a bounding box is
-    /// calculated.
-    ///
-    /// *Note:* It is possible that no such bounding box exists. This is the case if the `z=0` plane
-    /// is not in view.
-    pub fn view_region_bounding_box(
-        &self,
-        inverted_view_proj: &InvertedViewProjection,
-    ) -> Option<Aabb2<f64>> {
-        let screen_bounding_box = [
-            Vector2::new(0.0, 0.0),
-            Vector2::new(self.width, 0.0),
-            Vector2::new(self.width, self.height),
-            Vector2::new(0.0, self.height),
-        ]
-        .map(|point| self.window_to_world_at_ground(&point, inverted_view_proj, false));
-
-        let (min, max) = bounds_from_points(
-            screen_bounding_box
-                .into_iter()
-                .flatten()
-                .map(|point| [point.x, point.y]),
-        )?;
-
-        Some(Aabb2::new(Point2::from(min), Point2::from(max)))
-    }
-    /// An alternative implementation for `view_region_bounding_box`.
-    ///
-    /// This implementation works in the NDC space. We are creating a plane in the world 3D space.
-    /// Then we are transforming it to the NDC space. In NDC space it is easy to calculate
-    /// the intersection points between an Aabb3 and a plane. The resulting Aabb2 is returned.
-    pub fn view_region_bounding_box_ndc(&self) -> Option<Aabb2<f64>> {
-        let view_proj = self.view_projection();
-        let a = view_proj.project(Vector4::new(0.0, 0.0, 0.0, 1.0));
-        let b = view_proj.project(Vector4::new(1.0, 0.0, 0.0, 1.0));
-        let c = view_proj.project(Vector4::new(1.0, 1.0, 0.0, 1.0));
-
-        let a_ndc = self.clip_to_window(&a).truncate();
-        let b_ndc = self.clip_to_window(&b).truncate();
-        let c_ndc = self.clip_to_window(&c).truncate();
-        let to_ndc = Vector3::new(1.0 / self.width, 1.0 / self.height, 1.0);
-        let plane: Plane<f64> = Plane::from_points(
-            Point3::from_vec(a_ndc.mul_element_wise(to_ndc)),
-            Point3::from_vec(b_ndc.mul_element_wise(to_ndc)),
-            Point3::from_vec(c_ndc.mul_element_wise(to_ndc)),
-        )?;
-
-        let points = plane.intersection_points_aabb3(&Aabb3::new(
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(1.0, 1.0, 1.0),
-        ));
-
-        let inverted_view_proj = view_proj.invert();
-
-        let from_ndc = Vector3::new(self.width, self.height, 1.0);
-        let vec = points
-            .iter()
-            .map(|point| {
-                self.window_to_world(&point.mul_element_wise(from_ndc), &inverted_view_proj)
-            })
-            .collect::<Vec<_>>();
-
-        let min_x = vec
-            .iter()
-            .map(|point| point.x)
-            .min_by(|a, b| a.partial_cmp(b).unwrap())?;
-        let min_y = vec
-            .iter()
-            .map(|point| point.y)
-            .min_by(|a, b| a.partial_cmp(b).unwrap())?;
-        let max_x = vec
-            .iter()
-            .map(|point| point.x)
-            .max_by(|a, b| a.partial_cmp(b).unwrap())?;
-        let max_y = vec
-            .iter()
-            .map(|point| point.y)
-            .max_by(|a, b| a.partial_cmp(b).unwrap())?;
-        Some(Aabb2::new(
-            Point2::new(min_x, min_y),
-            Point2::new(max_x, max_y),
-        ))
-    }
+    /// Viewport height: physical pixels at construction, logical pixels after [`Self::resize`].
     pub fn height(&self) -> f64 {
         self.height
     }
+    /// Viewport width: physical pixels at construction, logical pixels after [`Self::resize`].
     pub fn width(&self) -> f64 {
         self.width
     }
 }
 
 mod external;
+mod horizon;
 mod pose;
+mod screen;
+mod unprojection;
 
+use external::ExternalEye;
 pub use external::{ExternalAnchor, ExternalView, ExternalViewError};
+pub use horizon::HorizonLine;
 pub use pose::CameraPose;
 
 #[cfg(test)]
-mod tests {
-    use cgmath::{Deg, Matrix4, Vector2, Vector4};
-
-    use crate::{
-        coords::{WorldCoords, Zoom},
-        render::view_state::ViewState,
-        window::PhysicalSize,
-    };
-
-    #[test]
-    fn conform_transformation() {
-        let fov = Deg(60.0);
-        let mut state = ViewState::new(
-            PhysicalSize::new(800, 600).unwrap(),
-            WorldCoords::at_ground(0.0, 0.0),
-            Zoom::new(10.0),
-            Deg(0.0),
-            fov,
-        );
-
-        //state.furthest_distance(state.camera_to_center_distance(), Point2::new(0.0, 0.0));
-
-        let projection = state.view_projection().invert();
-
-        let bottom_left = state
-            .window_to_world_at_ground(&Vector2::new(0.0, 0.0), &projection, true)
-            .unwrap();
-        println!("bottom left on ground {:?}", bottom_left);
-        let top_right = state
-            .window_to_world_at_ground(&Vector2::new(state.width, state.height), &projection, true)
-            .unwrap();
-        println!("top right on ground {:?}", top_right);
-
-        let mut rotated = Matrix4::from_angle_x(Deg(-30.0))
-            * Vector4::new(bottom_left.x, bottom_left.y, 0.0, 0.0);
-
-        println!("bottom left rotated around x axis {:?}", rotated);
-
-        rotated = Matrix4::from_angle_y(Deg(-30.0)) * rotated;
-
-        println!("bottom left rotated around x and y axis {:?}", rotated);
-
-        state.camera.set_pitch(Deg(30.0));
-        //state.camera.set_yaw(Deg(-30.0));
-
-        // TODO: verify far distance plane calculation
-    }
-
-    fn state_at(zoom: f64, pitch: Deg<f64>) -> ViewState {
-        ViewState::new(
-            PhysicalSize::new(800, 600).unwrap(),
-            WorldCoords::at_ground(256.0 * 2.0_f64.powf(zoom), 256.0 * 2.0_f64.powf(zoom)),
-            Zoom::new(zoom),
-            pitch,
-            Deg(36.87),
-        )
-    }
-
-    #[test]
-    fn pixels_per_meter_follows_world_size_at_the_equator() {
-        let state = state_at(0.0, Deg(0.0));
-        let expected = 512.0 / (2.0 * std::f64::consts::PI * 6_371_008.8);
-
-        assert!((state.pixels_per_meter() - expected).abs() < 1e-12);
-        assert!((state_at(3.0, Deg(0.0)).pixels_per_meter() - expected * 8.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn center_elevation_keeps_the_elevated_center_on_screen_center() {
-        let mut state = state_at(12.0, Deg(45.0));
-        state.set_center_elevation(570.0);
-        let center = state.camera.position();
-
-        let clip = state
-            .view_projection()
-            .project(Vector4::new(center.x, center.y, 570.0, 1.0));
-        let window = state.clip_to_window(&clip);
-
-        assert!((window.x - 400.0).abs() < 1e-6);
-        assert!((window.y - 300.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_bearing_of_ninety_degrees_puts_east_at_the_top_of_the_screen() {
-        let mut state = state_at(2.0, Deg(0.0));
-        state.camera_mut().set_bearing(Deg(90.0));
-        let center = state.camera().position();
-
-        let clip =
-            state
-                .view_projection()
-                .project(Vector4::new(center.x + 100.0, center.y, 0.0, 1.0));
-        let window = state.clip_to_window(&clip);
-
-        assert!(
-            (window.x - 400.0).abs() < 1e-6,
-            "east stays centred: {window:?}"
-        );
-        assert!(window.y < 300.0, "east is above the centre: {window:?}");
-    }
-
-    #[test]
-    fn far_plane_stays_finite_at_high_pitch() {
-        let mut state = state_at(12.0, Deg(0.0));
-        state.set_max_pitch(Deg(85.0));
-        state.camera_mut().set_pitch(Deg(85.0));
-        let (near, far) = state.depth_range(cgmath::Point2::new(0.0, 0.0));
-
-        assert!(near > 0.0);
-        assert!(far.is_finite());
-        assert!(far > state.camera_to_center_distance());
-        assert!((state.camera.get_pitch().0 - 85.0_f64.to_radians()).abs() < 1e-9);
-    }
-
-    #[test]
-    fn far_plane_matches_the_camera_distance_when_flat() {
-        let state = state_at(5.0, Deg(0.0));
-        let (_, far) = state.depth_range(cgmath::Point2::new(0.0, 0.0));
-
-        assert!((far - state.camera_to_center_distance() * 1.01).abs() < 1e-6);
-    }
-
-    #[test]
-    fn max_pitch_clamps_pitch_changes() {
-        let mut state = state_at(5.0, Deg(70.0));
-        assert!((state.camera.get_pitch().0 - 60.0_f64.to_radians()).abs() < 1e-9);
-
-        state.set_max_pitch(Deg(85.0));
-        state.camera_mut().set_pitch(Deg(90.0));
-        assert!((state.camera.get_pitch().0 - 85.0_f64.to_radians()).abs() < 1e-9);
-    }
-
-    #[test]
-    fn gpu_view_projection_reverses_depth_only() {
-        let state = ViewState::new(
-            PhysicalSize::new(800, 600).unwrap(),
-            WorldCoords::at_ground(1024.0, 2048.0),
-            Zoom::new(10.0),
-            Deg(25.0),
-            Deg(60.0),
-        );
-        let point = Vector4::new(1000.0, 2100.0, 0.0, 1.0);
-
-        let cpu = state.view_projection().project(point);
-        let gpu = state.gpu_view_projection().project(point);
-
-        assert!((cpu.x - gpu.x).abs() < 1e-9);
-        assert!((cpu.y - gpu.y).abs() < 1e-9);
-        assert!((cpu.w - gpu.w).abs() < 1e-9);
-        assert!((gpu.z / gpu.w - (1.0 - cpu.z / cpu.w)).abs() < 1e-9);
-    }
-}
+mod tests;

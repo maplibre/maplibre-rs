@@ -1,37 +1,123 @@
+// @include projection.vertex.wgsl
+// @include symbol_uniforms.wgsl
 
 struct VertexOutput {
-//    @location(0) is_glyph: i32, // Chrome complaints about this line
-    @location(1) tex_coords: vec2<f32>,
-    @location(2) color: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) kind: u32,
+    @location(2) size: f32,
     @location(3) opacity: f32,
+    @location(4) horizon_distance: f32,
     @builtin(position) position: vec4<f32>,
 };
 
+@group(2) @binding(0) var scene_depth: texture_2d<f32>;
+
+fn anchor_visibility(clip: vec4<f32>, viewport: vec2<f32>) -> f32 {
+    if clip.w <= 0.0 { return 0.0; }
+    let screen = (clip.xy / clip.w * vec2<f32>(0.5,-0.5) + vec2<f32>(0.5)) * viewport;
+    let pixel = clamp(vec2<i32>(screen),vec2<i32>(0),vec2<i32>(textureDimensions(scene_depth))-vec2<i32>(1));
+    // A pixel covers a footprint; the farthest adjacent sample avoids self-occluding a ground anchor.
+    var surface = textureLoad(scene_depth,pixel,0).r;
+    let limit = vec2<i32>(textureDimensions(scene_depth))-vec2<i32>(1);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            surface = min(surface,textureLoad(scene_depth,clamp(pixel+vec2<i32>(x,y),vec2<i32>(0),limit),0).r);
+        }
+    }
+    let anchor = clip.z / clip.w;
+    // A finite occlusion band prevents a subpixel ridge from toggling an entire label.
+    // Reversed depth measures a relative distance margin, independent of eye-plane scale.
+    let tolerance = max(abs(anchor) * 4e-3, 1e-8);
+    return smoothstep(-tolerance, tolerance, anchor + tolerance - surface);
+}
+
 @vertex
 fn main(
-    @location(0) position: vec3<f32>,
-    @location(1) text_anchor: vec3<f32>,
+    @location(0) a_pos_offset: vec4<i32>,
+    @location(1) a_data: vec4<u32>,
+    @location(2) a_pixeloffset: vec4<i32>,
+    @location(3) tile_mercator_coords: vec4<f32>,
     @location(4) translate1: vec4<f32>,
     @location(5) translate2: vec4<f32>,
     @location(6) translate3: vec4<f32>,
     @location(7) translate4: vec4<f32>,
+    @location(8) viewport_width: f32,
     @location(9) zoom_factor: f32,
-    @location(10) z_index: f32,
-    @location(11) tex_coords: vec2<f32>,
-    @location(12) opacity: f32,
-    @builtin(instance_index) instance_idx: u32 // instance_index is used when we have multiple instances of the same "object"
+    @location(11) viewport_height: f32,
+    @location(12) feature: vec2<f32>,
+    // For a glyph placed along a line: the offset of its centre from the vertex anchor in tile
+    // units, its direction, and 1 when it has such a pose.
+    @location(14) pose: vec4<f32>,
 ) -> VertexOutput {
-    let font_scale = 6.0;
-
-    let scaling: mat3x3<f32> = mat3x3<f32>(
-            vec3<f32>(zoom_factor * font_scale,   0.0,          0.0),
-            vec3<f32>(0.0,            zoom_factor * font_scale, 0.0),
-            vec3<f32>(0.0,            0.0,         1.0)
-    );
-
-    var final_position = mat4x4<f32>(translate1, translate2, translate3, translate4) * vec4<f32>((scaling * (position - text_anchor) + text_anchor), 1.0);
-    final_position.z = z_index;
-
-    let white = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    return VertexOutput(tex_coords, white, opacity, final_position);
+    let has_pose = pose.w > 0.5;
+    let is_text = a_data.z == 0u;
+    let metrics = select(symbol.icon, symbol.text, is_text);
+    let alignment = select(symbol.icon_layout, symbol.text_layout, is_text);
+    let anchor = vec2<f32>(a_pos_offset.xy) + select(vec2<f32>(0.0), pose.xy, has_pose);
+    let elevation = feature.y * alignment.w + bitcast<f32>(a_pixeloffset.z);
+    let transform = mat4x4<f32>(translate1, translate2, translate3, translate4);
+    let projected = project_tile_position_3d(vec3<f32>(anchor, elevation), transform, tile_mercator_coords);
+    let distance_ratio = select(projection.transition_and_padding.y / max(projected.clip_position.w, 1e-6),
+        projected.clip_position.w / max(projection.transition_and_padding.y, 1e-6), alignment.x > 0.5);
+    // A tracked eye changes direction independently of map zoom. Viewport labels
+    // retain their angular size; map-aligned text gets perspective from its geometry.
+    let perspective_ratio = select(clamp(0.5 + 0.5 * distance_ratio, 0.0, 4.0),
+        1.0, projection.transition_and_padding.w > 0.5);
+    let size = metrics.x * perspective_ratio;
+    let scale = select(size, size / 24.0, is_text);
+    var world_angle = 0.0;
+    if projection.transition_and_padding.w > 0.5 {
+        let top = project_tile_position_3d(vec3<f32>(anchor, elevation + 100.0), transform, tile_mercator_coords).clip_position;
+        var up = (top.xy * projected.clip_position.w - projected.clip_position.xy * top.w) / (projected.clip_position.w * projected.clip_position.w)
+            * vec2<f32>(viewport_width, -viewport_height);
+        if length(up) < 0.01 {
+            let north = project_tile_position_3d(vec3<f32>(anchor + vec2<f32>(0.0,-16.0), elevation), transform, tile_mercator_coords).clip_position;
+            up = (north.xy * projected.clip_position.w - projected.clip_position.xy * north.w) / (projected.clip_position.w * projected.clip_position.w)
+                * vec2<f32>(viewport_width, -viewport_height);
+        }
+        world_angle = atan2(up.y, up.x) + PROJECTION_PI * 0.5;
+    }
+    var angle = alignment.z + select(bitcast<f32>(a_pixeloffset.w), pose.z, has_pose);
+    if alignment.y > 0.5 {
+        let tangent = project_tile_position_3d(vec3<f32>(anchor + vec2<f32>(cos(angle), sin(angle)) * 16.0, elevation), transform, tile_mercator_coords).clip_position;
+        let delta = (tangent.xy / tangent.w - projected.clip_position.xy / projected.clip_position.w)
+            * vec2<f32>(viewport_width, -viewport_height);
+        if alignment.x < 0.5 { angle = atan2(delta.y, delta.x); }
+        let keep_upright = select(symbol.placement.w, symbol.placement.z, is_text);
+        // A glyph with a pose was turned upright on the CPU, as a whole label.
+        if keep_upright > 0.5 && !has_pose && dot(delta, vec2<f32>(cos(world_angle),sin(world_angle))) < 0.0 { angle += PROJECTION_PI; }
+    }
+    if alignment.x < 0.5 && alignment.y < 0.5 { angle += world_angle; }
+    let rotation = mat2x2<f32>(cos(angle), sin(angle), -sin(angle), cos(angle));
+    // A posed glyph is laid out around its own centre, which the vertex carries in 1/32 pixel.
+    let centre = vec2<f32>(f32(a_pixeloffset.x) / 32.0, 0.0);
+    let local = select(
+        vec2<f32>(a_pos_offset.zw) / 32.0 * scale + vec2<f32>(a_pixeloffset.xy) / 16.0,
+        (vec2<f32>(a_pos_offset.zw) / 32.0 - centre) * scale,
+        has_pose);
+    let offset = rotation * local;
+    var position = projected.clip_position;
+    if alignment.x > 0.5 {
+        let tile_offset = offset * 8.0 * zoom_factor * project_symbol_scale(anchor.y, tile_mercator_coords);
+        position = project_tile_position_3d(vec3<f32>(anchor + tile_offset, elevation), transform, tile_mercator_coords).clip_position;
+    } else {
+        position.x += offset.x * 2.0 / viewport_width * position.w;
+        position.y -= offset.y * 2.0 / viewport_height * position.w;
+    }
+    // A small relative bias resolves coplanar labels without lifting them above unrelated hills.
+    position.z += max(abs(position.z) * 2e-5, 1e-10);
+    var near_visibility = 1.0;
+    if alignment.x > 0.5 {
+        let radius = bitcast<f32>(a_data.w) * scale * 8.0 * zoom_factor
+            * project_symbol_scale(anchor.y, tile_mercator_coords);
+        let x = project_tile_position_3d(vec3<f32>(anchor + vec2<f32>(radius,0.0),elevation),transform,tile_mercator_coords).clip_position;
+        let y = project_tile_position_3d(vec3<f32>(anchor + vec2<f32>(0.0,radius),elevation),transform,tile_mercator_coords).clip_position;
+        let depth_radius = abs(x.w - projected.clip_position.w) + abs(y.w - projected.clip_position.w);
+        near_visibility = select(0.0,1.0,projected.clip_position.w - depth_radius > 0.0);
+    }
+    let visibility = feature.x * metrics.w * near_visibility * anchor_visibility(projected.clip_position,vec2<f32>(viewport_width,viewport_height));
+    // Hidden geometry must not cross the eye plane and produce unbounded clipped triangles.
+    if visibility <= 0.0 || projected.clip_position.w <= 0.0 { position = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    return VertexOutput(vec2<f32>(a_data.xy) / symbol.atlas.xy, a_data.z, size,
+        visibility, projected.horizon_distance, position);
 }

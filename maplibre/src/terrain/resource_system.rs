@@ -54,16 +54,18 @@ pub fn resource_system(
             *settings,
             shader.describe_vertex(),
             shader.describe_fragment(),
-            true,
-            false,
-            true,
-            false,
-            msaa.is_multisampling(),
-            false,
-            false,
+            crate::render::resource::TilePipelineOptions {
+                depth_stencil_enabled: true,
+                update_stencil: false,
+                debug_stencil: true,
+                wireframe: false,
+                multisampling: msaa.is_multisampling(),
+                textured: false,
+            },
         )
         .with_depth_write()
         .describe_render_pipeline();
+        descriptor.primitive.cull_mode = Some(wgpu::Face::Back);
         descriptor.layout = Some(vec![TerrainResources::bind_group_layout_entries()]);
         let pipeline = descriptor
             .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);

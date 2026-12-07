@@ -1,3 +1,7 @@
+//! Background and sky commands that skip draws until their GPU resources are ready.
+
+#![deny(missing_docs)]
+
 use crate::{
     background::resource_system::{
         AtmosphereRenderPipeline, BackgroundRenderPipeline, GlobeBackgroundRenderPipeline,
@@ -7,18 +11,18 @@ use crate::{
         eventually::Eventually::{self, Initialized},
         projection::ProjectionGpuResources,
         render_phase::{PhaseItem, RenderCommand, RenderCommandResult},
-        resource::TrackedRenderPass,
         tile_mesh::{GlobeTileMeshCache, TileMeshUsage},
     },
     tcs::world::World,
 };
 
+/// Binds the flat-background pipeline when it is initialized.
 pub struct SetBackgroundPipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetBackgroundPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(Initialized(BackgroundRenderPipeline(pipeline))) = world
             .resources
@@ -27,17 +31,18 @@ impl<P: PhaseItem> RenderCommand<P> for SetBackgroundPipeline {
             return RenderCommandResult::Failure;
         };
 
-        pass.set_render_pipeline(pipeline);
+        pass.set_pipeline(pipeline);
         RenderCommandResult::Success
     }
 }
 
+/// Binds background metadata and draws a fullscreen quad.
 pub struct DrawBackgroundQuad;
 impl<P: PhaseItem> RenderCommand<P> for DrawBackgroundQuad {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(buf) = world
             .resources
@@ -52,12 +57,13 @@ impl<P: PhaseItem> RenderCommand<P> for DrawBackgroundQuad {
     }
 }
 
+/// Binds the globe-background pipeline and view projection uniform.
 pub struct SetGlobeBackgroundPipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetGlobeBackgroundPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((
             Initialized(GlobeBackgroundRenderPipeline(pipeline)),
@@ -69,18 +75,19 @@ impl<P: PhaseItem> RenderCommand<P> for SetGlobeBackgroundPipeline {
         else {
             return RenderCommandResult::Failure;
         };
-        pass.set_render_pipeline(pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, projection_resources.bind_group(), &[]);
         RenderCommandResult::Success
     }
 }
 
+/// Draws the root globe mesh using background color and tile metadata.
 pub struct DrawGlobeBackgroundQuad;
 impl<P: PhaseItem> RenderCommand<P> for DrawGlobeBackgroundQuad {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((buffers, mesh_cache)) = world.resources.query::<(
             &crate::background::queue_system::BackgroundBuffers,
@@ -101,14 +108,16 @@ impl<P: PhaseItem> RenderCommand<P> for DrawGlobeBackgroundQuad {
     }
 }
 
+/// Binds the globe-background pipeline and draws the globe surface.
 pub type DrawGlobeBackground = (SetGlobeBackgroundPipeline, DrawGlobeBackgroundQuad);
 
+/// Binds the atmosphere pipeline and view projection uniform.
 pub struct SetAtmospherePipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetAtmospherePipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((
             Initialized(AtmosphereRenderPipeline(pipeline)),
@@ -120,18 +129,19 @@ impl<P: PhaseItem> RenderCommand<P> for SetAtmospherePipeline {
         else {
             return RenderCommandResult::Failure;
         };
-        pass.set_render_pipeline(pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, projection_resources.bind_group(), &[]);
         RenderCommandResult::Success
     }
 }
 
+/// Draws atmospheric scattering using the frame's evaluated camera and light metadata.
 pub struct DrawAtmosphereFullscreen;
 impl<P: PhaseItem> RenderCommand<P> for DrawAtmosphereFullscreen {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(buffers) = world
             .resources
@@ -145,14 +155,16 @@ impl<P: PhaseItem> RenderCommand<P> for DrawAtmosphereFullscreen {
     }
 }
 
+/// Binds the atmosphere pipeline and draws scattering over the existing scene.
 pub type DrawAtmosphere = (SetAtmospherePipeline, DrawAtmosphereFullscreen);
 
+/// Binds the sky pipeline when it is initialized.
 pub struct SetSkyPipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetSkyPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(SkyRenderPipeline(pipeline)), Initialized(projection_resources))) =
             world.resources.query::<(
@@ -162,18 +174,19 @@ impl<P: PhaseItem> RenderCommand<P> for SetSkyPipeline {
         else {
             return RenderCommandResult::Failure;
         };
-        pass.set_render_pipeline(pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, projection_resources.bind_group(), &[]);
         RenderCommandResult::Success
     }
 }
 
+/// Draws the horizon-clipped sky when sky metadata is available.
 pub struct DrawSkyFullscreen;
 impl<P: PhaseItem> RenderCommand<P> for DrawSkyFullscreen {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(buffers) = world
             .resources
@@ -193,17 +206,14 @@ impl<P: PhaseItem> RenderCommand<P> for DrawSkyFullscreen {
 /// Fills the screen above the horizon with the sky.
 pub type DrawSky = (SetSkyPipeline, DrawSkyFullscreen);
 
+/// Binds and draws the flat background, stopping if either resource lookup fails.
 pub struct DrawBackground;
 impl<P: PhaseItem> RenderCommand<P> for DrawBackground {
     fn render<'w>(
         world: &'w World,
         item: &P,
-        pass: &mut TrackedRenderPass<'w>,
+        pass: &mut wgpu::RenderPass<'w>,
     ) -> RenderCommandResult {
-        let mut result = SetBackgroundPipeline::render(world, item, pass);
-        if let RenderCommandResult::Success = result {
-            result = DrawBackgroundQuad::render(world, item, pass);
-        }
-        result
+        <(SetBackgroundPipeline, DrawBackgroundQuad)>::render(world, item, pass)
     }
 }

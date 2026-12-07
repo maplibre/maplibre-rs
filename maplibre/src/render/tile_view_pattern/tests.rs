@@ -141,7 +141,7 @@ fn raster_shapes_follow_the_source_covering_while_vector_shapes_use_the_view_til
         .add::<LoadedRaster>(TileKind::Raster);
     let pattern: TileViewPattern<TestQueue, TestBuffer> =
         TileViewPattern::new(BackingBufferDescriptor::new(TestBuffer, 0));
-    let coverings = [("photo".to_string(), vec![a, b, c, d, tile(9, 9, 6)])];
+    let coverings = [("photo".into(), vec![a, b, c, d, tile(9, 9, 6)])];
 
     let tiles = pattern.generate_pattern(
         &ViewRegion::from_tiles(vec![view], ZoomLevel::new(5), 8),
@@ -155,7 +155,7 @@ fn raster_shapes_follow_the_source_covering_while_vector_shapes_use_the_view_til
         panic!("one view tile, got {}", tiles.len());
     };
     assert_eq!(shape_coords(&view_tile.vector), vec![view]);
-    assert_eq!(shape_coords(&view_tile.raster), vec![a, b, c, d]);
+    assert_eq!(shape_coords(&view_tile.raster[0].1), vec![a, b, c, d]);
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn raster_shapes_fall_back_to_the_pyramid_until_the_covering_loads() {
     sources.add::<LoadedRaster>(TileKind::Raster);
     let pattern: TileViewPattern<TestQueue, TestBuffer> =
         TileViewPattern::new(BackingBufferDescriptor::new(TestBuffer, 0));
-    let coverings = [("photo".to_string(), view.get_children().to_vec())];
+    let coverings = [("photo".into(), view.get_children().to_vec())];
 
     let tiles = pattern.generate_pattern(
         &ViewRegion::from_tiles(vec![view], ZoomLevel::new(4), 8),
@@ -176,5 +176,47 @@ fn raster_shapes_fall_back_to_the_pyramid_until_the_covering_loads() {
         &World::default(),
     );
 
-    assert_eq!(shape_coords(&tiles[0].raster), vec![tile(0, 0, 3)]);
+    assert_eq!(shape_coords(&tiles[0].raster[0].1), vec![tile(0, 0, 3)]);
 }
+
+#[test]
+fn bridge_width_units_follow_style_scale_independently_of_gaze_zoom() {
+    use cgmath::{Matrix4, SquareMatrix};
+
+    use super::{TileShape, ViewTile};
+    use crate::render::{camera::ViewProjection, shaders::ShaderTileMetadata};
+    struct Captured(std::cell::RefCell<Vec<u8>>);
+    impl Queue<TestBuffer> for Captured {
+        fn write_buffer(&self, _: &TestBuffer, _: u64, bytes: &[u8]) {
+            self.0.replace(bytes.to_vec());
+        }
+    }
+    let queue = Captured(Default::default());
+    let coords = tile(8709, 5744, 14);
+    let style_zoom = Zoom::new(14.0);
+    for gaze_zoom in [10.0, 12.0, 14.0, 16.0] {
+        let mut pattern = TileViewPattern::new(BackingBufferDescriptor {
+            buffer: TestBuffer,
+            inner_size: 104 * 8,
+        });
+        pattern.update_pattern(vec![ViewTile {
+            target: coords,
+            vector: SourceShapes::SourceEqTarget(TileShape::new(coords, Zoom::new(gaze_zoom))),
+            raster: Vec::new(),
+        }]);
+        pattern.upload_pattern(
+            &queue,
+            &ViewProjection(Matrix4::identity()),
+            1920.0,
+            1080.0,
+            style_zoom,
+        );
+        let bytes = queue.0.borrow();
+        let metadata = bytemuck::pod_read_unaligned::<ShaderTileMetadata>(&bytes[..104]);
+        assert_eq!(metadata.line_units_per_pixel, 8.0, "gaze zoom {gaze_zoom}");
+    }
+}
+
+mod coverage_transition;
+mod metadata_upload;
+mod resources;

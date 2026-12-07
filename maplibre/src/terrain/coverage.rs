@@ -3,7 +3,7 @@
 //! Mirrors GL JS `TerrainCoverageIndex`: the index is rebuilt every frame from the tiles the
 //! terrain draws, so elevation queries, ray casts and tile culling all see the same surface.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     context::MapContext,
@@ -59,6 +59,7 @@ pub struct TerrainCoverageIndex {
     exaggeration: f64,
     minzoom: u8,
     maxzoom: u8,
+    edges: Arc<HashMap<WorldTileCoords, super::queue_system::edges::EdgeHeights>>,
 }
 
 impl TerrainCoverageIndex {
@@ -183,7 +184,10 @@ impl TerrainCoverageIndex {
             return TerrainSample {
                 covered: true,
                 dem_loaded: true,
-                elevation: dem.tile.elevation_at_tile_coords(x, y) * self.exaggeration,
+                elevation: self
+                    .stitched_height(coords, *dem_coords, [wrapped_x, mercator_y], &dem.tile)
+                    .unwrap_or_else(|| dem.tile.elevation_at_tile_coords(x, y))
+                    * self.exaggeration,
             };
         }
         TerrainSample::NOT_COVERED
@@ -193,6 +197,11 @@ impl TerrainCoverageIndex {
     pub fn elevation_at(&self, tiles: &Tiles, mercator_x: f64, mercator_y: f64) -> Option<f64> {
         let sample = self.sample(tiles, mercator_x, mercator_y);
         sample.dem_loaded.then_some(sample.elevation)
+    }
+
+    /// Finest cached elevation, including terrain outside the current view, for camera clearance.
+    pub fn elevation_cached(&self, tiles: &Tiles, x: f64, y: f64) -> Option<f64> {
+        self.elevation_at_zoom(tiles, x, y, self.maxzoom.saturating_add(1).min(24))
     }
 
     /// Exaggerated elevation at Mercator coordinates from any loaded DEM, rendered or not, as
@@ -286,3 +295,5 @@ pub fn coverage_system(
 
 #[cfg(test)]
 mod tests;
+
+mod surface;

@@ -1,45 +1,59 @@
-use std::borrow::Cow;
+//! Places elevated text and icons once for both eyes, caching metadata by content and allocation.
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
+use layer_pass::place_layer;
+
+#[cfg(test)]
+use super::placement::canonical_tile;
+use super::{collision_grid::CollisionGrid, query::PlacedSymbols};
 use crate::{
     context::MapContext,
-    coords::{TileCoords, WorldTileCoords, ZOOM_BOUNDS},
-    euclid::Point2D,
-    legacy::{
-        buckets::symbol_bucket::PlacedSymbol,
-        collision_feature::{CollisionBox, CollisionFeature},
-        collision_index::CollisionIndex,
-        geometry::feature_index::{IndexedSubfeature, RefIndexedSubfeature},
-        geometry_tile_data::GeometryCoordinates,
-        MapMode,
-    },
+    coords::WorldTileCoords,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        projection::globe_camera_for_view,
+        projection::projection_data_for_view,
         shaders::SDFShaderFeatureMetadata,
-        tile_view_pattern::WgpuTileViewPattern,
-        Renderer,
     },
-    sdf::{Feature, SymbolBufferPool, SymbolLayersDataComponent},
+    sdf::{SymbolBufferPool, SymbolLayersDataComponent},
+    style::layer::LayerPaint,
     tcs::system::{System, SystemError, SystemResult},
 };
 
-pub struct CollisionSystem {}
-
-impl Default for CollisionSystem {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Places visible symbols across tiles and shares placement between eyes in the same frame.
+/// Retains fade history and refreshes opacity/elevation uploads when content or allocation changes.
+#[derive(Default)]
+pub struct CollisionSystem {
+    runs: u32,
+    /// View the last placement ran for; a different one makes it stale within a frame.
+    placed_view: Option<(cgmath::Matrix4<f64>, (f64, f64))>,
+    history: temporal::PlacementHistory,
+    uploaded: HashMap<(WorldTileCoords, String), (u64, u64)>,
 }
 
 impl CollisionSystem {
+    /// Starts with no placement history or uploaded metadata fingerprints.
     pub fn new() -> Self {
-        Self {}
+        Self::default()
     }
+}
+
+fn opacity_fingerprint(metadata: &[SDFShaderFeatureMetadata]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for entry in metadata {
+        entry.opacity.to_bits().hash(&mut hash);
+        entry.elevation.to_bits().hash(&mut hash);
+        entry.pose.map(f32::to_bits).hash(&mut hash);
+    }
+    hash.finish()
 }
 
 impl System for CollisionSystem {
     fn name(&self) -> Cow<'static, str> {
-        "sdf_populate_world_system".into()
+        "sdf_collision_system".into()
     }
 
     fn run(
@@ -48,208 +62,193 @@ impl System for CollisionSystem {
             world,
             style,
             view_state,
-            renderer: Renderer { queue, .. },
+            renderer,
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        let uses_globe = style.projection.as_ref().is_some_and(|specification| {
-            specification
-                .projection_type
-                .uses_globe_rendering(view_state.zoom().value())
+        if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+            return Ok(());
+        }
+        self.runs = self.runs.wrapping_add(1);
+        let seen: HashSet<_> = world
+            .resources
+            .get::<super::covering::SymbolCovering>()
+            .map(|covering| covering.tiles.iter().copied().collect())
+            .unwrap_or_default();
+        let mut layers = visible_layers(world, style, view_state.style_zoom().value(), &seen);
+        let new_content = layers.iter().any(|(_, layer, _)| {
+            allocation(world, layer.coords, &layer.style_layer_id)
+                != self
+                    .uploaded
+                    .get(&(layer.coords, layer.style_layer_id.clone()))
+                    .map(|entry| entry.0)
         });
-        let globe_camera = if uses_globe {
-            Some(globe_camera_for_view(view_state).map_err(|error| {
-                tracing::error!(%error, "unable to project globe symbol collisions");
-                SystemError::Setup
-            })?)
-        } else {
-            None
-        };
-        let Some((Initialized(tile_view_pattern), Initialized(symbol_buffer_pool))) =
-            world.resources.query_mut::<(
-                &mut Eventually<WgpuTileViewPattern>,
-                &mut Eventually<SymbolBufferPool>,
-            )>()
-        else {
-            return Err(SystemError::Dependencies);
-        };
-
-        if !view_state.did_camera_change() {
-            // TODO
-            // return Ok(());
+        let view = (view_state.view_projection().0, view_state.viewport_size());
+        // A head-tracked view changes every frame, so it keeps the periodic cadence instead of
+        // placing every label each frame.
+        let moved = !view_state.has_external_view()
+            && AsRef::<[[f64; 4]; 4]>::as_ref(&view.0)
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+            && self.placed_view.as_ref() != Some(&view);
+        if !new_content && !moved && !self.history.fading && !self.runs.is_multiple_of(8) {
+            return Ok(());
         }
-
-        let mut collision_index = CollisionIndex::new(view_state, MapMode::Continuous);
-
-        for view_tile in tile_view_pattern.iter() {
-            let coords = view_tile.coords();
-            if let Some(component) = world.tiles.query::<&SymbolLayersDataComponent>(coords) {
-                for layer in &component.layers {
-                    // One opacity entry per vertex; labels whose index ranges are empty
-                    // leave every vertex visible.
-                    let mut feature_metadata = vec![
-                        SDFShaderFeatureMetadata { opacity: 1.0 };
-                        layer.new_buffer.buffer.vertices.len()
-                    ];
-
-                    for feature in &layer.features {
-                        let is_occluded = globe_camera.as_ref().is_some_and(|camera| {
-                            canonical_tile(coords).is_none_or(|tile| {
-                                camera
-                                    .project_tile_coordinates(
-                                        f64::from(feature.text_anchor.x),
-                                        f64::from(feature.text_anchor.y),
-                                        tile,
-                                        0.0,
-                                    )
-                                    .is_occluded
-                            })
-                        });
-                        if is_occluded {
-                            set_feature_opacity(feature, layer, &mut feature_metadata, 0.0);
-                            continue;
-                        }
-                        // calculate where tile is
-
-                        let transform = coords.transform_for_zoom(view_state.zoom());
-
-                        let pos_matrix = view_state
-                            .view_projection()
-                            .to_model_view_projection(transform);
-
-                        let anchor_point =
-                            Point2D::new(feature.bbox.min.x as f64, feature.bbox.min.y as f64); // TODO
-
-                        let boxes = vec![CollisionBox {
-                            anchor: anchor_point,
-                            x1: 0.0,
-                            y1: 0.0,
-                            x2: (feature.bbox.max.x - feature.bbox.min.x) as f64, //* (EXTENT / TILE_SIZE),
-                            y2: (feature.bbox.max.y - feature.bbox.min.y) as f64, // * (EXTENT / TILE_SIZE),
-                            signed_distance_from_anchor: 0.0,
-                        }]; // TODO
-
-                        let mut projected_boxes = vec![];
-                        let collision_feature = CollisionFeature {
-                            boxes,
-                            indexed_feature: IndexedSubfeature {
-                                ref_: RefIndexedSubfeature {
-                                    index: 0,
-                                    sort_index: 0,
-                                    source_layer_name: "".to_string(),
-                                    bucket_leader_id: "".to_string(),
-                                    bucket_instance_id: 0,
-                                    collision_group_id: 0,
-                                },
-                                source_layer_name_copy: "".to_string(),
-                                bucket_leader_idcopy: "".to_string(),
-                            },
-                            along_line: false, // false if point, else true
-                        };
-                        let (placed_text, _is_offscreen) = collision_index.place_feature(
-                            &collision_feature,
-                            Point2D::zero(), // shift
-                            &pos_matrix,
-                            &pos_matrix.get(), // TODO
-                            //TILE_SIZE / EXTENT,
-                            1.0,
-                            &PlacedSymbol {
-                                anchor_point,
-                                segment: 0,
-                                lower_size: 0.0,
-                                upper_size: 0.0,
-                                line_offset: [0., 0.],
-                                writing_modes: Default::default(),
-                                line: GeometryCoordinates(vec![anchor_point.cast()]), // TODO can be linestring or just a single point
-                                tile_distances: vec![],                               // TODO
-                                glyph_offsets: vec![0., 0.],                          // TODO
-                                hidden: false,
-                                vertex_start_index: 0,
-                                cross_tile_id: 0,
-                                placed_orientation: None,
-                                angle: 0.0,
-
-                                placed_icon_index: None,
-                            },
-                            view_state.zoom().scale_to_zoom_level(coords.z),
-                            6.0,
-                            false,
-                            false,
-                            false,
-                            None,                                      // avoidEdges
-                            Some(|_feature: &IndexedSubfeature| true), // collisionGroupPredicate
-                            &mut projected_boxes,                      // output
-                        );
-                        if feature.str.starts_with("Ette") {
-                            //println!("{}", feature.str);
-                            //println!("{:?}", &collision_feature.boxes);
-                            //println!("proj {:?}", &projected_boxes.get(0));
-                        }
-
-                        if placed_text {
-                            collision_index.insert_feature(
-                                collision_feature,
-                                &projected_boxes,
-                                false,
-                                55,
-                                66,
-                            );
-
-                            set_feature_opacity(feature, layer, &mut feature_metadata, 1.0);
-                        } else {
-                            set_feature_opacity(feature, layer, &mut feature_metadata, 0.0);
-
-                            //feature_metadata.extend(iter::repeat(SDFShaderFeatureMetadata { opacity: 0.0 }).take(feature.indices.len()))
-                        }
-                    }
-
-                    if let Some(layer_at_coords) = symbol_buffer_pool.index().get_layers(coords) {
-                        for entry in layer_at_coords {
-                            debug_assert_eq!(entry.coords, coords);
-                            // Siblings on the same source layer have their own vertex counts.
-                            if entry.style_layer.id != layer.style_layer_id {
-                                continue;
-                            }
-
-                            symbol_buffer_pool.update_feature_metadata(
-                                queue,
-                                entry,
-                                &feature_metadata,
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.placed_view = Some(view);
+        layers.sort_by_key(|(index, layer, _)| {
+            (
+                std::cmp::Reverse(*index),
+                std::cmp::Reverse(u8::from(layer.coords.z)),
+                layer.coords.y,
+                layer.coords.x,
+            )
+        });
+        let projection = projection_data_for_view(style, view_state).map_err(|error| {
+            tracing::error!(%error, "symbol projection failed");
+            SystemError::Setup
+        })?;
+        self.history.begin(
+            world
+                .resources
+                .get::<crate::render::frame_input::FrameInput>()
+                .map_or(std::time::Duration::ZERO, |input| input.timestamp),
+        );
+        let placed = self.place_layers(
+            world,
+            style,
+            view_state,
+            &projection,
+            &renderer.queue,
+            layers,
+        );
+        self.uploaded.retain(|(coords, _), _| seen.contains(coords));
+        world.resources.insert(placed);
         Ok(())
     }
 }
 
-fn canonical_tile(coords: WorldTileCoords) -> Option<TileCoords> {
-    let tile_count = i32::try_from(ZOOM_BOUNDS[usize::from(u8::from(coords.z))]).ok()?;
-    if coords.y < 0 || coords.y >= tile_count {
-        return None;
-    }
-    Some(TileCoords {
-        x: coords.x.rem_euclid(tile_count) as u32,
-        y: coords.y as u32,
-        z: coords.z,
-    })
-}
-
-fn set_feature_opacity(
-    feature: &Feature,
-    layer: &crate::sdf::SymbolLayerData,
-    metadata: &mut [SDFShaderFeatureMetadata],
-    opacity: f32,
-) {
-    for index in feature.indices.clone() {
-        let vertex_index = layer.new_buffer.buffer.indices[index] as usize;
-        if let Some(vertex) = metadata.get_mut(vertex_index) {
-            vertex.opacity = opacity;
-        }
-    }
-}
+mod layer_pass;
+mod rules;
+mod temporal;
 
 #[cfg(test)]
 mod tests;
+
+fn visible_layers<'a>(
+    world: &'a crate::tcs::world::World,
+    style: &'a crate::style::Style,
+    zoom: f64,
+    seen: &HashSet<WorldTileCoords>,
+) -> Vec<(
+    u32,
+    &'a crate::sdf::SymbolLayerData,
+    &'a crate::style::layer::SymbolPaint,
+)> {
+    let mut layers = Vec::new();
+    for coords in seen {
+        if let Some(component) = world.tiles.query::<&SymbolLayersDataComponent>(*coords) {
+            for layer in &component.layers {
+                if let Some(style_layer) = style
+                    .layers
+                    .iter()
+                    .find(|style| style.id == layer.style_layer_id && style.is_visible_at(zoom))
+                {
+                    if let Some(LayerPaint::Symbol(paint)) = &style_layer.paint {
+                        layers.push((style_layer.index, layer, paint));
+                    }
+                }
+            }
+        }
+    }
+    layers
+}
+
+fn allocation(world: &crate::tcs::world::World, coords: WorldTileCoords, id: &str) -> Option<u64> {
+    let Initialized(pool) = world.resources.get::<Eventually<SymbolBufferPool>>()? else {
+        return None;
+    };
+    pool.index()
+        .get_layers(coords)?
+        .iter()
+        .find(|entry| entry.style_layer.id == id)
+        .map(|entry| entry.allocation_id())
+}
+
+impl CollisionSystem {
+    fn place_layers(
+        &mut self,
+        world: &crate::tcs::world::World,
+        style: &crate::style::Style,
+        view_state: &crate::render::view_state::ViewState,
+        projection: &crate::render::projection::ShaderProjectionData,
+        queue: &wgpu::Queue,
+        layers: Vec<VisibleLayer<'_>>,
+    ) -> PlacedSymbols {
+        let mut boxes = CollisionGrid::new(view_state.width(), view_state.height());
+        let mut updates = Vec::new();
+        let mut placed = PlacedSymbols::default();
+        let mut groups: Vec<(
+            u32,
+            &crate::style::layer::SymbolPaint,
+            Vec<&crate::sdf::SymbolLayerData>,
+        )> = Vec::new();
+        for (index, layer, paint) in layers {
+            match groups.last_mut() {
+                Some((last, _, members))
+                    if *last == index && members[0].style_layer_id == layer.style_layer_id =>
+                {
+                    members.push(layer);
+                }
+                _ => groups.push((index, paint, vec![layer])),
+            }
+        }
+        for (_, paint, members) in groups {
+            let limits = style
+                .layers
+                .iter()
+                .find(|style| style.id == members[0].style_layer_id)
+                .map(|layer| [layer.minzoom.unwrap_or(0.0), layer.maxzoom.unwrap_or(24.0)])
+                .unwrap_or([0.0, 24.0]);
+            let metadata = place_layer(
+                world,
+                view_state,
+                projection,
+                &members,
+                paint,
+                limits,
+                (&mut boxes, &mut placed, &mut self.history),
+            );
+            for (layer, metadata) in members.into_iter().zip(metadata) {
+                let key = (layer.coords, layer.style_layer_id.clone());
+                let Some(generation) = allocation(world, layer.coords, &layer.style_layer_id)
+                else {
+                    continue;
+                };
+                let fingerprint = opacity_fingerprint(&metadata);
+                if self.uploaded.get(&key) != Some(&(generation, fingerprint)) {
+                    updates.push((key.clone(), metadata));
+                    self.uploaded.insert(key, (generation, fingerprint));
+                }
+            }
+        }
+        if let Some(Initialized(pool)) = world.resources.get::<Eventually<SymbolBufferPool>>() {
+            for ((coords, id), metadata) in updates {
+                if let Some(entry) = pool
+                    .index()
+                    .get_layers(coords)
+                    .and_then(|entries| entries.iter().find(|entry| entry.style_layer.id == id))
+                {
+                    pool.update_feature_metadata(queue, entry, &metadata);
+                }
+            }
+        }
+        placed
+    }
+}
+
+type VisibleLayer<'a> = (
+    u32,
+    &'a crate::sdf::SymbolLayerData,
+    &'a crate::style::layer::SymbolPaint,
+);
