@@ -17,7 +17,7 @@ pub struct SetVectorTilePipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetVectorTilePipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
+        item: &P,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(pipeline), Initialized(projection_resources))) =
@@ -30,7 +30,11 @@ impl<P: PhaseItem> RenderCommand<P> for SetVectorTilePipeline {
         };
 
         pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, projection_resources.bind_group(), &[]);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
         RenderCommandResult::Success
     }
 }
@@ -87,9 +91,9 @@ impl RenderCommand<LayerItem> for DrawVectorTile {
             0,
             buffer_pool.vertices().slice(entry.vertices_buffer_range()),
         );
-        let tile_view_pattern_buffer = source_shape
-            .buffer_range()
-            .expect("tile_view_pattern needs to be uploaded first"); // FIXME tcs
+        let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
+            return RenderCommandResult::Failure;
+        };
         pass.set_vertex_buffer(
             1,
             tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
@@ -116,7 +120,7 @@ pub struct SetLineTilePipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetLineTilePipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
+        item: &P,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(pipeline), Initialized(projection_resources))) =
@@ -129,7 +133,11 @@ impl<P: PhaseItem> RenderCommand<P> for SetLineTilePipeline {
         };
 
         pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, projection_resources.bind_group(), &[]);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
         RenderCommandResult::Success
     }
 }

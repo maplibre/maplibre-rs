@@ -15,6 +15,18 @@ pub struct TileElevationRange {
     pub max_meters: f64,
 }
 
+/// Elevation bounds of individual tiles for culling volumes.
+pub trait TileElevationProvider {
+    /// Bounds of one canonical tile.
+    fn elevation_range(&self, tile: TileCoords) -> TileElevationRange;
+}
+
+impl TileElevationProvider for TileElevationRange {
+    fn elevation_range(&self, _tile: TileCoords) -> TileElevationRange {
+        *self
+    }
+}
+
 /// Convex volume approximating a curved globe tile and its elevation range.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobeTileBoundingVolume {
@@ -81,6 +93,16 @@ pub fn nearest_tile_wrap(center_x: f64, tile: TileCoords) -> i8 {
     }
 }
 
+/// Returns whether the globe covering algorithm may vary zoom within one frame.
+pub fn allows_variable_zoom(covering_zoom: i32) -> bool {
+    covering_zoom > 4
+}
+
+/// Returns whether globe projection draws wrapped world copies.
+pub const fn allows_world_copies() -> bool {
+    false
+}
+
 /// Computes the convex bounding volume for a globe tile and elevation range.
 pub fn globe_tile_bounding_volume(
     tile: TileCoords,
@@ -144,7 +166,7 @@ fn zoom_one_volume(tile: TileCoords, radius: f64) -> GlobeTileBoundingVolume {
     aabb_volume(min, max)
 }
 
-fn aabb_volume(min: Vector3<f64>, max: Vector3<f64>) -> GlobeTileBoundingVolume {
+pub(crate) fn aabb_volume(min: Vector3<f64>, max: Vector3<f64>) -> GlobeTileBoundingVolume {
     let mut points = Vec::with_capacity(8);
     for index in 0..8 {
         points.push(Vector3::new(

@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc};
 
+use image::RgbaImage;
 use thiserror::Error;
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
     schedule::{Schedule, Stage, StageError},
     style::{layer::StyleLayer, Style},
     tcs::world::World,
+    terrain::{backfill_neighbours, dem::DemTile, source::dem_source, DemTileComponent, LoadedDem},
     vector::{
         process_vector_tile, AvailableVectorLayerBucket, DefaultVectorTransferables,
         LayerTessellated, ProcessVectorContext, ProcessVectorError, VectorBufferPool,
@@ -133,8 +135,61 @@ impl HeadlessMap {
         raster_layers: Vec<AvailableRasterLayerData>,
         frame_count: u8,
     ) -> Result<(), HeadlessMapOperationError> {
+        self.render_frames_with_terrain(layers, raster_layers, Vec::new(), frame_count)
+    }
+
+    /// Renders decoded source tiles together with DEM tiles for the style's terrain.
+    ///
+    /// DEM images are decoded with the terrain source's encoding; images that cannot be decoded
+    /// are skipped so the mesh falls back to an ancestor tile or sea level.
+    /// Inserts decoded DEM tiles, fills the borders between neighbours and settles the terrain
+    /// index with one schedule pass, so later tile selection sees the elevations they reveal.
+    pub fn load_dem_tiles(
+        &mut self,
+        dem_tiles: Vec<(WorldTileCoords, RgbaImage)>,
+    ) -> Result<(), HeadlessMapOperationError> {
+        let context = &mut self.map_context;
+        let unpack = dem_source(&context.style).map(|dem| dem.unpack);
+        let tiles = &mut context.world.tiles;
+        let mut dem_coords = Vec::new();
+        for (coords, image) in dem_tiles {
+            let Some(unpack) = unpack else {
+                break;
+            };
+            let component = match DemTile::from_image(&image, unpack) {
+                Ok(tile) => DemTileComponent::Loaded(LoadedDem::new(tile)),
+                Err(error) => {
+                    tracing::warn!(%coords, %error, "DEM tile image is unusable");
+                    DemTileComponent::Missing
+                }
+            };
+            tiles
+                .spawn_mut(coords)
+                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?
+                .insert(component);
+            dem_coords.push(coords);
+        }
+        for coords in dem_coords {
+            backfill_neighbours(tiles, coords);
+        }
+        if let Err(error) = self.schedule.run(context) {
+            tracing::warn!(?error, "terrain index warm-up frame failed");
+        }
+        Ok(())
+    }
+
+    pub fn render_frames_with_terrain(
+        &mut self,
+        layers: Vec<Box<<DefaultVectorTransferables as VectorTransferables>::LayerTessellated>>,
+        raster_layers: Vec<AvailableRasterLayerData>,
+        dem_tiles: Vec<(WorldTileCoords, RgbaImage)>,
+        frame_count: u8,
+    ) -> Result<(), HeadlessMapOperationError> {
         if frame_count == 0 {
             return Err(HeadlessMapOperationError::InvalidFrameCount);
+        }
+        if !dem_tiles.is_empty() {
+            self.load_dem_tiles(dem_tiles)?;
         }
         let context = &mut self.map_context;
         let tiles = &mut context.world.tiles;
@@ -196,6 +251,17 @@ impl HeadlessMap {
         Ok(())
     }
 
+    /// Raises the pitch limit and re-applies the style's pitch, which the default limit clamps.
+    pub fn set_max_pitch(&mut self, max_pitch: cgmath::Deg<f64>) {
+        let context = &mut self.map_context;
+        context.view_state.set_max_pitch(max_pitch);
+        let pitch = context.style.pitch.unwrap_or_default();
+        context
+            .view_state
+            .camera_mut()
+            .set_pitch(cgmath::Deg::<f64>(pitch));
+    }
+
     /// Returns the tile coordinates the source pipeline must make available for this view.
     pub fn required_tile_coords(&self) -> Result<Vec<WorldTileCoords>, ProjectionStateError> {
         let context = &self.map_context;
@@ -203,6 +269,7 @@ impl HeadlessMap {
         Ok(view_region_for_projection(
             &context.style,
             &context.view_state,
+            &context.world,
             visible_level,
             ViewStatePadding::Loose,
         )?

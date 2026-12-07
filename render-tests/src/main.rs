@@ -4,7 +4,15 @@
 //! `expected.png`, writes `actual.png` and `diff.png`, and generates
 //! `render-tests/src/templates/results.html`.
 //!
-//! Pass a fixture directory as the first argument to select a test or category.
+//! # Usage
+//!
+//! ```
+//! # Run all tests (from workspace root)
+//! cargo run -p render-tests
+//!
+//! # Run a single test or category
+//! cargo run -p render-tests -- render-tests/src/tests/fill-color
+//! ```
 
 use std::{
     path::{Path, PathBuf},
@@ -13,6 +21,7 @@ use std::{
 };
 
 use maplibre::{
+    coords::WorldTileCoords,
     headless::{create_headless_renderer, map::HeadlessMap, HeadlessPlugin},
     platform::run_multithreaded,
     plugin::Plugin,
@@ -23,6 +32,7 @@ use maplibre::{
         source::{GeoJsonData, Source},
         Style,
     },
+    terrain::{dem_tile_coords, DefaultDemTransferables, TerrainPlugin},
     vector::{DefaultVectorTransferables, VectorPlugin},
 };
 use serde_json::Value;
@@ -32,12 +42,17 @@ mod paths;
 mod report;
 mod source_tiles;
 
-use comparison::{compare_and_diff, composite_opaque_background, unpremultiply};
+use comparison::{compare_and_diff, composite_opaque_background};
+use maplibre::io::tile_sources::raster_zoom_delta;
 use paths::{
     collect_tests, local_data_path, local_tile_path, workspace_templates_dir, workspace_tests_dir,
 };
 use report::generate_report;
 use source_tiles::source_tile_coords;
+
+// ---------------------------------------------------------------------------
+// Test metadata
+// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct TestMeta {
@@ -45,6 +60,8 @@ struct TestMeta {
     height: u32,
     comparison_background: Option<[u8; 3]>,
     max_diff: f64,
+    /// Largest pitch the fixture may request, as GL JS passes `maxPitch` to the map.
+    max_pitch: Option<f64>,
 }
 
 impl Default for TestMeta {
@@ -54,6 +71,7 @@ impl Default for TestMeta {
             height: 512,
             comparison_background: None,
             max_diff: 0.02,
+            max_pitch: None,
         }
     }
 }
@@ -82,8 +100,13 @@ fn parse_test_meta(style_value: &Value) -> TestMeta {
                 _ => None,
             }),
         max_diff: test.get("max-diff").and_then(Value::as_f64).unwrap_or(0.02),
+        max_pitch: test.get("maxPitch").and_then(Value::as_f64),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Single test
+// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct TestOutcome {
@@ -112,16 +135,37 @@ async fn run_test(test_dir: PathBuf) -> TestOutcome {
         .to_string_lossy()
         .into_owned();
 
-    let mut result = run_test_inner(&test_dir).await;
+    let mut result = run_test_isolated(&test_dir);
     let mut attempts = 1_u8;
     while matches!(result, TestResult::Fail { .. }) && attempts < 3 {
         attempts = attempts.wrapping_add(1);
-        result = run_test_inner(&test_dir).await;
+        result = run_test_isolated(&test_dir);
     }
     TestOutcome {
         id,
         result,
         attempts,
+    }
+}
+
+/// Runs one test on the current runtime and turns a panic into an error result, so one bad
+/// fixture cannot abort the whole corpus.
+fn run_test_isolated(test_dir: &Path) -> TestResult {
+    let outcome = tokio::task::block_in_place(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokio::runtime::Handle::current().block_on(run_test_inner(test_dir))
+        }))
+    });
+    match outcome {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            TestResult::Error(format!("panicked: {message}"))
+        }
     }
 }
 
@@ -131,6 +175,7 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
     let actual_path = test_dir.join("actual.png");
     let diff_path = test_dir.join("diff.png");
 
+    // ---- Load & parse style.json ----
     let style_str = match std::fs::read_to_string(&style_path) {
         Ok(s) => s,
         Err(e) => return TestResult::Error(format!("Cannot read style.json: {e}")),
@@ -152,6 +197,7 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
         layer.index = i as u32 + 1; // Start at 1 to be > 0.0 depth clear
     }
 
+    // ---- Set up headless renderer ----
     let (kernel, renderer) = match create_headless_renderer(meta.width, meta.height, None).await {
         Ok(renderer) => renderer,
         Err(error) => {
@@ -181,17 +227,42 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
             RasterPlugin::<DefaultRasterTransferables>::default(),
         ));
     }
+    if style.terrain.is_some() {
+        plugins.push(Box::new(TerrainPlugin::<DefaultDemTransferables>::default()));
+    }
     plugins.push(Box::new(HeadlessPlugin::new(true).preserve_tile_sources()));
 
     let mut map = match HeadlessMap::new(style.clone(), renderer, kernel, plugins) {
         Ok(m) => m,
         Err(e) => return TestResult::Error(format!("HeadlessMap creation failed: {e:?}")),
     };
+    if let Some(max_pitch) = meta.max_pitch {
+        map.set_max_pitch(cgmath::Deg(max_pitch));
+    }
 
+    // ---- Process GeoJSON sources ----
     let target_coords = match map.required_tile_coords() {
         Ok(coords) => coords,
         Err(error) => {
             return TestResult::Error(format!("Cannot select source tiles: {error}"));
+        }
+    };
+    // Elevation tiles first: the elevations they hold change which tiles the view covers.
+    let dem_tiles = match load_dem_tiles(&style, &target_coords) {
+        Ok(tiles) => tiles,
+        Err(error) => return TestResult::Error(error),
+    };
+    let target_coords = if dem_tiles.is_empty() {
+        target_coords
+    } else {
+        if let Err(error) = map.load_dem_tiles(dem_tiles) {
+            return TestResult::Error(format!("Cannot load DEM tiles: {error}"));
+        }
+        match map.required_tile_coords() {
+            Ok(coords) => coords,
+            Err(error) => {
+                return TestResult::Error(format!("Cannot select source tiles: {error}"));
+            }
         }
     };
     let mut all_layers = Vec::new();
@@ -274,20 +345,23 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
                         "Vector source '{source_name}' has no tile template"
                     ));
                 };
-                for coords in
-                    source_tile_coords(&target_coords, vector_source.minzoom, vector_source.maxzoom)
-                {
+                for coords in source_tile_coords(
+                    &target_coords,
+                    0,
+                    vector_source.minzoom,
+                    vector_source.maxzoom,
+                ) {
                     let path = match local_tile_path(template, coords) {
                         Ok(path) => path,
                         Err(error) => return TestResult::Error(error),
                     };
+                    // A missing tile is a 404 in GL JS: the tile stays empty and the map
+                    // falls back to its neighbours in the pyramid.
                     let tile_data = match std::fs::read(&path) {
                         Ok(data) => data.into_boxed_slice(),
                         Err(error) => {
-                            return TestResult::Error(format!(
-                                "Cannot read vector tile {}: {error}",
-                                path.display()
-                            ));
+                            tracing::warn!(path = %path.display(), %error, "vector tile unavailable");
+                            continue;
                         }
                     };
                     for layer in &matching_layers {
@@ -318,9 +392,12 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
                         "Raster source '{source_name}' has no tile template"
                     ));
                 };
-                for coords in
-                    source_tile_coords(&target_coords, raster_source.minzoom, raster_source.maxzoom)
-                {
+                for coords in source_tile_coords(
+                    &target_coords,
+                    raster_zoom_delta(&style, style.zoom.unwrap_or_default()),
+                    raster_source.minzoom,
+                    raster_source.maxzoom,
+                ) {
                     let path = match local_tile_path(template, coords) {
                         Ok(path) => path,
                         Err(error) => return TestResult::Error(error),
@@ -328,10 +405,8 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
                     let image = match image::open(&path) {
                         Ok(image) => image.to_rgba8(),
                         Err(error) => {
-                            return TestResult::Error(format!(
-                                "Cannot read raster tile {}: {error}",
-                                path.display()
-                            ));
+                            tracing::warn!(path = %path.display(), %error, "raster tile unavailable");
+                            continue;
                         }
                     };
                     all_raster_layers.push(AvailableRasterLayerData {
@@ -341,9 +416,12 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
                     });
                 }
             }
+            // DEM tiles are fetched by the terrain pipeline, not as layer sources.
+            Source::RasterDem(_) => {}
         }
     }
 
+    // ---- Render ----
     let frame_paths = [PathBuf::from("frame_0.png"), PathBuf::from("frame_1.png")];
     for frame_path in &frame_paths {
         match std::fs::remove_file(frame_path) {
@@ -354,7 +432,8 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
             }
         }
     }
-    if let Err(error) = map.render_source_frames(all_layers, all_raster_layers, 2) {
+    if let Err(error) = map.render_frames_with_terrain(all_layers, all_raster_layers, Vec::new(), 2)
+    {
         return TestResult::Error(format!("Cannot render source tiles: {error}"));
     }
 
@@ -367,15 +446,13 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
             "Cannot move rendered frame into test output: {error}"
         ));
     }
-    if let Err(error) = unpremultiply(&actual_path) {
-        return TestResult::Error(error);
-    }
     if let Some(background) = meta.comparison_background {
         if let Err(error) = composite_opaque_background(&actual_path, background) {
             return TestResult::Error(error);
         }
     }
 
+    // ---- Compare with expected.png ----
     if !expected_path.exists() {
         return TestResult::Error(format!(
             "expected.png not found: {}",
@@ -390,9 +467,56 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
     }
 }
 
+/// Reads the DEM tiles the terrain needs for the target tiles from the local asset tree.
+///
+/// Fixtures only ship the tiles their own view needs, so a tile that is missing on disk is
+/// skipped and the mesh falls back to an ancestor or to sea level.
+fn load_dem_tiles(
+    style: &Style,
+    target_coords: &[WorldTileCoords],
+) -> Result<Vec<(WorldTileCoords, image::RgbaImage)>, String> {
+    let Some(terrain) = &style.terrain else {
+        return Ok(Vec::new());
+    };
+    let Some(Source::RasterDem(dem)) = style.sources.get(&terrain.source) else {
+        return Err(format!(
+            "Terrain source '{}' is not a raster-dem source",
+            terrain.source
+        ));
+    };
+    let Some(template) = dem.tiles.as_ref().and_then(|templates| templates.first()) else {
+        return Err(format!(
+            "Terrain source '{}' has no tile template",
+            terrain.source
+        ));
+    };
+    let minzoom = dem.minzoom.unwrap_or(0);
+    let maxzoom = dem.maxzoom.unwrap_or(22);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tiles = Vec::new();
+    for coords in target_coords {
+        let Some(coords) = dem_tile_coords(*coords, minzoom, maxzoom) else {
+            continue;
+        };
+        if !seen.insert(coords) {
+            continue;
+        }
+        let path = local_tile_path(template, coords)?;
+        match image::open(&path) {
+            Ok(image) => tiles.push((coords, image.to_rgba8())),
+            Err(error) => tracing::debug!(%coords, path = %path.display(), %error, "no DEM tile"),
+        }
+    }
+    Ok(tiles)
+}
+
 fn crate_projection_default() -> maplibre::projection::ProjectionType {
     maplibre::projection::ProjectionType::default()
 }
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
 
 fn run() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().collect();

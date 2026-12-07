@@ -17,7 +17,7 @@ pub struct SetMaskPipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetMaskPipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
+        item: &P,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(pipeline), Initialized(projection_resources))) =
@@ -29,7 +29,11 @@ impl<P: PhaseItem> RenderCommand<P> for SetMaskPipeline {
             return RenderCommandResult::Failure;
         };
         pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, projection_resources.bind_group(), &[]);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
         RenderCommandResult::Success
     }
 }
@@ -62,9 +66,9 @@ impl RenderCommand<TileMaskItem> for DrawMask {
 
         pass.set_stencil_reference(reference);
 
-        let tile_view_pattern_buffer = tile_mask
-            .buffer_range()
-            .expect("tile_view_pattern needs to be uploaded first"); // FIXME tcs
+        let Some(tile_view_pattern_buffer) = tile_mask.buffer_range() else {
+            return RenderCommandResult::Failure;
+        };
         pass.set_vertex_buffer(0, mesh.vertex_buffer().slice(..));
         pass.set_vertex_buffer(
             1,

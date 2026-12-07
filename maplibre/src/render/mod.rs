@@ -195,6 +195,7 @@ impl Renderer {
         )
         .await?;
 
+        let settings = settings.with_float_depth_if_supported(device.features());
         let surface = Surface::from_surface(surface, &adapter, window, &settings);
 
         match surface.head() {
@@ -240,6 +241,7 @@ impl Renderer {
         )
         .await?;
 
+        let settings = settings.with_float_depth_if_supported(device.features());
         let surface = Surface::from_image(&device, window, &settings);
 
         Ok(Self {
@@ -541,7 +543,7 @@ pub mod main_graph {
 }
 
 /// Labels for the "draw" graph
-mod draw_graph {
+pub mod draw_graph {
     pub const NAME: &str = "draw";
     // Labels for input nodes
     pub mod input {}
