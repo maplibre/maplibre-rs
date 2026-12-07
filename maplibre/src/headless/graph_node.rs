@@ -1,6 +1,6 @@
 use crate::{
     render::{
-        graph::{Node, NodeRunError, RenderContext, RenderGraphContext, SlotInfo},
+        graph::{Node, RenderContext},
         resource::Head,
         RenderResources,
     },
@@ -14,21 +14,20 @@ use crate::{
 pub struct CopySurfaceBufferNode;
 
 impl Node for CopySurfaceBufferNode {
-    fn input(&self) -> Vec<SlotInfo> {
-        vec![]
+    fn writes_custom_scene_depth(&self) -> bool {
+        false
     }
-
-    fn update(&mut self, _state: &mut RenderResources) {}
 
     fn run(
         &self,
-        _graph: &mut RenderGraphContext,
         RenderContext {
-            command_encoder, ..
+            device,
+            command_encoder,
+            ..
         }: &mut RenderContext,
         state: &RenderResources,
         _world: &World,
-    ) -> Result<(), NodeRunError> {
+    ) {
         let surface = state.surface();
         match surface.head() {
             Head::Headed(_) => {}
@@ -36,9 +35,9 @@ impl Node for CopySurfaceBufferNode {
                 let size = surface.size();
                 command_encoder.copy_texture_to_buffer(
                     buffered_texture.copy_texture(),
-                    wgpu::ImageCopyBuffer {
-                        buffer: buffered_texture.buffer(),
-                        layout: wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: buffered_texture.ensure_buffer(device),
+                        layout: wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(buffered_texture.bytes_per_row()),
                             rows_per_image: None,
@@ -52,7 +51,5 @@ impl Node for CopySurfaceBufferNode {
                 );
             }
         }
-
-        Ok(())
     }
 }

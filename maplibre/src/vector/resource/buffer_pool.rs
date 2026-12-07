@@ -1,7 +1,12 @@
-//! A ring-buffer like pool of [buffers](wgpu::Buffer).
+//! Paged, coalescing GPU geometry buffer pool with decoupled buffer-class slabs.
+//!
+//! Geometry layers suballocate compact GPU vertices (`V::Gpu`), `u16`/`u32` indices, shared
+//! per-layer metadata, and optional per-vertex or standalone feature metadata from independent
+//! on-demand GPU slabs up to [`BufferPoolSizes`]. Freed ranges coalesce immediately in `O(log F)`
+//! within their slab, and completely empty burst slabs return to the GPU automatically.
 
 use std::{
-    collections::{btree_map, BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     fmt::Debug,
     marker::PhantomData,
     mem::size_of,
@@ -9,149 +14,164 @@ use std::{
 };
 
 use bytemuck::Pod;
+use page::{
+    BufferSlab, ElementStrides, FmStorageKind, PageFactory, SlabAllocation, SlabDestroyer,
+    SlabRequest, VertexSlab, DEFAULT_PAGE_FEATURE_META, DEFAULT_PAGE_INDICES,
+    DEFAULT_PAGE_LAYER_META, DEFAULT_PAGE_VERTICES, NO_SLAB,
+};
 
 use crate::{
-    coords::{Quadkey, WorldTileCoords},
+    coords::WorldTileCoords,
     render::{
         resource::{BackingBufferDescriptor, Queue},
+        settings::BufferPoolSizes,
+        shaders::PoolVertex,
         tile_view_pattern::HasTile,
     },
     style::layer::StyleLayer,
-    tcs::world::World,
+    tcs::{pyramid::TilePyramid, world::World},
     vector::tessellation::OverAlignedVertexBuffer,
 };
 
-// TODO: Too low values can cause a back-and-forth between unloading and loading layers
-pub const VERTEX_SIZE: wgpu::BufferAddress = 10 * 1_000_000;
-pub const INDICES_SIZE: wgpu::BufferAddress = 10 * 1_000_000;
+/// The pattern key and index range of each run of features that share one image.
+pub type PatternRuns = Vec<(u32, Range<u32>)>;
 
-pub const FEATURE_METADATA_SIZE: wgpu::BufferAddress = 10 * 1024 * 1000;
-pub const LAYER_METADATA_SIZE: wgpu::BufferAddress = 10 * 1024;
+/// The sort key and index range of each run of features that share a key.
+pub type SortRuns = Vec<(f32, Range<u32>)>;
 
-/// This is inspired by the memory pool in Vulkan documented
-/// [here](https://gpuopen-librariesandsdks.github.io/VulkanMemoryAllocator/html/custom_memory_pools.html).
+/// Paged, address-coalescing pool of decoupled GPU geometry slabs.
 #[derive(Debug)]
-pub struct BufferPool<Q, B, V, I, TM, FM> {
-    vertices: BackingBuffer<B>,
-    indices: BackingBuffer<B>,
-    layer_metadata: BackingBuffer<B>,
-    feature_metadata: BackingBuffer<B>,
+pub struct BufferPool<Q, B, V: PoolVertex, I, TM, FM> {
+    vertex_slabs: Vec<Option<VertexSlab<B>>>,
+    index_u16_slabs: Vec<Option<BufferSlab<B>>>,
+    index_native_slabs: Vec<Option<BufferSlab<B>>>,
+    layer_slabs: Vec<Option<BufferSlab<B>>>,
+    feature_slabs: Vec<Option<BufferSlab<B>>>,
+    max_elements: BufferPoolSizes,
+    max_page_bytes: wgpu::BufferAddress,
+    page_factory: Option<PageFactory<B>>,
+    slab_destroyer: Option<SlabDestroyer<B>>,
+    decoupled_feature_metadata: bool,
+    shared_layer_metadata: bool,
+    enable_u16_indices: bool,
+    enable_u16_chunks: bool,
+    zero_initialized_slabs: bool,
 
     index: RingIndex,
-    phantom_v: PhantomData<V>,
+    shared_vertices:
+        rustc_hash::FxHashMap<(WorldTileCoords, u16, u64, u8), shared::SharedVertexAlloc>,
+    shared_layer_meta: rustc_hash::FxHashMap<
+        (u16, crate::style::StyleLayerId, u8),
+        shared_layer_meta::SharedLayerMetaAlloc,
+    >,
+    pattern_runs: rustc_hash::FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), PatternRuns>,
+    sort_runs: rustc_hash::FxHashMap<(WorldTileCoords, crate::style::StyleLayerId), SortRuns>,
+    vertex_scratch: Vec<V::Gpu>,
+    u16_index_scratch: Vec<u16>,
+    revision: u64,
+    eviction_generation: u64,
     phantom_i: PhantomData<I>,
     phantom_q: PhantomData<Q>,
     phantom_m: PhantomData<TM>,
     phantom_fm: PhantomData<FM>,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Identifies one of the four typed sub-buffers in a [`BufferPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackingBufferType {
+    /// Per-vertex positions/normals/attributes.
     Vertices,
+    /// Indexed triangle list indices.
     Indices,
+    /// Per-layer paint/index metadata.
     Metadata,
+    /// Per-vertex or per-instance feature paint metadata.
     FeatureMetadata,
 }
 
 #[derive(Debug)]
 struct BackingBuffer<B> {
-    /// The internal structure which is used for storage
     inner: B,
-    /// The size of the `inner` buffer
     inner_size: wgpu::BufferAddress,
-    typ: BackingBufferType,
 }
 
 impl<B> BackingBuffer<B> {
-    fn new(inner: B, inner_size: wgpu::BufferAddress, typ: BackingBufferType) -> Self {
-        Self {
-            inner,
-            inner_size,
-            typ,
-        }
+    fn new(inner: B, inner_size: wgpu::BufferAddress) -> Self {
+        Self { inner, inner_size }
     }
 }
 
-impl<V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<wgpu::Queue, wgpu::Buffer, V, I, TM, FM> {
-    pub fn from_device(device: &wgpu::Device) -> Self {
-        let vertex_buffer_desc = wgpu::BufferDescriptor {
-            label: Some("vertex buffer"),
-            size: size_of::<V>() as wgpu::BufferAddress * VERTEX_SIZE,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        };
-
-        let indices_buffer_desc = wgpu::BufferDescriptor {
-            label: Some("indices buffer"),
-            size: size_of::<I>() as wgpu::BufferAddress * INDICES_SIZE,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        };
-
-        let feature_metadata_desc = wgpu::BufferDescriptor {
-            label: Some("feature metadata buffer"),
-            size: size_of::<FM>() as wgpu::BufferAddress * FEATURE_METADATA_SIZE,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        };
-
-        let layer_metadata_desc = wgpu::BufferDescriptor {
-            label: Some("layer metadata buffer"),
-            size: size_of::<TM>() as wgpu::BufferAddress * LAYER_METADATA_SIZE,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        };
-
-        BufferPool::new(
-            BackingBufferDescriptor::new(
-                device.create_buffer(&vertex_buffer_desc),
-                vertex_buffer_desc.size,
-            ),
-            BackingBufferDescriptor::new(
-                device.create_buffer(&indices_buffer_desc),
-                indices_buffer_desc.size,
-            ),
-            BackingBufferDescriptor::new(
-                device.create_buffer(&layer_metadata_desc),
-                layer_metadata_desc.size,
-            ),
-            BackingBufferDescriptor::new(
-                device.create_buffer(&feature_metadata_desc),
-                feature_metadata_desc.size,
-            ),
-        )
+/// Bytes for `count` elements of `element` bytes, cut down to whole elements of the largest
+/// buffer the device creates; the pool is sized for desktop GPUs and a simulator allows less.
+fn fitting_buffer_size(
+    element: usize,
+    count: wgpu::BufferAddress,
+    largest: wgpu::BufferAddress,
+) -> wgpu::BufferAddress {
+    let element = element as wgpu::BufferAddress;
+    if element == 0 {
+        return 0;
     }
+    element.saturating_mul(count).min(largest) / element * element
 }
-impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM, FM> {
+
+impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM, FM> {
+    /// Creates a fixed single-slab pool backed by pre-created buffer descriptors.
     pub fn new(
         vertices: BackingBufferDescriptor<B>,
         indices: BackingBufferDescriptor<B>,
         layer_metadata: BackingBufferDescriptor<B>,
         feature_metadata: BackingBufferDescriptor<B>,
     ) -> Self {
+        let strides = ElementStrides::of::<V::Gpu, I, TM, FM>();
+        let fm_elems = feature_metadata
+            .inner_size
+            .checked_div(strides.feature_metadata)
+            .unwrap_or(0);
+        let (paired_fm, feature_slabs) = if strides.feature_metadata > 0 {
+            (Some(feature_metadata), Vec::new())
+        } else {
+            (
+                None,
+                vec![Some(BufferSlab::new(
+                    feature_metadata,
+                    strides.feature_metadata,
+                ))],
+            )
+        };
+        let v_slab = VertexSlab::new(vertices, paired_fm, strides);
+        let i_slab = BufferSlab::new(indices, strides.index);
+        let lm_slab = BufferSlab::new(layer_metadata, strides.layer_metadata);
+        let max_elements = BufferPoolSizes {
+            vertices: v_slab.element_capacity,
+            indices: i_slab.element_capacity,
+            layer_metadata: lm_slab.element_capacity,
+            feature_metadata: fm_elems,
+        };
         Self {
-            vertices: BackingBuffer::new(
-                vertices.buffer,
-                vertices.inner_size,
-                BackingBufferType::Vertices,
-            ),
-            indices: BackingBuffer::new(
-                indices.buffer,
-                indices.inner_size,
-                BackingBufferType::Indices,
-            ),
-            layer_metadata: BackingBuffer::new(
-                layer_metadata.buffer,
-                layer_metadata.inner_size,
-                BackingBufferType::Metadata,
-            ),
-            feature_metadata: BackingBuffer::new(
-                feature_metadata.buffer,
-                feature_metadata.inner_size,
-                BackingBufferType::FeatureMetadata,
-            ),
+            vertex_slabs: vec![Some(v_slab)],
+            index_u16_slabs: Vec::new(),
+            index_native_slabs: vec![Some(i_slab)],
+            layer_slabs: vec![Some(lm_slab)],
+            feature_slabs,
+            max_elements,
+            max_page_bytes: u64::MAX,
+            page_factory: None,
+            slab_destroyer: None,
+            decoupled_feature_metadata: false,
+            shared_layer_metadata: false,
+            enable_u16_indices: false,
+            enable_u16_chunks: false,
+            zero_initialized_slabs: false,
             index: RingIndex::new(),
-            phantom_v: Default::default(),
+            shared_vertices: Default::default(),
+            shared_layer_meta: Default::default(),
+            pattern_runs: Default::default(),
+            sort_runs: Default::default(),
+            vertex_scratch: Vec::new(),
+            u16_index_scratch: Vec::new(),
+            revision: 0,
+            eviction_generation: 0,
             phantom_i: Default::default(),
             phantom_q: Default::default(),
             phantom_m: Default::default(),
@@ -159,61 +179,205 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         }
     }
 
-    pub fn clear(&mut self) {
-        self.index.clear()
+    /// Creates an on-demand paged pool that allocates decoupled slabs lazily through `factory` up
+    /// to `sizes` total elements, with each individual buffer capped at `max_page_bytes`.
+    pub fn with_page_factory(
+        sizes: BufferPoolSizes,
+        max_page_bytes: wgpu::BufferAddress,
+        factory: impl Fn(BackingBufferType, wgpu::BufferAddress) -> B + 'static,
+    ) -> Self {
+        let has_any = !sizes.is_empty() && size_of::<V::Gpu>() > 0 && size_of::<I>() > 0;
+        Self {
+            vertex_slabs: Vec::new(),
+            index_u16_slabs: Vec::new(),
+            index_native_slabs: Vec::new(),
+            layer_slabs: Vec::new(),
+            feature_slabs: Vec::new(),
+            max_elements: sizes,
+            max_page_bytes,
+            page_factory: has_any.then(|| PageFactory(Box::new(factory))),
+            slab_destroyer: None,
+            decoupled_feature_metadata: sizes.feature_metadata < sizes.vertices,
+            shared_layer_metadata: false,
+            enable_u16_indices: false,
+            enable_u16_chunks: false,
+            zero_initialized_slabs: false,
+            index: RingIndex::new(),
+            shared_vertices: Default::default(),
+            shared_layer_meta: Default::default(),
+            pattern_runs: Default::default(),
+            sort_runs: Default::default(),
+            vertex_scratch: Vec::new(),
+            u16_index_scratch: Vec::new(),
+            revision: 0,
+            eviction_generation: 0,
+            phantom_i: Default::default(),
+            phantom_q: Default::default(),
+            phantom_m: Default::default(),
+            phantom_fm: Default::default(),
+        }
     }
 
-    #[cfg(test)]
-    fn available_space(&self, typ: BackingBufferType) -> wgpu::BufferAddress {
-        let gap = self.index.find_largest_gap(
-            typ,
-            match typ {
-                BackingBufferType::Vertices => &self.vertices,
-                BackingBufferType::Indices => &self.indices,
-                BackingBufferType::Metadata => &self.layer_metadata,
-                BackingBufferType::FeatureMetadata => &self.feature_metadata,
+    /// Number of currently allocated vertex backing slabs.
+    pub fn page_count(&self) -> usize {
+        self.vertex_slabs
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+
+    /// Whether the pool holds non-zero vertex and index backing capacity.
+    pub fn has_capacity(&self) -> bool {
+        self.max_elements.vertices > 0
+            && self.max_elements.indices > 0
+            && size_of::<V::Gpu>() > 0
+            && size_of::<I>() > 0
+    }
+
+    /// Releases GPU geometry when the tile data and its glyph atlas leave the CPU cache.
+    pub fn remove_tile(&mut self, coords: WorldTileCoords) {
+        self.remove_tile_with_queue(coords, None);
+    }
+
+    /// Releases GPU geometry for `coords`, cancelling staged writes on reclaimed empty slabs.
+    pub fn remove_tile_with_queue(&mut self, coords: WorldTileCoords, queue: Option<&Q>) {
+        self.remove_tile_inner(coords, queue, true);
+    }
+
+    /// Releases GPU geometry for an already-evicted tile whose `World` entity has been removed,
+    /// preserving `eviction_generation` so surviving tiles keep their `uploaded_stamp` fast path.
+    pub fn remove_evicted_tile_with_queue(&mut self, coords: WorldTileCoords, queue: Option<&Q>) {
+        self.remove_tile_inner(coords, queue, false);
+    }
+
+    fn remove_tile_inner(
+        &mut self,
+        coords: WorldTileCoords,
+        queue: Option<&Q>,
+        bump_eviction: bool,
+    ) {
+        self.pattern_runs.retain(|(tile, _), _| *tile != coords);
+        self.sort_runs.retain(|(tile, _), _| *tile != coords);
+        let removed = self.index.remove_tile(coords);
+        if !removed.is_empty() {
+            for entry in &removed {
+                self.free_entry_ranges(entry);
             }
-            .inner_size,
-        );
-
-        gap.end - gap.start
+            let keep_spare = usize::from(!cfg!(target_arch = "wasm32"));
+            self.reclaim_empty_pages_with_queue(keep_spare, queue);
+            self.revision = self.revision.wrapping_add(1);
+            if bump_eviction {
+                self.eviction_generation = self.eviction_generation.wrapping_add(1);
+            }
+        }
     }
 
-    pub fn vertices(&self) -> &B {
-        &self.vertices.inner
+    /// Removes one style layer without evicting other sources at the same coordinates.
+    pub fn remove_layer(&mut self, coords: WorldTileCoords, id: &str) {
+        let layer_id = crate::style::StyleLayerId::intern(id);
+        self.pattern_runs.remove(&(coords, layer_id));
+        self.sort_runs.remove(&(coords, layer_id));
+        let removed = self.index.remove_layer(coords, layer_id, None);
+        if !removed.is_empty() {
+            for entry in &removed {
+                self.free_entry_ranges(entry);
+            }
+            let keep_spare = usize::from(!cfg!(target_arch = "wasm32"));
+            self.reclaim_empty_pages(keep_spare);
+            self.revision = self.revision.wrapping_add(1);
+            self.eviction_generation = self.eviction_generation.wrapping_add(1);
+        }
     }
 
-    pub fn indices(&self) -> &B {
-        &self.indices.inner
+    /// Records, or with `None` forgets, the pattern runs of a layer's geometry.
+    pub fn set_pattern_runs(
+        &mut self,
+        coords: WorldTileCoords,
+        id: &str,
+        runs: Option<PatternRuns>,
+    ) {
+        let layer_id = crate::style::StyleLayerId::intern(id);
+        match runs {
+            Some(runs) => {
+                if self.pattern_runs.get(&(coords, layer_id)) == Some(&runs) {
+                    return;
+                }
+                self.pattern_runs.insert((coords, layer_id), runs);
+            }
+            None => {
+                self.pattern_runs.remove(&(coords, layer_id));
+            }
+        };
     }
 
-    pub fn metadata(&self) -> &B {
-        &self.layer_metadata.inner
+    /// Records, or with `None` forgets, the sort runs of a layer's geometry.
+    pub fn set_sort_runs(&mut self, coords: WorldTileCoords, id: &str, runs: Option<SortRuns>) {
+        let layer_id = crate::style::StyleLayerId::intern(id);
+        match runs {
+            Some(runs) => {
+                if self.sort_runs.get(&(coords, layer_id)) == Some(&runs) {
+                    return;
+                }
+                self.sort_runs.insert((coords, layer_id), runs);
+            }
+            None => {
+                self.sort_runs.remove(&(coords, layer_id));
+            }
+        };
     }
 
-    pub fn feature_metadata(&self) -> &B {
-        &self.feature_metadata.inner
+    /// The sort runs of a layer's geometry, when its features draw in the order of a sort key
+    /// across tiles.
+    #[inline]
+    pub fn sort_runs(&self, coords: WorldTileCoords, id: &str) -> Option<&[(f32, Range<u32>)]> {
+        self.sort_runs_by_id(coords, crate::style::StyleLayerId::intern(id))
     }
 
-    /// The VertexBuffers can contain padding elements. Not everything from a VertexBuffers is usable.
-    /// The function returns the `bytes` and `aligned_bytes`. See [`OverAlignedVertexBuffer`].
-    fn align(
-        stride: wgpu::BufferAddress,
-        elements: wgpu::BufferAddress,
-        usable_elements: wgpu::BufferAddress,
-    ) -> (wgpu::BufferAddress, wgpu::BufferAddress) {
-        let bytes = elements * stride;
-
-        let usable_bytes = (usable_elements * stride) as wgpu::BufferAddress;
-
-        let align = wgpu::COPY_BUFFER_ALIGNMENT;
-        let padding = (align - usable_bytes % align) % align;
-
-        let aligned_bytes = usable_bytes + padding;
-
-        (bytes, aligned_bytes)
+    /// Zero-allocation [`StyleLayerId`](crate::style::StyleLayerId) lookup for [`Self::sort_runs`].
+    #[inline]
+    pub fn sort_runs_by_id(
+        &self,
+        coords: WorldTileCoords,
+        id: crate::style::StyleLayerId,
+    ) -> Option<&[(f32, Range<u32>)]> {
+        self.sort_runs.get(&(coords, id)).map(Vec::as_slice)
     }
 
+    /// The pattern runs of a layer's geometry, when its pattern varies by feature.
+    #[inline]
+    pub fn pattern_runs(&self, coords: WorldTileCoords, id: &str) -> Option<&[(u32, Range<u32>)]> {
+        self.pattern_runs_by_id(coords, crate::style::StyleLayerId::intern(id))
+    }
+
+    /// Zero-allocation [`StyleLayerId`](crate::style::StyleLayerId) lookup for [`Self::pattern_runs`].
+    #[inline]
+    pub fn pattern_runs_by_id(
+        &self,
+        coords: WorldTileCoords,
+        id: crate::style::StyleLayerId,
+    ) -> Option<&[(u32, Range<u32>)]> {
+        if self.pattern_runs.is_empty() {
+            return None;
+        }
+        self.pattern_runs.get(&(coords, id)).map(Vec::as_slice)
+    }
+
+    /// Number of allocations so far; changes whenever the geometry held changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Monotonic counter incremented whenever resident GPU layers are evicted or removed.
+    pub fn eviction_generation(&self) -> u64 {
+        self.eviction_generation
+    }
+
+    /// Returns `true` when all backing sub-allocation capacities are zero.
+    pub fn is_empty(&self) -> bool {
+        self.max_elements.is_empty()
+    }
+
+    /// Style layer IDs currently resident at `coords`.
     pub fn get_loaded_style_layers_at(&self, coords: WorldTileCoords) -> Option<HashSet<&str>> {
         self.index.get_layers(coords).map(|layers| {
             layers
@@ -223,499 +387,108 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         })
     }
 
-    /// Allocates
-    /// * `geometry`
-    /// * `layer_metadata` and
-    /// * `feature_metadata` for a layer. This function is able to dynamically evict layers if there
-    /// is not enough space available.
-    #[tracing::instrument(skip_all)]
-    pub fn allocate_layer_geometry(
-        &mut self,
-        queue: &Q,
+    /// Interned [`StyleLayerId`](crate::style::StyleLayerId)s currently resident at `coords`.
+    pub fn loaded_style_layer_ids_at(
+        &self,
         coords: WorldTileCoords,
-        style_layer: StyleLayer,
-        geometry: &OverAlignedVertexBuffer<V, I>,
-        layer_metadata: TM,
-        feature_metadata: &[FM],
-    ) {
-        let vertices_stride = size_of::<V>() as wgpu::BufferAddress;
-        let indices_stride = size_of::<I>() as wgpu::BufferAddress;
-        let layer_metadata_stride = size_of::<TM>() as wgpu::BufferAddress;
-        let feature_metadata_stride = size_of::<FM>() as wgpu::BufferAddress;
-
-        let (vertices_bytes, aligned_vertices_bytes) = Self::align(
-            vertices_stride,
-            geometry.buffer.vertices.len() as wgpu::BufferAddress,
-            geometry.buffer.vertices.len() as wgpu::BufferAddress,
-        );
-        let (indices_bytes, aligned_indices_bytes) = Self::align(
-            indices_stride,
-            geometry.buffer.indices.len() as wgpu::BufferAddress,
-            geometry.usable_indices as wgpu::BufferAddress,
-        );
-        let (layer_metadata_bytes, aligned_layer_metadata_bytes) =
-            Self::align(layer_metadata_stride, 1, 1);
-
-        let (feature_metadata_bytes, aligned_feature_metadata_bytes) = Self::align(
-            feature_metadata_stride,
-            feature_metadata.len() as wgpu::BufferAddress,
-            feature_metadata.len() as wgpu::BufferAddress,
-        );
-
-        if feature_metadata_bytes != aligned_feature_metadata_bytes {
-            // TODO: align if not aligned?
-            panic!(
-                "feature_metadata is not aligned. This should not happen as long as size_of::<FM>() is a multiple of the alignment."
-            )
-        }
-
-        let maybe_entry = IndexEntry {
-            coords,
-            style_layer,
-            buffer_vertices: self.index.make_room(
-                vertices_bytes,
-                self.vertices.typ,
-                self.vertices.inner_size,
-            ),
-            buffer_indices: self.index.make_room(
-                indices_bytes,
-                self.indices.typ,
-                self.indices.inner_size,
-            ),
-            usable_indices: geometry.usable_indices,
-            buffer_layer_metadata: self.index.make_room(
-                layer_metadata_bytes,
-                self.layer_metadata.typ,
-                self.layer_metadata.inner_size,
-            ),
-            buffer_feature_metadata: self.index.make_room(
-                feature_metadata_bytes,
-                self.feature_metadata.typ,
-                self.feature_metadata.inner_size,
-            ),
-        };
-
-        // write_buffer() is the preferred method for WASM: https://toji.github.io/webgpu-best-practices/buffer-uploads.html#when-in-doubt-writebuffer
-        queue.write_buffer(
-            &self.vertices.inner,
-            maybe_entry.buffer_vertices.start,
-            &bytemuck::cast_slice(&geometry.buffer.vertices)[0..aligned_vertices_bytes as usize],
-        );
-
-        queue.write_buffer(
-            &self.indices.inner,
-            maybe_entry.buffer_indices.start,
-            &bytemuck::cast_slice(&geometry.buffer.indices)[0..aligned_indices_bytes as usize],
-        );
-
-        queue.write_buffer(
-            &self.layer_metadata.inner,
-            maybe_entry.buffer_layer_metadata.start,
-            &bytemuck::cast_slice(&[layer_metadata])[0..aligned_layer_metadata_bytes as usize],
-        );
-
-        queue.write_buffer(
-            &self.feature_metadata.inner,
-            maybe_entry.buffer_feature_metadata.start,
-            &bytemuck::cast_slice(feature_metadata)[0..aligned_feature_metadata_bytes as usize],
-        );
-
-        self.index.push_back(maybe_entry);
+    ) -> rustc_hash::FxHashSet<crate::style::StyleLayerId> {
+        self.index
+            .get_layers(coords)
+            .map(|layers| layers.iter().map(|entry| entry.style_layer_id).collect())
+            .unwrap_or_default()
     }
 
-    #[tracing::instrument(skip_all)]
-    pub fn update_layer_metadata(&self, queue: &Q, entry: &IndexEntry, layer_metadata: TM) {
-        let layer_metadata_stride = size_of::<TM>() as wgpu::BufferAddress; // TODO: deduplicate
-        let (layer_metadata_bytes, aligned_layer_metadata_bytes) =
-            Self::align(layer_metadata_stride, 1, 1);
-
-        if entry.buffer_layer_metadata.end - entry.buffer_layer_metadata.start
-            != layer_metadata_bytes
-        {
-            panic!("Updated layer metadata has wrong size!");
-        }
-
-        queue.write_buffer(
-            &self.layer_metadata.inner,
-            entry.buffer_layer_metadata.start,
-            &bytemuck::cast_slice(&[layer_metadata])[0..aligned_layer_metadata_bytes as usize],
-        );
+    /// Whether `style_layer_id` has resident GPU geometry at `coords`.
+    pub fn has_layer(&self, coords: WorldTileCoords, style_layer_id: &str) -> bool {
+        let id = crate::style::StyleLayerId::intern(style_layer_id);
+        self.index
+            .get_layers(coords)
+            .is_some_and(|layers| layers.iter().any(|entry| entry.style_layer_id == id))
     }
 
-    #[tracing::instrument(skip_all)]
-    pub fn update_feature_metadata(&self, queue: &Q, entry: &IndexEntry, feature_metadata: &[FM]) {
-        let feature_metadata_stride = size_of::<FM>() as wgpu::BufferAddress; // TODO: deduplicate
-
-        let (feature_metadata_bytes, aligned_feature_metadata_bytes) = Self::align(
-            feature_metadata_stride,
-            feature_metadata.len() as wgpu::BufferAddress,
-            feature_metadata.len() as wgpu::BufferAddress,
-        );
-
-        if entry.buffer_feature_metadata.end - entry.buffer_feature_metadata.start
-            != feature_metadata_bytes
-        {
-            panic!("Updated feature metadata has wrong size!");
-        }
-
-        if feature_metadata_bytes != aligned_feature_metadata_bytes {
-            // FIXME: align if not aligned?
-            panic!(
-                "feature_metadata is not aligned. This should not happen as long as size_of::<FM>() is a multiple of the alignment."
-            )
-        }
-
-        queue.write_buffer(
-            &self.feature_metadata.inner,
-            entry.buffer_feature_metadata.start,
-            &bytemuck::cast_slice(feature_metadata)[0..aligned_feature_metadata_bytes as usize],
-        );
-    }
-
+    /// Borrows the spatial/temporal index of resident allocations.
     pub fn index(&self) -> &RingIndex {
         &self.index
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct IndexEntry {
-    pub coords: WorldTileCoords, // TODO: replace with generic key
-    pub style_layer: StyleLayer, // TODO: remove
-    // Range of bytes within the backing buffer for vertices
-    buffer_vertices: Range<wgpu::BufferAddress>,
-    // Range of bytes within the backing buffer for indices
-    buffer_indices: Range<wgpu::BufferAddress>,
-    // Range of bytes within the backing buffer for metadata
-    buffer_layer_metadata: Range<wgpu::BufferAddress>,
-    // Range of bytes within the backing buffer for feature metadata
-    buffer_feature_metadata: Range<wgpu::BufferAddress>,
-    // Amount of actually usable indices. Each index has the size/format `IndexDataType`.
-    // Can be lower than size(buffer_indices) / indices_stride because of alignment.
-    usable_indices: u32,
-}
-
-impl IndexEntry {
-    pub fn indices_range(&self) -> Range<u32> {
-        0..self.usable_indices
-    }
-
-    pub fn indices_buffer_range(&self) -> Range<wgpu::BufferAddress> {
-        self.buffer_indices.clone()
-    }
-
-    pub fn vertices_buffer_range(&self) -> Range<wgpu::BufferAddress> {
-        self.buffer_vertices.clone()
-    }
-
-    pub fn layer_metadata_buffer_range(&self) -> Range<wgpu::BufferAddress> {
-        self.buffer_layer_metadata.clone()
-    }
-
-    pub fn feature_metadata_buffer_range(&self) -> Range<wgpu::BufferAddress> {
-        self.buffer_feature_metadata.clone()
-    }
-}
-
-#[derive(Debug)]
-pub struct RingIndexEntry {
-    layers: VecDeque<IndexEntry>,
-}
-
-#[derive(Debug)]
-pub struct RingIndex {
-    tree_index: BTreeMap<Quadkey, RingIndexEntry>,
-    linear_index: VecDeque<Quadkey>,
-}
-
-impl RingIndex {
-    pub fn new() -> Self {
-        Self {
-            tree_index: Default::default(),
-            linear_index: Default::default(),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.linear_index.clear();
-        self.tree_index.clear();
-    }
-
-    pub fn front(&self) -> Option<&IndexEntry> {
-        self.linear_index.front().and_then(|key| {
-            self.tree_index
-                .get(key)
-                .and_then(|entry| entry.layers.front())
-        })
-    }
-
-    pub fn back(&self) -> Option<&IndexEntry> {
-        self.linear_index.back().and_then(|key| {
-            self.tree_index
-                .get(key)
-                .and_then(|entry| entry.layers.back())
-        })
-    }
-
-    pub fn get_layers(&self, coords: WorldTileCoords) -> Option<&VecDeque<IndexEntry>> {
-        coords
-            .build_quad_key()
-            .and_then(|key| self.tree_index.get(&key))
-            .map(|entry| &entry.layers)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = &IndexEntry>> + '_ {
-        self.linear_index
-            .iter()
-            .flat_map(|key| self.tree_index.get(key).map(|entry| entry.layers.iter()))
-    }
-
-    fn pop_front(&mut self) -> Option<IndexEntry> {
-        if let Some(entry) = self
-            .linear_index
-            .pop_front()
-            .and_then(|key| self.tree_index.get_mut(&key))
-        {
-            entry.layers.pop_front()
-        } else {
-            None
-        }
-    }
-
-    fn push_back(&mut self, entry: IndexEntry) {
-        if let Some(key) = entry.coords.build_quad_key() {
-            match self.tree_index.entry(key) {
-                btree_map::Entry::Vacant(index_entry) => {
-                    index_entry.insert(RingIndexEntry {
-                        layers: VecDeque::from([entry]),
-                    });
-                }
-                btree_map::Entry::Occupied(mut index_entry) => {
-                    index_entry.get_mut().layers.push_back(entry);
+impl<Q, B, V: PoolVertex, I, TM, FM> Drop for BufferPool<Q, B, V, I, TM, FM> {
+    fn drop(&mut self) {
+        if let Some(destroyer) = &self.slab_destroyer {
+            for slab in self.vertex_slabs.iter().flatten() {
+                (destroyer.0)(&slab.vertices.inner);
+                if let Some(fm) = &slab.paired_fm {
+                    (destroyer.0)(&fm.inner);
                 }
             }
-
-            self.linear_index.push_back(key)
-        } else {
-            unreachable!() // TODO handle
-        }
-    }
-
-    fn make_room(
-        &mut self,
-        new_data: wgpu::BufferAddress,
-        typ: BackingBufferType,
-        inner_size: wgpu::BufferAddress,
-    ) -> Range<wgpu::BufferAddress> {
-        if new_data > inner_size {
-            panic!("can not allocate because backing buffer {typ:?} are too small")
-        }
-
-        let mut available_gap = self.find_largest_gap(typ, inner_size);
-
-        while new_data > available_gap.end - available_gap.start {
-            // no more space, we need to evict items
-            if self.pop_front().is_some() {
-                available_gap = self.find_largest_gap(typ, inner_size);
-            } else {
-                panic!("evicted even though index is empty")
+            for slab in self
+                .index_u16_slabs
+                .iter()
+                .flatten()
+                .chain(self.index_native_slabs.iter().flatten())
+                .chain(self.layer_slabs.iter().flatten())
+                .chain(self.feature_slabs.iter().flatten())
+            {
+                (destroyer.0)(&slab.buffer.inner);
             }
-        }
-
-        available_gap.start..available_gap.start + new_data
-    }
-
-    fn find_largest_gap(
-        &self,
-        typ: BackingBufferType,
-        inner_size: wgpu::BufferAddress,
-    ) -> Range<wgpu::BufferAddress> {
-        let start = self.front().map(|first| match typ {
-            BackingBufferType::Vertices => first.buffer_vertices.start,
-            BackingBufferType::Indices => first.buffer_indices.start,
-            BackingBufferType::Metadata => first.buffer_layer_metadata.start,
-            BackingBufferType::FeatureMetadata => first.buffer_feature_metadata.start,
-        });
-        let end = self.back().map(|first| match typ {
-            BackingBufferType::Vertices => first.buffer_vertices.end,
-            BackingBufferType::Indices => first.buffer_indices.end,
-            BackingBufferType::Metadata => first.buffer_layer_metadata.end,
-            BackingBufferType::FeatureMetadata => first.buffer_feature_metadata.end,
-        });
-
-        if let Some(start) = start {
-            if let Some(end) = end {
-                if end > start {
-                    // we haven't wrapped yet in the ring buffer
-
-                    let gap_from_start = 0..start; // gap from beginning to first entry
-                    let gap_to_end = end..inner_size;
-
-                    if gap_to_end.end - gap_to_end.start > gap_from_start.end - gap_from_start.start
-                    {
-                        gap_to_end
-                    } else {
-                        gap_from_start
-                    }
-                } else {
-                    // we already wrapped in the ring buffer
-                    // we choose the gab between the two
-                    end..start
-                }
-            } else {
-                unreachable!()
-            }
-        } else {
-            0..inner_size
         }
     }
 }
 
-impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> HasTile for BufferPool<Q, B, V, I, TM, FM> {
+impl<Q: Queue<B>, B, V: PoolVertex, I: Pod, TM: Pod, FM: Pod> HasTile
+    for BufferPool<Q, B, V, I, TM, FM>
+{
     fn has_tile(&self, coords: WorldTileCoords, _world: &World) -> bool {
         self.index().get_layers(coords).is_some()
     }
-}
 
-impl Default for RingIndex {
-    fn default() -> Self {
-        Self::new()
+    fn nearest_ancestor_candidate(
+        &self,
+        coords: WorldTileCoords,
+        _world: &World,
+    ) -> Option<WorldTileCoords> {
+        self.index()
+            .pyramid()
+            .nearest_ancestor(coords)
+            .map(|(ancestor, _)| ancestor)
+    }
+
+    fn has_descendant_candidates(
+        &self,
+        coords: WorldTileCoords,
+        max_depth: usize,
+        _world: &World,
+    ) -> bool {
+        self.index().pyramid().has_descendants(coords, max_depth)
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "live IndexEntry always references an allocated slab"
+)]
+fn live_slab<T>(slabs: &[Option<T>], page: u16) -> &T {
+    slabs
+        .get(usize::from(page))
+        .and_then(Option::as_ref)
+        .expect("live IndexEntry always references an allocated slab")
+}
+
+mod allocation_error;
+mod allocator;
+mod device;
+mod growth;
+mod index;
+mod page;
+mod prepacked;
+mod reclaim;
+mod shared;
+mod shared_layer_meta;
+mod u16_chunks;
+mod updates;
+mod upload;
+pub use allocation_error::AllocationError;
+pub use index::{IndexEntry, RingIndex};
+pub use upload::{LayerGeometryUpload, UniformLayerUpload};
 #[cfg(test)]
-mod tests {
-    use lyon::tessellation::VertexBuffers;
-
-    use crate::{
-        coords::ZoomLevel,
-        render::resource::{BackingBufferDescriptor, Queue},
-        style::layer::StyleLayer,
-        vector::resource::{BackingBufferType, BufferPool},
-    };
-
-    #[derive(Debug)]
-    struct TestBuffer {
-        size: wgpu::BufferAddress,
-    }
-    struct TestQueue;
-
-    impl Queue<TestBuffer> for TestQueue {
-        fn write_buffer(&self, buffer: &TestBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
-            if offset + data.len() as wgpu::BufferAddress > buffer.size {
-                panic!("write out of bounds");
-            }
-        }
-    }
-
-    #[repr(C)]
-    #[derive(Default, Copy, Clone, bytemuck_derive::Pod, bytemuck_derive::Zeroable)]
-    struct TestVertex {
-        data: [u8; 24],
-    }
-
-    fn create_48byte() -> Vec<TestVertex> {
-        vec![TestVertex::default(), TestVertex::default()]
-    }
-
-    fn create_24byte() -> Vec<TestVertex> {
-        vec![TestVertex::default()]
-    }
-
-    #[test]
-    fn test_allocate() {
-        let mut pool: BufferPool<TestQueue, TestBuffer, TestVertex, u32, u32, u32> =
-            BufferPool::new(
-                BackingBufferDescriptor::new(TestBuffer { size: 128 }, 128),
-                BackingBufferDescriptor::new(TestBuffer { size: 128 }, 128),
-                BackingBufferDescriptor::new(TestBuffer { size: 128 }, 128),
-                BackingBufferDescriptor::new(TestBuffer { size: 128 }, 128),
-            );
-
-        let queue = TestQueue {};
-        let style_layer = StyleLayer::default();
-
-        let mut data48bytes = VertexBuffers::new();
-        data48bytes.vertices.append(&mut create_48byte());
-        data48bytes.indices.append(&mut vec![1, 2, 3, 4]);
-        let data48bytes_aligned = data48bytes.into();
-
-        let mut data24bytes = VertexBuffers::new();
-        data24bytes.vertices.append(&mut create_24byte());
-        data24bytes.indices.append(&mut vec![1, 2, 3, 4]);
-        let data24bytes_aligned = data24bytes.into();
-
-        for _ in 0..2 {
-            pool.allocate_layer_geometry(
-                &queue,
-                (0, 0, ZoomLevel::default()).into(),
-                style_layer.clone(),
-                &data48bytes_aligned,
-                2,
-                &[],
-            );
-        }
-        assert_eq!(
-            128 - 2 * 48,
-            pool.available_space(BackingBufferType::Vertices)
-        );
-
-        pool.allocate_layer_geometry(
-            &queue,
-            (0, 0, ZoomLevel::default()).into(),
-            style_layer.clone(),
-            &data24bytes_aligned,
-            2,
-            &[],
-        );
-        assert_eq!(
-            128 - 2 * 48 - 24,
-            pool.available_space(BackingBufferType::Vertices)
-        );
-        println!("{:?}", pool.index);
-
-        pool.allocate_layer_geometry(
-            &queue,
-            (0, 0, ZoomLevel::default()).into(),
-            style_layer.clone(),
-            &data24bytes_aligned,
-            2,
-            &[],
-        );
-        // appended now at the beginning
-        println!("{:?}", pool.index);
-        assert_eq!(24, pool.available_space(BackingBufferType::Vertices));
-
-        pool.allocate_layer_geometry(
-            &queue,
-            (0, 0, ZoomLevel::default()).into(),
-            style_layer.clone(),
-            &data24bytes_aligned,
-            2,
-            &[],
-        );
-        println!("{:?}", pool.index);
-        assert_eq!(0, pool.available_space(BackingBufferType::Vertices));
-
-        pool.allocate_layer_geometry(
-            &queue,
-            (0, 0, ZoomLevel::default()).into(),
-            style_layer.clone(),
-            &data24bytes_aligned,
-            2,
-            &[],
-        );
-        println!("{:?}", pool.index);
-        assert_eq!(24, pool.available_space(BackingBufferType::Vertices));
-
-        pool.allocate_layer_geometry(
-            &queue,
-            (0, 0, ZoomLevel::default()).into(),
-            style_layer,
-            &data24bytes_aligned,
-            2,
-            &[],
-        );
-        println!("{:?}", pool.index);
-        assert_eq!(0, pool.available_space(BackingBufferType::Vertices));
-    }
-}
+mod tests;

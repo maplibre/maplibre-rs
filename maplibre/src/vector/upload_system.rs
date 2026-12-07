@@ -2,163 +2,240 @@
 
 use crate::{
     context::MapContext,
-    coords::ViewRegion,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        shaders::{FillShaderFeatureMetadata, ShaderLayerMetadata, Vec4f32},
-        tile_view_pattern::DEFAULT_TILE_SIZE,
-        view_state::ViewStatePadding,
+        memory_budget::FrameUploads,
         Renderer,
     },
-    style::{layer::LayerPaint, Style},
-    tcs::{
-        system::{SystemError, SystemResult},
-        tiles::Tiles,
-    },
-    vector::{
-        AvailableVectorLayerBucket, VectorBufferPool, VectorLayerBucket, VectorLayerBucketComponent,
-    },
+    style::Style,
+    tcs::system::{SystemError, SystemResult},
+    vector::{VectorBufferPool, VectorLayerBucketComponent},
 };
+
+mod bucket;
+mod frame_state;
+mod metadata;
+pub(crate) mod paint;
+mod shared_fallback;
+pub(crate) mod sources;
+pub(crate) mod style_refresh;
+mod tile_pass;
+
+use bucket::SharedStyleLayers;
+pub(crate) use frame_state::drape_paint_zoom;
+use frame_state::{frame_paint, VectorPaintFrame};
+#[cfg(test)]
+use metadata::{metadata_for_layer, pattern_runs, sort_runs};
+#[cfg(all(test, feature = "headless"))]
+use tile_pass::upload_tessellated_layer;
+use tile_pass::{
+    upload_tessellated_layer_with_uncovered, TessellatedUploadPlan, TessellatedUploadState,
+};
+
+#[cfg(feature = "geojson")]
+type DynPoints = crate::geojson::update::dynamic_points::DynamicPointGeoJson;
+#[cfg(not(feature = "geojson"))]
+#[derive(Default)]
+struct DynPoints;
+
+#[inline]
+fn layer_is_dynamic_circle(style: &Style, style_layer: &crate::style::layer::StyleLayer) -> bool {
+    #[cfg(feature = "geojson")]
+    {
+        crate::geojson::update::dynamic_points::uses_dynamic_circle_metadata(style, style_layer)
+    }
+    #[cfg(not(feature = "geojson"))]
+    {
+        let _ = (style, style_layer);
+        false
+    }
+}
 
 pub fn upload_system(
     MapContext {
         world,
         style,
         view_state,
-        renderer: Renderer { device, queue, .. },
+        renderer: Renderer {
+            queue, settings, ..
+        },
         ..
     }: &mut MapContext,
 ) -> SystemResult {
-    let Some(Initialized(buffer_pool)) = world
+    let Some(pool_state) = world.resources.get::<Eventually<VectorBufferPool>>() else {
+        return Ok(());
+    };
+    if !matches!(pool_state, Initialized(_)) {
+        return Err(SystemError::Dependencies);
+    }
+    if settings.buffer_pools.is_empty()
+        || crate::render::eye_covering::EyeInFrame::reuses_content(world)
+    {
+        super::request_system::clear_upload_permits(world);
+        return Ok(());
+    }
+    let (paint_frame, previous_paint) = frame_paint(world, style, view_state);
+    let refresh_paint = previous_paint != Some(paint_frame);
+    let upload_sources = sources::frame_sources_and_painted_mut(world, style, view_state)?;
+    let has_pending_uploads =
+        has_pending_vector_uploads(world, style, &upload_sources.source_tiles)?;
+    let permit_source_set = super::request_system::snapshot_permit_sources(
+        world,
+        has_pending_uploads,
+        &upload_sources.source_tiles,
+    );
+    let terrain_booting = style.terrain.is_some()
+        && world
+            .resources
+            .get::<crate::terrain::request_system::DrapeRequests>()
+            .is_none_or(|requests| requests.0.is_empty());
+    if has_pending_uploads && !terrain_booting {
+        crate::render::systems::retention_system::evict_before_upload(
+            world,
+            style,
+            view_state,
+            queue,
+            settings.tight_tile_requests,
+            &upload_sources.painted_tiles,
+        );
+    }
+    let (spatial, changed) =
+        super::structures::for_frame(world, style, &upload_sources.painted_tiles);
+    init_upload_resources(world);
+    #[cfg(feature = "geojson")]
+    crate::geojson::update::dynamic_points::ensure_seeded_for_style(world, style);
+    let dirty_style_applied = style_refresh::apply_dirty_style(world, style, queue, paint_frame);
+    let retain_loaded_tiles = world
         .resources
-        .query_mut::<&mut Eventually<VectorBufferPool>>()
+        .get::<crate::render::systems::retention_system::RetainLoadedTiles>()
+        .is_some();
+    let Some((Initialized(buffer_pool), budget, dyn_points, paint_scratch, shared_layers)) =
+        world.resources.query_mut::<(
+            &mut Eventually<VectorBufferPool>,
+            &mut FrameUploads,
+            &mut DynPoints,
+            &mut paint::PaintRefreshScratch,
+            &mut SharedStyleLayers,
+        )>()
     else {
         return Err(SystemError::Dependencies);
     };
-
-    let view_region = view_state.create_view_region(
-        view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-        ViewStatePadding::Loose,
+    if dirty_style_applied {
+        paint_scratch.slots.invalidate_all();
+        paint_scratch.invalidate_tiles();
+    }
+    paint_scratch
+        .slots
+        .sync_generations(style.revision(), buffer_pool.eviction_generation());
+    let moving = budget.is_moving();
+    let (run_paint_refresh, tiles_changed) = paint_scratch.slots.check_refresh(
+        &upload_sources.active_painted_tiles,
+        refresh_paint,
+        !moving && paint_scratch.needs_settle(),
     );
-
-    let zoom = view_state.zoom().level();
-
-    if let Some(view_region) = &view_region {
-        upload_tessellated_layer(
+    if run_paint_refresh {
+        paint_scratch.sync_style(style);
+        paint::refresh_layer_paint(
             buffer_pool,
-            device,
             queue,
-            &mut world.tiles,
-            style,
-            view_region,
-            zoom,
+            paint::PaintRefreshContext {
+                tiles: &world.tiles,
+                source_tiles: &upload_sources.active_painted_tiles,
+                frame: paint_frame,
+                previous: previous_paint,
+                moving,
+                tiles_changed,
+            },
+            paint_scratch,
         );
     }
-
+    let paint_settle_pending = paint_scratch.needs_settle();
+    if changed {
+        super::structures::refresh_gpu(buffer_pool, queue, &spatial, &world.tiles);
+    }
+    let (deferred, needs_refetch) = if has_pending_uploads {
+        let allow_cpu_release = (style.terrain.is_none() || cfg!(target_arch = "wasm32"))
+            && !retain_loaded_tiles
+            && settings.buffer_pools.vertices >= 1_000_000;
+        let shared_style_layers = shared_layers.sync(style);
+        upload_tessellated_layer_with_uncovered(
+            buffer_pool,
+            queue,
+            &mut world.tiles,
+            TessellatedUploadPlan {
+                style,
+                shared_style_layers,
+                source_tiles: &upload_sources.source_tiles,
+                uncovered_sources: &upload_sources.uncovered,
+                spatial: &spatial,
+                paint: paint_frame,
+                allow_cpu_release,
+            },
+            TessellatedUploadState {
+                budget,
+                dyn_points,
+                paint_slots: Some(&mut paint_scratch.slots),
+            },
+        )
+    } else {
+        (false, false)
+    };
+    #[cfg(feature = "geojson")]
+    crate::geojson::update::dynamic_points::refresh_dynamic_point_layers(
+        world,
+        style,
+        queue,
+        &upload_sources.active_painted_tiles,
+    );
+    if deferred || paint_settle_pending {
+        crate::render::frame_signals::keep_animating(world);
+    }
+    super::request_system::reconcile_upload_permits(
+        world,
+        deferred,
+        style.revision(),
+        permit_source_set.as_ref(),
+    );
+    if needs_refetch {
+        crate::render::frame_signals::mark_dirty(world);
+    }
     Ok(())
 }
 
-fn upload_tessellated_layer(
-    buffer_pool: &mut VectorBufferPool,
-    _device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    tiles: &mut Tiles,
+fn has_pending_vector_uploads(
+    world: &crate::tcs::world::World,
     style: &Style,
-    view_region: &ViewRegion,
-    zoom: f32,
-) {
-    // Upload all tessellated layers which are in view
-    for coords in view_region.iter() {
-        let Some(vector_layers) = tiles.query_mut::<&VectorLayerBucketComponent>(coords) else {
-            continue;
-        };
-
-        let loaded_layers = buffer_pool
-            .get_loaded_style_layers_at(coords)
-            .unwrap_or_default();
-
-        let available_layers = vector_layers
-            .layers
-            .iter()
-            .flat_map(|data| match data {
-                VectorLayerBucket::AvailableLayer(data) => Some(data),
-                VectorLayerBucket::Missing(_) => None,
+    source_tiles: &[crate::coords::WorldTileCoords],
+) -> Result<bool, SystemError> {
+    let stamp = match world.resources.get::<Eventually<VectorBufferPool>>() {
+        Some(Initialized(pool)) => (style.revision(), pool.eviction_generation()),
+        _ => return Err(SystemError::Dependencies),
+    };
+    Ok(!source_tiles.iter().all(|&coords| {
+        world
+            .tiles
+            .query::<(
+                &VectorLayerBucketComponent,
+                &super::content::LayerReplacements,
+            )>(coords)
+            .is_some_and(|(layers, pending)| {
+                layers.done && pending.vector.is_empty() && layers.uploaded_stamp == Some(stamp)
             })
-            .filter(|data| !loaded_layers.contains(data.style_layer_id.as_str()))
-            .collect::<Vec<_>>();
-
-        for style_layer in &style.layers {
-            let layer_id = &style_layer.id;
-            // GeoJSON sources have no source_layer; fall back to the layer id as a
-            // virtual source-layer name (matches the name set in process_geojson_features).
-            let source_layer = match style_layer.source_layer.as_ref() {
-                Some(layer) => layer.as_str(),
-                None => {
-                    log::trace!("style layer {layer_id} has no source_layer, using id as virtual source layer");
-                    style_layer.id.as_str()
-                }
-            };
-
-            let Some(AvailableVectorLayerBucket {
-                coords,
-                feature_indices,
-                feature_colors,
-                buffer,
-                ..
-            }) = available_layers
-                .iter()
-                .find(|layer| style_layer.id.as_str() == layer.style_layer_id.as_str())
-            else {
-                continue;
-            };
-
-            let color: Option<Vec4f32> = style_layer
-                .paint
-                .as_ref()
-                .and_then(|paint| paint.get_color())
-                .map(|color| color.into());
-
-            // Assign every feature in the layer the color from the style if no parsed feature_color exist.
-            let fallback_color = color.unwrap_or([0.0, 0.0, 0.0, 1.0]);
-
-            let mut feature_metadata =
-                Vec::with_capacity(feature_indices.iter().sum::<u32>() as usize);
-            for (idx, &count) in feature_indices.iter().enumerate() {
-                let current_color = feature_colors.get(idx).copied().unwrap_or(fallback_color);
-                for _ in 0..count {
-                    feature_metadata.push(FillShaderFeatureMetadata {
-                        color: current_color,
-                    });
-                }
-            }
-
-            // FIXME avoid uploading empty indices
-            if buffer.buffer.indices.is_empty() {
-                continue;
-            }
-
-            // Extract line-width from style paint (default 1.0px)
-            let line_width = match &style_layer.paint {
-                Some(LayerPaint::Line(paint)) => paint
-                    .line_width
-                    .as_ref()
-                    .map(|w| w.evaluate_at_zoom(zoom))
-                    .unwrap_or(1.0),
-                _ => 1.0,
-            };
-
-            log::debug!("Allocating geometry at {coords}");
-            buffer_pool.allocate_layer_geometry(
-                queue,
-                *coords,
-                style_layer.clone(),
-                buffer,
-                ShaderLayerMetadata {
-                    z_index: style_layer.index as f32,
-                    line_width,
-                },
-                &feature_metadata,
-            );
-        }
-    }
+    }))
 }
+
+fn init_upload_resources(world: &mut crate::tcs::world::World) {
+    world.resources.get_or_init_mut::<FrameUploads>();
+    world.resources.get_or_init_mut::<DynPoints>();
+    world
+        .resources
+        .get_or_init_mut::<paint::PaintRefreshScratch>();
+    world.resources.get_or_init_mut::<SharedStyleLayers>();
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, feature = "headless", not(target_arch = "wasm32")))]
+#[path = "upload_system/retry/tests.rs"]
+mod retry_tests;

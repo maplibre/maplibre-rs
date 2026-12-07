@@ -19,8 +19,9 @@ runs:
   using: "composite"
   steps:
     - name: Publish
-      uses: cloudflare/wrangler-action@v3
+      uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
       with:
+        wranglerVersion: "3"
         apiToken: ${{ inputs.CF_API_TOKEN }}
         accountId: ${{ inputs.CF_ACCOUNT_ID }}
         command: pages deploy --branch main --project-name=${{ inputs.project }} ${{ inputs.source }}

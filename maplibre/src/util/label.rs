@@ -5,9 +5,12 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+/// Object-safe equality that distinguishes both concrete type and value.
 pub trait DynEq: Any {
+    /// Borrows the concrete value for a type-checked downcast.
     fn as_any(&self) -> &dyn Any;
 
+    /// Compares values of the same concrete type; different types are unequal.
     fn dyn_eq(&self, other: &dyn DynEq) -> bool;
 }
 
@@ -27,9 +30,12 @@ where
     }
 }
 
+/// Object-safe hashing consistent with type-aware [`DynEq`] equality.
 pub trait DynHash: DynEq {
+    /// Borrows the equality interface without changing the concrete value.
     fn as_dyn_eq(&self) -> &dyn DynEq;
 
+    /// Feeds both the value and its concrete type identity into the supplied hasher.
     fn dyn_hash(&self, state: &mut dyn Hasher);
 }
 
@@ -64,6 +70,11 @@ macro_rules! define_label {
         {
             #[doc(hidden)]
             fn dyn_clone(&self) -> Box<dyn $label_trait_name>;
+
+            #[doc(hidden)]
+            fn label_name(&self) -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Owned(format!("{self:?}"))
+            }
         }
 
         impl PartialEq for dyn $label_trait_name {
@@ -90,11 +101,19 @@ macro_rules! define_label {
             fn dyn_clone(&self) -> Box<dyn $label_trait_name> {
                 Box::new(self.clone())
             }
+
+            fn label_name(&self) -> ::std::borrow::Cow<'static, str> {
+                self.clone()
+            }
         }
 
         impl $label_trait_name for &'static str {
             fn dyn_clone(&self) -> Box<dyn $label_trait_name> {
                 Box::new(<&str>::clone(self))
+            }
+
+            fn label_name(&self) -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(*self)
             }
         }
     };
