@@ -20,10 +20,14 @@ default = []
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_pendantic_os_check)'] }
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+tracing.workspace = true
 async-trait.workspace = true
 maplibre = { path = "../maplibre" }
 maplibre-winit = { path = "../maplibre-winit", version = "0.1.0" }
@@ -45,6 +49,7 @@ web-sys = { workspace = true, features = [
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
+futures.workspace = true
 console_log.workspace = true
 tracing-wasm = { workspace = true, optional = true } # TODO: Low quality dependency (remove in a separate PR!)
 # For passing Inputs in AsyncProcedureCalls
@@ -58,4 +63,6 @@ reqwest = { workspace = true, features = ["json"] }
 flatc-rust.workspace = true
 
 [dev-dependencies]
+winit.workspace = true
 wasm-bindgen-test.workspace = true
+wgpu.workspace = true

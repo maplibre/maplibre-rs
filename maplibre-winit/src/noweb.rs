@@ -3,30 +3,24 @@
 //! * Platform Events like suspend/resume
 //! * Render a new frame
 
-use std::{marker::PhantomData, path::PathBuf};
+use std::{marker::PhantomData, sync::Arc};
 
-use maplibre::{
-    environment::OffscreenKernelConfig,
-    event_loop::EventLoop,
-    io::apc::SchedulerAsyncProcedureCall,
-    kernel::{Kernel, KernelBuilder},
-    map::Map,
-    platform::{
-        http_client::ReqwestHttpClient, run_multithreaded, scheduler::TokioScheduler,
-        ReqwestOffscreenKernelEnvironment,
-    },
-    render::{builder::RendererBuilder, settings::WgpuSettings, RenderPlugin},
-    style::Style,
-    window::{MapWindow, MapWindowConfig, PhysicalSize, WindowCreateError},
-};
+use maplibre::window::{MapWindowConfig, WindowCreateError};
 use winit::{dpi::Size, window::WindowAttributes};
 
 use super::WinitMapWindow;
-use crate::{WinitEnvironment, WinitEventLoop};
 
+mod startup;
+pub use startup::{
+    default_plugins, run_headed_map, run_headed_map_with, HeadedMapError, HeadedMapHost, MapPlugin,
+    NativeEnvironment,
+};
+
+/// Native window title and binding used to construct maps during a resumed callback.
 #[derive(Clone)]
 pub struct WinitMapWindowConfig<ET> {
     title: String,
+    binding: crate::window::WindowBinding,
     #[cfg(target_os = "android")]
     android_app: crate::android_activity::AndroidApp,
 
@@ -35,9 +29,11 @@ pub struct WinitMapWindowConfig<ET> {
 
 #[cfg(target_os = "android")]
 impl<ET> WinitMapWindowConfig<ET> {
+    /// Selects the native activity and window title without creating platform resources.
     pub fn new(title: String, android_app: winit::platform::android::activity::AndroidApp) -> Self {
         Self {
             title,
+            binding: Default::default(),
             android_app,
             phantom_et: Default::default(),
         }
@@ -46,123 +42,76 @@ impl<ET> WinitMapWindowConfig<ET> {
 
 #[cfg(not(target_os = "android"))]
 impl<ET> WinitMapWindowConfig<ET> {
+    /// Selects a window title; creation is deferred until the host event loop resumes.
     pub fn new(title: String) -> Self {
         Self {
             title,
+            binding: Default::default(),
             phantom_et: Default::default(),
         }
     }
 }
 
-impl<ET> MapWindow for WinitMapWindow<ET> {
-    fn size(&self) -> PhysicalSize {
-        let size = self.window.inner_size();
+impl<ET: 'static + Clone> WinitMapWindowConfig<ET> {
+    pub(crate) fn event_loop(&self) -> Result<crate::RawWinitEventLoop<ET>, crate::WinitHostError> {
+        let mut builder = winit::event_loop::EventLoop::<ET>::with_user_event();
         #[cfg(target_os = "android")]
-        // On android we can not get the dimensions of the window initially. Therefore, we use a
-        // fallback until the window is ready to deliver its correct bounds.
-        let window_size = PhysicalSize::new(size.width, size.height)
-            .unwrap_or(PhysicalSize::new(100, 100).unwrap());
-
-        #[cfg(not(target_os = "android"))]
-        let window_size =
-            PhysicalSize::new(size.width, size.height).expect("failed to get window dimensions.");
-        window_size
+        {
+            use winit::platform::android::EventLoopBuilderExtAndroid;
+            builder.with_android_app(self.android_app.clone());
+        }
+        builder.build().map_err(crate::WinitHostError::EventLoop)
+    }
+    /// Creates the window during the application's `resumed` callback.
+    pub fn create_window(
+        &self,
+        active: &winit::event_loop::ActiveEventLoop,
+    ) -> Result<WinitMapWindow<ET>, crate::WinitHostError> {
+        let window = active
+            .create_window(
+                WindowAttributes::default()
+                    .with_title(&self.title)
+                    .with_inner_size(Size::Logical(winit::dpi::LogicalSize::new(800.0, 800.0))),
+            )
+            .map_err(crate::WinitHostError::Window)?;
+        Ok(WinitMapWindow {
+            window: Arc::new(window),
+            display: active.owned_display_handle(),
+            event: PhantomData,
+        })
+    }
+    /// Binds map construction to a live window without extending that window's lifetime.
+    pub fn with_window(mut self, window: &WinitMapWindow<ET>) -> Self {
+        self.binding = crate::window::WindowBinding::new(window);
+        self
     }
 }
 
 impl<ET: 'static + Clone> MapWindowConfig for WinitMapWindowConfig<ET> {
     type MapWindow = WinitMapWindow<ET>;
-
     fn create(&self) -> Result<Self::MapWindow, WindowCreateError> {
-        let mut raw_event_loop_builder = winit::event_loop::EventLoop::<ET>::with_user_event();
-
-        #[cfg(target_os = "android")]
-        use winit::platform::android::EventLoopBuilderExtAndroid;
-        #[cfg(target_os = "android")]
-        let mut raw_event_loop_builder =
-            raw_event_loop_builder.with_android_app(self.android_app.clone());
-
-        let raw_event_loop = raw_event_loop_builder
-            .build()
-            .map_err(|_| WindowCreateError::EventLoop)?;
-
-        let window = raw_event_loop
-            .create_window(
-                WindowAttributes::new()
-                    .with_title(&self.title)
-                    // TODO make window size configurable
-                    .with_inner_size(Size::Logical(winit::dpi::LogicalSize::new(800.0, 800.0))),
-            )
-            .map_err(|_| WindowCreateError::Window)?;
-
-        Ok(Self::MapWindow {
-            window,
-            event_loop: Some(WinitEventLoop {
-                event_loop: raw_event_loop,
-            }),
-        })
+        self.binding.create()
     }
 }
 
-pub fn run_headed_map<P>(
-    cache_path: Option<P>,
-    window_config: WinitMapWindowConfig<()>,
-    wgpu_settings: WgpuSettings,
-) where
-    P: Into<PathBuf>,
-{
-    run_multithreaded(async {
-        type Environment<S, HC, APC> =
-            WinitEnvironment<S, HC, ReqwestOffscreenKernelEnvironment, APC, ()>;
+/// Runtime options of a windowed map that the style does not carry.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadedMapOptions {
+    /// Ends the event loop after this many rendered frames, so a smoke test can drive the real
+    /// windowed pipeline without input.
+    pub max_frames: Option<u64>,
+    /// Largest camera pitch in degrees, matching the GL JS `maxPitch` map option.
+    pub max_pitch_degrees: f64,
+    /// Outlines every tile of the view pattern in red, to inspect tile selection.
+    pub debug_tiles: bool,
+}
 
-        let cache_path = cache_path.map(|path| path.into());
-        let client = ReqwestHttpClient::new(cache_path.clone());
-
-        let kernel: Kernel<Environment<_, _, _>> = KernelBuilder::new()
-            .with_map_window_config(window_config)
-            .with_http_client(client.clone())
-            .with_apc(SchedulerAsyncProcedureCall::new(
-                TokioScheduler::new(),
-                OffscreenKernelConfig {
-                    cache_directory: cache_path.map(|path| path.to_str().unwrap().to_string()),
-                },
-            ))
-            .with_scheduler(TokioScheduler::new())
-            .build();
-
-        let renderer_builder = RendererBuilder::new().with_wgpu_settings(wgpu_settings);
-
-        let mut map = Map::new(
-            Style::default(),
-            kernel,
-            renderer_builder,
-            vec![
-                Box::new(RenderPlugin::default()),
-                Box::new(maplibre::background::BackgroundPlugin::default()),
-                Box::new(maplibre::vector::VectorPlugin::<
-                    maplibre::vector::DefaultVectorTransferables,
-                >::default()),
-                Box::new(maplibre::sdf::SdfPlugin::<
-                    maplibre::vector::DefaultVectorTransferables,
-                >::default()),
-                // Box::new(maplibre::raster::RasterPlugin::<
-                //     maplibre::raster::DefaultRasterTransferables,
-                // >::default()),
-                #[cfg(debug_assertions)]
-                Box::new(maplibre::debug::DebugPlugin::default()),
-            ],
-        )
-        .unwrap();
-
-        #[cfg(not(target_os = "android"))]
-        {
-            map.initialize_renderer().await.unwrap();
+impl Default for HeadedMapOptions {
+    fn default() -> Self {
+        Self {
+            max_frames: None,
+            max_pitch_degrees: maplibre::render::camera::DEFAULT_MAX_PITCH.0,
+            debug_tiles: false,
         }
-
-        map.window_mut()
-            .take_event_loop()
-            .expect("event loop is not available")
-            .run(map, None)
-            .expect("event loop creation failed")
-    })
+    }
 }

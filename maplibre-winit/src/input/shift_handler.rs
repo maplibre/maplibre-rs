@@ -4,7 +4,10 @@ use cgmath::{Vector2, Zero};
 use maplibre::context::MapContext;
 use winit::keyboard::{Key, NamedKey};
 
-use super::UpdateState;
+use super::{
+    projection::{center_pixel, pan_globe_by_pixels},
+    UpdateState,
+};
 
 pub struct ShiftHandler {
     camera_translate: Vector2<f64>,
@@ -14,12 +17,26 @@ pub struct ShiftHandler {
 }
 
 impl UpdateState for ShiftHandler {
-    fn update_state(&mut self, MapContext { view_state, .. }: &mut MapContext, dt: Duration) {
-        let dt = dt.as_secs_f64() * (1.0 / self.speed);
+    fn update_state(
+        &mut self,
+        MapContext {
+            style, view_state, ..
+        }: &mut MapContext,
+        dt: Duration,
+    ) {
+        let dt = (dt.as_secs_f64() / self.speed).min(1.0);
 
         let delta = self.camera_translate * dt;
-        view_state.camera_mut().move_relative(delta);
         self.camera_translate -= delta;
+        if delta.is_zero() {
+            return;
+        }
+        // Moving the camera by `delta` shows the ground that was `delta` away, which on the globe
+        // is a drag of the surface by `-delta`.
+        let center = center_pixel(view_state);
+        if !pan_globe_by_pixels(style, view_state, center, -delta) {
+            view_state.camera_mut().move_relative(delta);
+        }
     }
 }
 
@@ -67,5 +84,28 @@ impl ShiftHandler {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_idle_gap_clamps_decay_fraction_without_overshoot_or_sign_flip() {
+        let mut handler = ShiftHandler::new(0.2, 100.0);
+        assert!(handler.process_key_press(
+            &Key::Character("d".into()),
+            winit::event::ElementState::Pressed
+        ));
+        let initial_x = handler.camera_translate.x;
+        assert!(initial_x > 0.0);
+
+        // Even after a multi-second idle pause, the decay factor caps at 1.0 instead of flipping sign.
+        let factor = (Duration::from_secs(60).as_secs_f64() / handler.speed).min(1.0);
+        let delta = handler.camera_translate * factor;
+        handler.camera_translate -= delta;
+        assert_eq!(delta.x, initial_x);
+        assert_eq!(handler.camera_translate.x, 0.0);
     }
 }

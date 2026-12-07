@@ -1,46 +1,64 @@
+// @include projection.vertex.wgsl
+
 struct VertexOutput {
-    @location(0) tex_coords: vec2<f32>,
+    @location(0) tex_coords: vec3<f32>,
+    @location(1) horizon_distance: f32,
     @builtin(position) clip_position: vec4<f32>,
 };
 
-var<private> EXTENT: f32 = 4096.0;
+const EXTENT: f32 = 4096.0;
+
+struct RasterPaint {
+    spin_weights: vec4<f32>,
+    opacity: f32,
+    saturation_factor: f32,
+    contrast_factor: f32,
+    brightness_min: f32,
+    brightness_max: f32,
+    // Screen shift in clip units per unit of w that aligns the texels with the pixels.
+    align: vec2<f32>,
+};
+
+@group(2) @binding(0)
+var<uniform> paint: RasterPaint;
 
 @vertex
 fn main(
+    @location(0) raw_position: vec2<i32>,
+    @location(2) tile_mercator_coords: vec4<f32>,
     @location(4) translate1: vec4<f32>,
     @location(5) translate2: vec4<f32>,
     @location(6) translate3: vec4<f32>,
     @location(7) translate4: vec4<f32>,
-    @location(9) zoom_factor: f32,
-
-    @location(10) z_index: f32,
-
-    @builtin(vertex_index) vertex_idx: u32,
+    @location(9) overlap: f32,
 ) -> VertexOutput {
-    let z = 0.0;
-
-    var VERTICES: array<vec3<f32>, 6> = array<vec3<f32>, 6>(
-        // Tile vertices
-        vec3<f32>(0.0, 0.0, z),
-        vec3<f32>(0.0, EXTENT, z),
-        vec3<f32>(EXTENT, 0.0, z),
-        vec3<f32>(EXTENT, 0.0, z),
-        vec3<f32>(0.0, EXTENT, z),
-        vec3<f32>(EXTENT, EXTENT, z),
+    // A tile drawn into a drape texture reaches a hair past its edges, which extend the texels
+    // there instead of stretching the tile.
+    let is_pole = raw_position.y < -32767 || raw_position.y > 32766;
+    let enlarged = (vec2<f32>(raw_position) - vec2<f32>(EXTENT * 0.5)) * overlap + vec2<f32>(EXTENT * 0.5);
+    let tile_position = vec3<f32>(select(enlarged, vec2<f32>(raw_position), is_pole), 0.0);
+    let projected = project_tile_mesh_position(
+        tile_position,
+        raw_position,
+        mat4x4<f32>(translate1, translate2, translate3, translate4),
+        tile_mercator_coords,
     );
-    let vertex = VERTICES[vertex_idx];
-
-
-    var TEX_COORDS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 1.0),
+    var tex_coords = tile_position.xy / EXTENT;
+    if raw_position.y < -32767 {
+        tex_coords.y = 0.0;
+    } else if raw_position.y > 32766 {
+        tex_coords.y = 1.0;
+    }
+    var clip = projected.clip_position;
+    // The globe is not aligned: its clip positions are not those of a flat map. Neither is a
+    // drape texture, which marks its tiles with an overlap above one: the alignment is a screen
+    // offset, and moving a tile off its stencil mask there would expose the clear colour.
+    if projection.transition_and_padding.x < 0.5 && overlap <= 1.0 {
+        clip = vec4<f32>(clip.xy + paint.align * clip.w, clip.zw);
+    }
+    return VertexOutput(
+        vec3<f32>(tex_coords, 1.0),
+        projected.horizon_distance,
+        clip,
     );
-    let tex_coords = TEX_COORDS[vertex_idx];
-
-    var final_position = mat4x4<f32>(translate1, translate2, translate3, translate4) * vec4<f32>(vertex, 1.0);
-    return VertexOutput(tex_coords, final_position);
 }

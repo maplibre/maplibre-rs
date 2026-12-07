@@ -1,80 +1,126 @@
 use std::time::Duration;
 
-use cgmath::{EuclideanSpace, Point2, Vector2, Zero};
-use maplibre::context::MapContext;
+use cgmath::{Point2, Vector2};
+use instant::Instant;
+use maplibre::{
+    context::MapContext,
+    terrain::interaction::{
+        begin_gesture, finish_gesture,
+        globe::{place_anchor_at_pixel, terrain_anchor_at, TerrainAnchor},
+        resolve_gesture_anchor,
+    },
+};
 use winit::event::{ElementState, MouseButton};
 
-use super::UpdateState;
+use super::{
+    inertia::PanInertia,
+    projection::{center_pixel, pan_globe_by_pixels, pan_plane_by_pixels},
+    UpdateState,
+};
 
 #[derive(Default)]
 pub struct PanHandler {
     window_position: Option<Vector2<f64>>,
+    last_window_position: Option<Vector2<f64>>,
     start_window_position: Option<Vector2<f64>>,
-    start_camera_position: Option<Vector2<f64>>,
     is_panning: bool,
+    inertia: PanInertia,
+    /// Elevation of the plane the running gesture drags, captured when it starts.
+    gesture_plane: Option<f64>,
+    /// The terrain point a drag on a globe orbiting the terrain keeps under the pointer, and
+    /// the pixel it was last placed at.
+    globe_anchor: Option<(TerrainAnchor, Vector2<f64>)>,
 }
 
 impl UpdateState for PanHandler {
-    fn update_state(&mut self, MapContext { view_state, .. }: &mut MapContext, _dt: Duration) {
+    fn update_state(
+        &mut self,
+        MapContext {
+            style,
+            view_state,
+            world,
+            ..
+        }: &mut MapContext,
+        _dt: Duration,
+    ) {
+        let now = Instant::now();
         if !self.is_panning {
+            if let Some(delta) = self.inertia.step(now) {
+                if let Some((anchor, pixel)) = &mut self.globe_anchor {
+                    *pixel += delta;
+                    if place_anchor_at_pixel(view_state, *anchor, Point2::new(pixel.x, pixel.y)) {
+                        return;
+                    }
+                }
+                let center = center_pixel(view_state);
+                let plane = self
+                    .gesture_plane
+                    .unwrap_or_else(|| view_state.center_elevation());
+                if !pan_globe_by_pixels(style, view_state, center, delta) {
+                    pan_plane_by_pixels(view_state, center, delta, plane);
+                }
+            } else if self.gesture_plane.take().is_some() {
+                self.globe_anchor = None;
+                finish_gesture(style, view_state, world);
+            }
             return;
         }
-
-        if let (Some(window_position), Some(start_window_position)) =
+        let (Some(window_position), Some(start_window_position)) =
             (self.window_position, self.start_window_position)
-        {
-            let view_proj = view_state.view_projection();
-            let inverted_view_proj = view_proj.invert();
-
-            let delta = if let (Some(start), Some(current)) = (
-                view_state.window_to_world_at_ground(
-                    &start_window_position,
-                    &inverted_view_proj,
-                    false,
-                ),
-                view_state.window_to_world_at_ground(&window_position, &inverted_view_proj, false),
-            ) {
-                start - current
-            } else {
-                Vector2::zero()
-            };
-
-            if self.start_camera_position.is_none() {
-                self.start_camera_position = Some(view_state.camera().position().to_vec());
+        else {
+            return;
+        };
+        let delta = window_position - self.last_window_position.unwrap_or(window_position);
+        self.last_window_position = Some(window_position);
+        self.inertia.record(now, delta);
+        let start = Point2::new(start_window_position.x, start_window_position.y);
+        let plane = match self.gesture_plane {
+            Some(plane) => plane,
+            None => {
+                let anchor = resolve_gesture_anchor(style, view_state, world, start);
+                self.globe_anchor = terrain_anchor_at(style, view_state, world, start)
+                    .map(|anchor| (anchor, start_window_position));
+                begin_gesture(view_state);
+                let plane = anchor
+                    .elevation
+                    .unwrap_or_else(|| view_state.center_elevation());
+                self.gesture_plane = Some(plane);
+                plane
             }
-
-            if let Some(start_camera_position) = self.start_camera_position {
-                view_state.camera_mut().move_to(Point2::from_vec(
-                    start_camera_position + Vector2::new(delta.x, delta.y),
-                ));
+        };
+        if let Some((anchor, pixel)) = &mut self.globe_anchor {
+            *pixel = window_position;
+            let at = Point2::new(window_position.x, window_position.y);
+            if place_anchor_at_pixel(view_state, *anchor, at) {
+                return;
             }
         }
+        if pan_globe_by_pixels(style, view_state, window_position, delta) {
+            return;
+        }
+        pan_plane_by_pixels(view_state, window_position, delta, plane);
     }
 }
 
 impl PanHandler {
     pub fn process_touch_start(&mut self, window_position: &Vector2<f64>) -> bool {
-        self.is_panning = true;
-        self.start_window_position = Some(*window_position);
+        self.begin(Some(*window_position));
         true
     }
 
     pub fn process_touch_end(&mut self) -> bool {
-        self.start_camera_position = None;
-        self.start_window_position = None;
-        self.window_position = None;
-        self.is_panning = false;
+        self.end();
         true
     }
 
     pub fn process_window_position(&mut self, window_position: &Vector2<f64>, touch: bool) -> bool {
         if !self.is_panning && !touch {
             self.start_window_position = Some(*window_position);
+            self.last_window_position = Some(*window_position);
             self.window_position = Some(*window_position);
         } else {
             self.window_position = Some(*window_position);
         }
-
         true
     }
 
@@ -82,17 +128,36 @@ impl PanHandler {
         if *key != MouseButton::Left {
             return false;
         }
-
         if *state == ElementState::Pressed {
-            // currently panning or starting to pan
-            self.is_panning = true;
+            self.begin(None);
         } else {
-            // finished panning
-            self.start_camera_position = None;
-            self.start_window_position = None;
-            self.window_position = None;
-            self.is_panning = false;
+            self.end();
         }
         true
     }
+
+    fn begin(&mut self, window_position: Option<Vector2<f64>>) {
+        self.inertia.cancel();
+        self.is_panning = true;
+        // A press while inertia still carries the last drag starts a new one, which grabs
+        // whatever is under the new press.
+        self.gesture_plane = None;
+        self.globe_anchor = None;
+        if let Some(window_position) = window_position {
+            self.start_window_position = Some(window_position);
+            self.last_window_position = Some(window_position);
+            self.window_position = Some(window_position);
+        }
+    }
+
+    fn end(&mut self) {
+        self.inertia.release(Instant::now());
+        self.start_window_position = None;
+        self.last_window_position = None;
+        self.window_position = None;
+        self.is_panning = false;
+    }
 }
+
+#[cfg(test)]
+mod tests;

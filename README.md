@@ -105,6 +105,13 @@ Build and run it on a desktop
 cargo run -p maplibre-demo
 ```
 
+Render the world on a globe instead of the flat default style
+
+```bash
+cargo run -p maplibre-demo -- headed --globe
+cargo run -p maplibre-demo -- headed --terrain
+```
+
 More information about running the demos on different platforms can be
 found [here](https://maplibre.org/maplibre-rs/docs/book/development-guide/how-to-run.html).
 
@@ -135,6 +142,19 @@ The maplibre-rs [book](https://maplibre.org/maplibre-rs/docs/book/) features a h
 We established an RFC process which must be used to describe major changes to maplibre-rs.
 Current RFCs can be browsed in the [book](https://maplibre.org/maplibre-rs/docs/book/rfc/0001-rfc-process.html).
 
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option. Web packages under `web/` are licensed under the MIT license.
+
+Third-party test fixtures keep their own licenses:
+- MapLibre GL JS render-test fixtures: BSD-3-Clause (`render-tests/LICENSE-maplibre-gl-js.txt`).
+- MapLibre Style Specification expression fixtures: BSD-3-Clause (`maplibre/tests/expressions/LICENSE-maplibre-style-spec.txt`).
 
 ## Acknowledgements
 

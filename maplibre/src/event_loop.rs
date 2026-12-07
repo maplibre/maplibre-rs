@@ -1,19 +1,10 @@
+//! Delivery of user events to a running host.
+
+#![deny(missing_docs)]
+
 use thiserror::Error;
 
-use crate::{
-    environment::Environment,
-    map::Map,
-    window::{HeadedMapWindow, MapWindowConfig},
-};
-
-pub trait EventLoopConfig {
-    type EventType: 'static;
-    type EventLoopProxy: EventLoopProxy<Self::EventType>;
-
-    fn create_proxy() -> Self::EventLoopProxy;
-}
-
-/// When sending events to an event loop errors can occur.
+/// Delivery was rejected because the event loop cannot receive more events.
 #[derive(Error, Debug)]
 pub enum SendEventError {
     /// The event loop was already closed
@@ -21,22 +12,8 @@ pub enum SendEventError {
     Closed,
 }
 
-/// When sending events to an event loop errors can occur.
-#[derive(Error, Debug)]
-#[error("event loop creation failed")]
-pub struct EventLoopError;
-
+/// Delivers user events without borrowing the running map.
 pub trait EventLoopProxy<T: 'static> {
+    /// Enqueues an event or returns [`SendEventError::Closed`] if the loop has shut down.
     fn send_event(&self, event: T) -> Result<(), SendEventError>;
-}
-
-pub trait EventLoop<ET: 'static + PartialEq> {
-    type EventLoopProxy: EventLoopProxy<ET>;
-
-    fn run<E>(self, map: Map<E>, max_frames: Option<u64>) -> Result<(), EventLoopError>
-    where
-        E: Environment,
-        <E::MapWindowConfig as MapWindowConfig>::MapWindow: HeadedMapWindow;
-
-    fn create_proxy(&self) -> Self::EventLoopProxy;
 }

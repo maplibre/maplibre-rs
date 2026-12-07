@@ -12,13 +12,11 @@ use maplibre::{
     },
     raster::{
         AvailableRasterLayerData, LayerRaster, LayerRasterMissing, MissingRasterLayerData,
-        RasterTransferables,
+        RasterSourceId, RasterTransferables,
     },
-    render::{
-        shaders::{ShaderSymbolVertex, ShaderSymbolVertexNew},
-        ShaderVertex,
-    },
+    render::{shaders::ShaderSymbolVertex, ShaderVertex},
     sdf::{Feature, SymbolLayerData},
+    terrain::transferables::{DemTransferables, LayerDem, LayerDemMissing},
     tile::Layer,
     vector::{
         AvailableVectorLayerBucket, LayerIndexed, LayerMissing, LayerTessellated,
@@ -29,9 +27,10 @@ use maplibre::{
 use crate::platform::singlethreaded::{
     apc::WebMessageTag,
     transferables::{
-        basic_generated::*, layer_indexed_generated::*, layer_missing_generated::*,
-        layer_raster_generated::*, layer_tessellated_generated::*,
-        symbol_layer_tessellated_generated::*, tile_tessellated_generated::*,
+        basic_generated::*, layer_dem_generated::*, layer_dem_missing_generated::*,
+        layer_indexed_generated::*, layer_missing_generated::*, layer_raster_generated::*,
+        layer_tessellated_generated::*, symbol_layer_tessellated_generated::*,
+        tile_tessellated_generated::*,
     },
 };
 
@@ -73,6 +72,16 @@ pub mod layer_raster_generated {
     include!(concat!(env!("OUT_DIR"), "/layer_raster_generated.rs"));
 }
 
+pub mod layer_dem_generated {
+    #![allow(unused, unused_imports, clippy::all)]
+    include!(concat!(env!("OUT_DIR"), "/layer_dem_generated.rs"));
+}
+
+pub mod layer_dem_missing_generated {
+    #![allow(unused, unused_imports, clippy::all)]
+    include!(concat!(env!("OUT_DIR"), "/layer_dem_missing_generated.rs"));
+}
+
 pub mod symbol_layer_tessellated_generated {
     #![allow(unused, unused_imports, clippy::all)]
     include!(concat!(
@@ -109,22 +118,23 @@ impl TileTessellated for FlatBufferTransferable {
     }
 
     fn build_from(coords: WorldTileCoords) -> Self {
-        let mut inner_builder = FlatBufferBuilder::with_capacity(1024);
-        let mut builder = FlatTileTessellatedBuilder::new(&mut inner_builder);
-
-        builder.add_coords(&FlatWorldTileCoords::new(
-            coords.x,
-            coords.y,
-            coords.z.into(),
-        ));
-        let root = builder.finish();
-        inner_builder.finish(root, None);
-        let (data, start) = inner_builder.collapse();
-        FlatBufferTransferable {
-            tag: WebMessageTag::TileTessellated,
-            data,
-            start,
-        }
+        tile_completion(coords, false, false)
+    }
+    fn build_partial(coords: WorldTileCoords) -> Self {
+        tile_completion(coords, true, false)
+    }
+    fn build_failed(coords: WorldTileCoords, pending_symbols: bool) -> Self {
+        tile_completion(coords, pending_symbols, true)
+    }
+    fn failed(&self) -> bool {
+        root_as_flat_tile_tessellated(&self.data[self.start..])
+            .map(|data| data.failed())
+            .unwrap_or(true)
+    }
+    fn pending_symbols(&self) -> bool {
+        root_as_flat_tile_tessellated(&self.data[self.start..])
+            .map(|data| data.pending_symbols())
+            .unwrap_or(false)
     }
 
     fn coords(&self) -> WorldTileCoords {
@@ -206,6 +216,7 @@ impl LayerTessellated for FlatBufferTransferable {
         buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
         feature_indices: Vec<u32>,
         feature_colors: Vec<[f32; 4]>,
+        feature_sort_keys: Vec<f32>,
         layer_data: Layer,
         style_layer_id: String,
     ) -> Self {
@@ -216,7 +227,15 @@ impl LayerTessellated for FlatBufferTransferable {
                 .buffer
                 .vertices
                 .iter()
-                .map(|vertex| FlatShaderVertex::new(&vertex.position, &vertex.normal))
+                .map(|vertex| {
+                    FlatShaderVertex::new(
+                        &vertex.position,
+                        &vertex.normal,
+                        vertex.elevation,
+                        vertex.edge_distance,
+                        vertex.corner_code,
+                    )
+                })
                 .collect::<Vec<_>>(),
         );
         let indices = inner_builder.create_vector(&buffer.buffer.indices);
@@ -229,6 +248,15 @@ impl LayerTessellated for FlatBufferTransferable {
             .flat_map(|c| c.iter().copied())
             .collect();
         let feature_colors_fb = inner_builder.create_vector(&flat_colors);
+        let feature_sort_keys_fb = inner_builder.create_vector(&feature_sort_keys);
+        let distances = inner_builder.create_vector(
+            &buffer
+                .buffer
+                .vertices
+                .iter()
+                .map(|v| v.distance)
+                .collect::<Vec<_>>(),
+        );
 
         let mut builder = FlatLayerTessellatedBuilder::new(&mut inner_builder);
 
@@ -244,6 +272,8 @@ impl LayerTessellated for FlatBufferTransferable {
         builder.add_usable_indices(buffer.usable_indices);
         builder.add_style_layer_id(style_layer_id_fb);
         builder.add_feature_colors(feature_colors_fb);
+        builder.add_vertex_distances(distances);
+        builder.add_feature_sort_keys(feature_sort_keys_fb);
         let root = builder.finish();
 
         inner_builder.finish(root, None);
@@ -271,7 +301,19 @@ impl LayerTessellated for FlatBufferTransferable {
             .vertices()
             .unwrap()
             .iter()
-            .map(|vertex| ShaderVertex::new(vertex.position().into(), vertex.normal().into()));
+            .enumerate()
+            .map(|(index, vertex)| {
+                let mut result =
+                    ShaderVertex::new(vertex.position().into(), vertex.normal().into());
+                result.distance = data
+                    .vertex_distances()
+                    .and_then(|values| (index < values.len()).then(|| values.get(index)))
+                    .unwrap_or(0.0);
+                result.elevation = vertex.elevation();
+                result.edge_distance = vertex.edge_distance();
+                result.corner_code = vertex.corner_code();
+                result
+            });
 
         let indices = data.indices().unwrap();
         let feature_indices: Vec<u32> = data.feature_indices().unwrap().iter().collect();
@@ -299,6 +341,10 @@ impl LayerTessellated for FlatBufferTransferable {
             buffer: OverAlignedVertexBuffer::from_iters(vertices, indices, usable_indices),
             feature_indices,
             feature_colors,
+            feature_sort_keys: data
+                .feature_sort_keys()
+                .map(|keys| keys.iter().collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -308,7 +354,7 @@ impl LayerIndexed for FlatBufferTransferable {
         &WebMessageTag::LayerIndexed
     }
 
-    fn build_from(coords: WorldTileCoords, _index: TileIndex) -> Self {
+    fn build_from(coords: WorldTileCoords, _source: Option<String>, _index: TileIndex) -> Self {
         let mut inner_builder = FlatBufferBuilder::with_capacity(1024);
         let mut builder = FlatLayerIndexedBuilder::new(&mut inner_builder);
 
@@ -334,244 +380,18 @@ impl LayerIndexed for FlatBufferTransferable {
         data.coords().unwrap().into()
     }
 
+    fn source(&self) -> Option<String> {
+        None
+    }
+
     fn to_tile_index(self) -> TileIndex {
         TileIndex::Linear { list: vec![] } // TODO index
     }
 }
 
-impl LayerRaster for FlatBufferTransferable {
-    fn message_tag() -> &'static dyn MessageTag {
-        &WebMessageTag::LayerRaster
-    }
+mod raster;
 
-    fn build_from(coords: WorldTileCoords, layer_name: String, image: RgbaImage) -> Self {
-        let mut inner_builder = FlatBufferBuilder::with_capacity(1024);
-
-        let width = image.width();
-        let height = image.height();
-
-        let layer_name = inner_builder.create_string(&layer_name);
-        let image_data = inner_builder.create_vector(&image.into_vec());
-
-        let mut builder = FlatLayerRasterBuilder::new(&mut inner_builder);
-
-        builder.add_coords(&FlatWorldTileCoords::new(
-            coords.x,
-            coords.y,
-            coords.z.into(),
-        ));
-        builder.add_layer_name(layer_name);
-        builder.add_image_data(image_data);
-        builder.add_width(width);
-        builder.add_height(height);
-
-        let root = builder.finish();
-        inner_builder.finish(root, None);
-        let (data, start) = inner_builder.collapse();
-        FlatBufferTransferable {
-            tag: WebMessageTag::LayerRaster,
-            data,
-            start,
-        }
-    }
-
-    fn coords(&self) -> WorldTileCoords {
-        let data = root_as_flat_layer_raster(&self.data[self.start..]).unwrap();
-        data.coords().unwrap().into()
-    }
-
-    fn to_layer(self) -> AvailableRasterLayerData {
-        let data = root_as_flat_layer_raster(&self.data[self.start..]).unwrap();
-        let image_data = data.image_data().unwrap().iter().collect();
-        AvailableRasterLayerData {
-            coords: LayerRaster::coords(&self),
-            source_layer: "raster".to_owned(),
-            image: RgbaImage::from_vec(data.width(), data.height(), image_data).unwrap(),
-        }
-    }
-}
-
-impl LayerRasterMissing for FlatBufferTransferable {
-    fn message_tag() -> &'static dyn MessageTag {
-        &WebMessageTag::LayerRasterMissing
-    }
-
-    fn build_from(coords: WorldTileCoords) -> Self {
-        let mut inner_builder = FlatBufferBuilder::with_capacity(1024);
-        let mut builder = FlatLayerIndexedBuilder::new(&mut inner_builder);
-
-        builder.add_coords(&FlatWorldTileCoords::new(
-            coords.x,
-            coords.y,
-            coords.z.into(),
-        ));
-        let root = builder.finish();
-        inner_builder.finish(root, None);
-        let (data, start) = inner_builder.collapse();
-        FlatBufferTransferable {
-            tag: WebMessageTag::LayerRasterMissing,
-            data,
-            start,
-        }
-    }
-
-    fn coords(&self) -> WorldTileCoords {
-        let data = root_as_flat_layer_missing(&self.data[self.start..]).unwrap();
-        data.coords().unwrap().into()
-    }
-
-    fn to_layer(self) -> MissingRasterLayerData {
-        let _data = root_as_flat_layer_raster(&self.data[self.start..]).unwrap();
-        MissingRasterLayerData {
-            coords: LayerRaster::coords(&self),
-            source_layer: "raster".to_string(),
-        }
-    }
-}
-
-impl SymbolLayerTessellated for FlatBufferTransferable {
-    fn message_tag() -> &'static dyn MessageTag {
-        &WebMessageTag::SymbolLayerTessellated
-    }
-
-    fn build_from(
-        coords: WorldTileCoords,
-        buffer: OverAlignedVertexBuffer<ShaderSymbolVertex, IndexDataType>,
-        new_buffer: OverAlignedVertexBuffer<ShaderSymbolVertexNew, IndexDataType>,
-        _features: Vec<Feature>,
-        layer_data: Layer,
-        style_layer_id: String,
-    ) -> Self {
-        let mut inner_builder = FlatBufferBuilder::with_capacity(1024);
-
-        let vertices = inner_builder.create_vector(
-            &buffer
-                .buffer
-                .vertices
-                .iter()
-                .map(|vertex| {
-                    FlatSymbolVertex::new(
-                        &vertex.position,
-                        &vertex.text_anchor,
-                        &vertex.tex_coords,
-                        &vertex.color,
-                        vertex.is_glyph,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        );
-        let indices = inner_builder.create_vector(&buffer.buffer.indices);
-
-        let new_vertices = inner_builder.create_vector(
-            &new_buffer
-                .buffer
-                .vertices
-                .iter()
-                .map(|vertex| {
-                    FlatSymbolVertexNew::new(
-                        &vertex.a_pos_offset,
-                        &vertex.a_data,
-                        &vertex.a_pixeloffset,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        );
-        let new_indices = inner_builder.create_vector(&new_buffer.buffer.indices);
-
-        let layer_name = inner_builder.create_string(&layer_data.name);
-        let style_layer_id_fb = inner_builder.create_string(&style_layer_id);
-
-        let mut builder = FlatSymbolLayerTessellatedBuilder::new(&mut inner_builder);
-
-        builder.add_coords(&FlatWorldTileCoords::new(
-            coords.x,
-            coords.y,
-            coords.z.into(),
-        ));
-        builder.add_layer_name(layer_name);
-        builder.add_vertices(vertices);
-        builder.add_indices(indices);
-        builder.add_usable_indices(buffer.usable_indices);
-        builder.add_new_vertices(new_vertices);
-        builder.add_new_indices(new_indices);
-        builder.add_new_usable_indices(new_buffer.usable_indices);
-        builder.add_style_layer_id(style_layer_id_fb);
-        let root = builder.finish();
-
-        inner_builder.finish(root, None);
-        let (data, start) = inner_builder.collapse();
-        FlatBufferTransferable {
-            tag: WebMessageTag::SymbolLayerTessellated,
-            data,
-            start,
-        }
-    }
-
-    fn coords(&self) -> WorldTileCoords {
-        let data = root_as_flat_symbol_layer_tessellated(&self.data[self.start..]).unwrap();
-        data.coords().unwrap().into()
-    }
-
-    fn is_empty(&self) -> bool {
-        let data = root_as_flat_symbol_layer_tessellated(&self.data[self.start..]).unwrap();
-        data.new_usable_indices() == 0
-    }
-
-    fn to_bucket(self) -> SymbolLayerData {
-        let data = root_as_flat_symbol_layer_tessellated(&self.data[self.start..]).unwrap();
-        let vertices = data
-            .vertices()
-            .unwrap()
-            .iter()
-            .map(|vertex| ShaderSymbolVertex {
-                position: vertex.position().into(),
-                text_anchor: vertex.text_anchor().into(),
-                tex_coords: vertex.tex_coords().into(),
-                color: vertex.color().into(),
-                is_glyph: vertex.is_glyph(),
-            });
-
-        let indices = data.indices().unwrap();
-        let usable_indices = data.usable_indices();
-
-        let new_vertices = data
-            .new_vertices()
-            .map(|v| {
-                v.iter()
-                    .map(|vertex| ShaderSymbolVertexNew {
-                        a_pos_offset: vertex.a_pos_offset().into(),
-                        a_data: vertex.a_data().into(),
-                        a_pixeloffset: vertex.a_pixeloffset().into(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        let new_indices: Vec<u32> = data
-            .new_indices()
-            .map(|i| i.iter().collect())
-            .unwrap_or_default();
-        let new_usable_indices = data.new_usable_indices();
-
-        let layer_name = data.layer_name().unwrap().to_owned();
-        let style_layer_id = data
-            .style_layer_id()
-            .map(|s| s.to_owned())
-            .unwrap_or_else(|| layer_name.clone());
-        SymbolLayerData {
-            coords: SymbolLayerTessellated::coords(&self),
-            source_layer: layer_name,
-            style_layer_id,
-            buffer: OverAlignedVertexBuffer::from_iters(vertices, indices, usable_indices),
-            new_buffer: OverAlignedVertexBuffer::from_iters(
-                new_vertices.into_iter(),
-                new_indices.into_iter(),
-                new_usable_indices,
-            ),
-            features: vec![],
-        }
-    }
-}
+mod symbol;
 
 #[derive(Copy, Clone)]
 pub struct FlatTransferables;
@@ -587,4 +407,68 @@ impl VectorTransferables for FlatTransferables {
 impl RasterTransferables for FlatTransferables {
     type LayerRaster = FlatBufferTransferable;
     type LayerRasterMissing = FlatBufferTransferable;
+}
+
+mod terrain;
+
+mod completion;
+use self::completion::tile_completion;
+
+#[cfg(test)]
+mod tests {
+    use maplibre::{
+        coords::{WorldTileCoords, ZoomLevel},
+        render::ShaderVertex,
+        tile::Layer,
+        vector::{tessellation::OverAlignedVertexBuffer, LayerTessellated},
+    };
+    use wasm_bindgen_test::*;
+
+    use super::FlatBufferTransferable;
+
+    #[wasm_bindgen_test]
+    fn layer_tessellated_preserves_all_shader_vertex_fields() {
+        let packed_elevation = f32::from_bits(0xFF00_1234);
+        let input = ShaderVertex {
+            position: [128.5, 2048.25],
+            normal: [-0.5, 0.75],
+            distance: 42.0,
+            elevation: packed_elevation,
+            edge_distance: 19.5,
+            corner_code: 17.0,
+        };
+        let buffer = OverAlignedVertexBuffer::from_iters([input, input, input], [0_u32, 1, 2], 3);
+        let layer = Layer {
+            version: 2,
+            name: "boundary".into(),
+            features: Vec::new(),
+            keys: Vec::new(),
+            values: Vec::new(),
+            extent: Some(4096),
+        };
+        let transferable = <FlatBufferTransferable as LayerTessellated>::build_from(
+            WorldTileCoords {
+                x: 2,
+                y: 1,
+                z: ZoomLevel::new(2),
+            },
+            buffer,
+            vec![3],
+            vec![[0.2, 0.4, 0.6, 1.0]],
+            vec![],
+            layer,
+            "countries-boundary".into(),
+        );
+        let bucket = transferable.to_bucket();
+        let output = bucket.buffer.buffer.vertices[0];
+        assert_eq!(output.position, input.position);
+        assert_eq!(output.normal, input.normal);
+        assert_eq!(output.distance, input.distance);
+        assert_eq!(output.elevation.to_bits(), input.elevation.to_bits());
+        assert_eq!(
+            output.edge_distance.to_bits(),
+            input.edge_distance.to_bits()
+        );
+        assert_eq!(output.corner_code, input.corner_code);
+    }
 }
