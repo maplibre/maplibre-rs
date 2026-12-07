@@ -21,20 +21,51 @@ pub enum TileKind {
     Raster,
 }
 
+/// Layer types drawn from image tiles: plain raster imagery and the DEM-shaded layers.
+pub const RASTER_LAYER_TYPES: [&str; 3] = ["raster", "hillshade", "color-relief"];
+
 impl TileKind {
     fn accepts_layer(self, layer: &StyleLayer) -> bool {
-        let is_raster = layer.type_ == "raster";
+        let is_raster = RASTER_LAYER_TYPES.contains(&layer.type_.as_str());
         match self {
             Self::Vector => !is_raster && layer.type_ != "background",
             Self::Raster => is_raster,
         }
     }
 
-    fn matches_source(self, source: &Source) -> Option<&VectorSource> {
+    /// The smallest zoom a source of this kind has tiles for.
+    fn min_zoom_of(self, source: &Source) -> Option<u8> {
         match (self, source) {
             (Self::Vector, Source::Vector(vector)) | (Self::Raster, Source::Raster(vector)) => {
-                Some(vector)
+                vector.minzoom
             }
+            (Self::Raster, Source::RasterDem(dem)) => dem.minzoom,
+            _ => None,
+        }
+    }
+
+    /// The largest zoom a source of this kind has tiles for.
+    fn max_zoom_of(self, source: &Source) -> Option<u8> {
+        match (self, source) {
+            (Self::Vector, Source::Vector(vector)) | (Self::Raster, Source::Raster(vector)) => {
+                vector.maxzoom
+            }
+            (Self::Raster, Source::RasterDem(dem)) => dem.maxzoom,
+            _ => None,
+        }
+    }
+
+    /// The tile URL template and scheme of a source this kind can fetch from.
+    fn template_of(self, source: &Source) -> Option<(String, TileAddressingScheme)> {
+        match (self, source) {
+            (Self::Vector, Source::Vector(vector)) | (Self::Raster, Source::Raster(vector)) => {
+                template_of(vector).map(|(template, scheme)| (template.to_string(), scheme))
+            }
+            (Self::Raster, Source::RasterDem(dem)) => dem
+                .tiles
+                .as_ref()?
+                .first()
+                .map(|template| (template.to_string(), TileAddressingScheme::XYZ)),
             _ => None,
         }
     }
@@ -82,21 +113,26 @@ pub fn source_layer_groups(style: &Style, kind: TileKind) -> Vec<SourceLayerGrou
     for layer in style
         .layers
         .iter()
-        .filter(|layer| kind.accepts_layer(layer))
+        .filter(|layer| kind.accepts_layer(layer) && !layer.is_hidden())
     {
         let named = layer
             .source
             .as_ref()
             .map(|name| (name, style.sources.get(name)));
         let (key, source) = match named {
-            Some((name, Some(source))) => match kind.matches_source(source) {
-                Some(vector) => match template_of(vector) {
-                    Some((template, scheme)) => (
-                        Some(name.clone()),
-                        kind.source_from_template(template, scheme),
-                    ),
-                    None => (None, kind.default_source()),
-                },
+            Some((name, Some(source))) => match kind.template_of(source) {
+                Some((template, scheme)) => (
+                    Some(name.clone()),
+                    kind.source_from_template(&template, scheme),
+                ),
+                None if matches!(
+                    (kind, source),
+                    (TileKind::Vector, Source::Vector(_))
+                        | (TileKind::Raster, Source::Raster(_) | Source::RasterDem(_))
+                ) =>
+                {
+                    (None, kind.default_source())
+                }
                 None => continue,
             },
             Some((_, None)) | None => (None, kind.default_source()),
@@ -121,7 +157,7 @@ pub fn source_max_zoom(style: &Style, kind: TileKind) -> Option<u8> {
         .iter()
         .filter(|layer| kind.accepts_layer(layer))
         .filter_map(|layer| style.sources.get(layer.source.as_ref()?))
-        .filter_map(|source| kind.matches_source(source)?.maxzoom)
+        .filter_map(|source| kind.max_zoom_of(source))
         .min()
 }
 
@@ -135,46 +171,6 @@ pub fn covering_zoom(zoom: f64, kind: TileKind, tile_size: f64) -> u8 {
         TileKind::Vector => adjusted.floor(),
     };
     level.clamp(0.0, f64::from(u8::MAX)) as u8
-}
-
-/// Smallest tile size in pixels among the tile sources of a kind, or the default of 512.
-pub fn source_tile_size(style: &Style, kind: TileKind) -> f64 {
-    style
-        .layers
-        .iter()
-        .filter(|layer| kind.accepts_layer(layer))
-        .filter_map(|layer| style.sources.get(layer.source.as_ref()?))
-        .filter_map(|source| kind.matches_source(source)?.tile_size)
-        .min()
-        .map_or(TILE_SIZE, f64::from)
-}
-
-/// Zoom levels between the view tiles and the raster tiles that cover them at `zoom`.
-///
-/// Raster sources of 256 pixels cover a 512-pixel view tile with four children, as they do in
-/// GL JS. The shared view pattern cannot follow different zooms for different sources, so the
-/// delta stays zero while vector tiles share the view.
-pub fn raster_zoom_delta(style: &Style, zoom: f64) -> i32 {
-    let has_vector = style
-        .layers
-        .iter()
-        .filter(|layer| TileKind::Vector.accepts_layer(layer))
-        .any(|layer| {
-            layer
-                .source
-                .as_ref()
-                .and_then(|name| style.sources.get(name))
-                .is_some_and(|source| matches!(source, Source::Vector(_)))
-        });
-    if has_vector {
-        return 0;
-    }
-    let view_level = zoom.floor().max(0.0) as i32;
-    i32::from(covering_zoom(
-        zoom,
-        TileKind::Raster,
-        source_tile_size(style, TileKind::Raster),
-    )) - view_level
 }
 
 /// Source tiles covering a view tile: itself, its ancestor, or its descendants `zoom_delta`
@@ -223,7 +219,7 @@ pub fn source_min_zoom(style: &Style, kind: TileKind) -> Option<u8> {
         .iter()
         .filter(|layer| kind.accepts_layer(layer))
         .filter_map(|layer| style.sources.get(layer.source.as_ref()?))
-        .filter_map(|source| kind.matches_source(source)?.minzoom)
+        .filter_map(|source| kind.min_zoom_of(source))
         .max()
 }
 
@@ -244,3 +240,29 @@ pub fn clamp_to_max_zoom(coords: WorldTileCoords, max_zoom: Option<u8>) -> World
 
 #[cfg(test)]
 mod tests;
+
+/// How many levels above a wanted tile GL JS looks for a parent to stand in for it.
+pub const MAX_OVERZOOMING: u8 = 10;
+
+/// The nearest ancestor to request when the source has no tile at `coords`, as GL JS retains
+/// and loads parents for a tile that answered 404: the walk stops at the first ancestor not
+/// known to be missing, and never goes below the source minimum zoom or more than
+/// [`MAX_OVERZOOMING`] levels up.
+pub fn missing_tile_fallback(
+    coords: WorldTileCoords,
+    minzoom: u8,
+    is_missing: impl Fn(WorldTileCoords) -> bool,
+) -> Option<WorldTileCoords> {
+    let lowest = u8::from(coords.z)
+        .saturating_sub(MAX_OVERZOOMING)
+        .max(minzoom);
+    let mut current = coords;
+    while is_missing(current) {
+        let parent = current.get_parent()?;
+        if u8::from(parent.z) < lowest {
+            return None;
+        }
+        current = parent;
+    }
+    (current != coords).then_some(current)
+}

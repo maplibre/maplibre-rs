@@ -69,6 +69,7 @@ where
         renderer_builder: RendererBuilder,
         plugins: Vec<Box<dyn Plugin<E>>>,
     ) -> Result<Self, MapError> {
+        style.log_validation_errors();
         let schedule = Schedule::default();
 
         let window = kernel.map_window_config().create()?;
@@ -129,7 +130,10 @@ where
                     .set_pitch(cgmath::Deg::<f64>(style.pitch.unwrap_or_default()));
                 view_state
                     .camera_mut()
-                    .set_roll(cgmath::Deg(style.bearing.unwrap_or_default()));
+                    .set_bearing(cgmath::Deg(style.bearing.unwrap_or_default()));
+                view_state
+                    .camera_mut()
+                    .set_roll(cgmath::Deg(style.roll.unwrap_or_default()));
 
                 let mut world = World::default();
 

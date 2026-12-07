@@ -24,11 +24,17 @@ pub use cint::*;
 use csscolorparser::Color;
 use serde::{Deserialize, Serialize};
 
+pub mod circle;
+pub mod expression;
+pub mod filter;
+pub mod hillshade;
 pub mod layer;
 pub mod light;
+pub mod property;
 pub mod sky;
 pub mod source;
 pub mod terrain;
+pub mod validation;
 
 use crate::{
     projection::ProjectionSpecification,
@@ -56,6 +62,8 @@ pub struct Style {
     pub zoom: Option<f64>,
     pub bearing: Option<f64>,
     pub pitch: Option<f64>,
+    /// Roll of the view about its axis in degrees, as the GL JS `roll` map option.
+    pub roll: Option<f64>,
     #[serde(default)]
     pub projection: Option<ProjectionSpecification>,
     #[serde(default)]
@@ -95,6 +103,7 @@ impl Default for Style {
             center: Some([50.85045, 4.34878]),
             bearing: Some(0.0),
             pitch: Some(0.0),
+            roll: Some(0.0),
             projection: None,
             light: None,
             sky: None,
@@ -116,6 +125,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: None,
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 1,
@@ -133,6 +143,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("park".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 2,
@@ -150,6 +161,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("landuse".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 3,
@@ -167,6 +179,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("landcover".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 4,
@@ -185,6 +198,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("transportation".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 5,
@@ -202,6 +216,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("building".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 6,
@@ -219,6 +234,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("water".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 7,
@@ -236,6 +252,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("waterway".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 8,
@@ -254,6 +271,7 @@ impl Default for Style {
                     })),
                     source: None,
                     source_layer: Some("boundary".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 9,
@@ -266,6 +284,7 @@ impl Default for Style {
                     paint: Some(LayerPaint::Raster(RasterPaint::default())),
                     source: None,
                     source_layer: None,
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 10,
@@ -276,11 +295,12 @@ impl Default for Style {
                     minzoom: None,
                     metadata: None,
                     paint: Some(LayerPaint::Symbol(SymbolPaint {
-                        text_field: Some("name".to_string()),
+                        text_field: Some(StyleProperty::parse(&serde_json::json!("{name}"))),
                         text_size: None,
                     })),
                     source: None,
                     source_layer: Some("place".to_string()),
+                    visibility: Default::default(),
                 },
                 StyleLayer {
                     index: 11,
@@ -291,11 +311,12 @@ impl Default for Style {
                     minzoom: None,
                     metadata: None,
                     paint: Some(LayerPaint::Symbol(SymbolPaint {
-                        text_field: Some("name".to_string()),
+                        text_field: Some(StyleProperty::parse(&serde_json::json!("{name}"))),
                         text_size: None,
                     })),
                     source: None,
                     source_layer: Some("transportation_name-disabled".to_string()),
+                    visibility: Default::default(),
                 },
             ],
         }
@@ -304,7 +325,22 @@ impl Default for Style {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
+
     use super::*;
+
+    #[test]
+    fn the_roll_of_the_view_is_read_from_the_style() {
+        let style: Style = serde_json::from_value(serde_json::json!({
+            "version": 8, "sources": {}, "layers": [], "bearing": 30, "pitch": 40, "roll": 15
+        }))
+        .expect("style parses");
+        assert_eq!(style.roll, Some(15.0));
+        let plain: Style =
+            serde_json::from_value(serde_json::json!({"version": 8, "sources": {}, "layers": []}))
+                .expect("style parses");
+        assert_eq!(plain.roll, None);
+    }
 
     #[test]
     fn test_reading() {

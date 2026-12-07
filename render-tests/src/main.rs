@@ -20,9 +20,14 @@ use std::{
     time::Instant,
 };
 
+use maplibre::io::tile_sources::MAX_OVERZOOMING;
 use maplibre::{
     coords::WorldTileCoords,
-    headless::{create_headless_renderer, map::HeadlessMap, HeadlessPlugin},
+    headless::{
+        create_headless_renderer,
+        map::{HeadlessMap, ProcessedLayers},
+        HeadlessPlugin,
+    },
     platform::run_multithreaded,
     plugin::Plugin,
     raster::{AvailableRasterLayerData, DefaultRasterTransferables, RasterPlugin},
@@ -42,8 +47,7 @@ mod paths;
 mod report;
 mod source_tiles;
 
-use comparison::{compare_and_diff, composite_opaque_background};
-use maplibre::io::tile_sources::raster_zoom_delta;
+use comparison::{compare_and_diff, composite_opaque_background, unpremultiply};
 use paths::{
     collect_tests, local_data_path, local_tile_path, workspace_templates_dir, workspace_tests_dir,
 };
@@ -212,7 +216,7 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
     let has_raster_sources = style
         .sources
         .values()
-        .any(|source| matches!(source, Source::Raster(_)));
+        .any(|source| matches!(source, Source::Raster(_) | Source::RasterDem(_)));
     let mut plugins: Vec<Box<dyn Plugin<_>>> = vec![
         Box::new(RenderPlugin),
         Box::new(maplibre::background::BackgroundPlugin),
@@ -226,6 +230,7 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
         plugins.push(Box::new(
             RasterPlugin::<DefaultRasterTransferables>::default(),
         ));
+        plugins.push(Box::new(maplibre::hillshade::HillshadePlugin));
     }
     if style.terrain.is_some() {
         plugins.push(Box::new(TerrainPlugin::<DefaultDemTransferables>::default()));
@@ -265,7 +270,7 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
             }
         }
     };
-    let mut all_layers = Vec::new();
+    let mut all_layers = ProcessedLayers::default();
     let mut all_raster_layers = Vec::new();
 
     let projection = style
@@ -382,42 +387,73 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
                     }
                 }
             }
-            Source::Raster(raster_source) => {
-                let Some(template) = raster_source
-                    .tiles
-                    .as_ref()
-                    .and_then(|templates| templates.first())
-                else {
+            // Imagery feeds raster layers; DEM tiles feed hillshade and colour relief layers the
+            // same way, while the terrain pipeline reads its DEM tiles separately.
+            Source::Raster(_) | Source::RasterDem(_) => {
+                let (template, minzoom) = match source {
+                    Source::Raster(raster) => (
+                        raster
+                            .tiles
+                            .as_ref()
+                            .and_then(|templates| templates.first()),
+                        raster.minzoom.unwrap_or(0),
+                    ),
+                    Source::RasterDem(dem) => (
+                        dem.tiles.as_ref().and_then(|templates| templates.first()),
+                        dem.minzoom.unwrap_or(0),
+                    ),
+                    _ => (None, 0),
+                };
+                let Some(template) = template else {
                     return TestResult::Error(format!(
                         "Raster source '{source_name}' has no tile template"
                     ));
                 };
-                for coords in source_tile_coords(
-                    &target_coords,
-                    raster_zoom_delta(&style, style.zoom.unwrap_or_default()),
-                    raster_source.minzoom,
-                    raster_source.maxzoom,
-                ) {
-                    let path = match local_tile_path(template, coords) {
-                        Ok(path) => path,
-                        Err(error) => return TestResult::Error(error),
-                    };
-                    let image = match image::open(&path) {
-                        Ok(image) => image.to_rgba8(),
-                        Err(error) => {
-                            tracing::warn!(path = %path.display(), %error, "raster tile unavailable");
-                            continue;
+                let raster_coords = match map.required_raster_tile_coords(source_name) {
+                    Ok(coords) => coords,
+                    Err(error) => {
+                        return TestResult::Error(format!("Cannot select raster tiles: {error}"));
+                    }
+                };
+                // A tile the fixture does not ship answers 404 in GL JS, which then loads the
+                // parent; the nearest ancestor on disk stands in the same way.
+                let mut seen = std::collections::BTreeSet::new();
+                for ideal in raster_coords {
+                    let mut coords = ideal;
+                    loop {
+                        if !seen.insert(coords) {
+                            break;
                         }
-                    };
-                    all_raster_layers.push(AvailableRasterLayerData {
-                        coords,
-                        source_layer: source_name.clone(),
-                        image,
-                    });
+                        let path = match local_tile_path(template, coords) {
+                            Ok(path) => path,
+                            Err(error) => return TestResult::Error(error),
+                        };
+                        match image::open(&path) {
+                            Ok(image) => {
+                                all_raster_layers.push(AvailableRasterLayerData {
+                                    coords,
+                                    source_layer: source_name.clone(),
+                                    image: image.to_rgba8(),
+                                });
+                                break;
+                            }
+                            Err(error) => {
+                                tracing::debug!(path = %path.display(), %error, "no raster tile");
+                            }
+                        }
+                        match coords.get_parent() {
+                            Some(parent)
+                                if u8::from(parent.z) >= minzoom
+                                    && u8::from(ideal.z) - u8::from(parent.z)
+                                        <= MAX_OVERZOOMING =>
+                            {
+                                coords = parent;
+                            }
+                            _ => break,
+                        }
+                    }
                 }
             }
-            // DEM tiles are fetched by the terrain pipeline, not as layer sources.
-            Source::RasterDem(_) => {}
         }
     }
 
@@ -445,6 +481,9 @@ async fn run_test_inner(test_dir: &Path) -> TestResult {
         return TestResult::Error(format!(
             "Cannot move rendered frame into test output: {error}"
         ));
+    }
+    if let Err(error) = unpremultiply(&actual_path) {
+        return TestResult::Error(error);
     }
     if let Some(background) = meta.comparison_background {
         if let Err(error) = composite_opaque_background(&actual_path, background) {
@@ -495,16 +534,35 @@ fn load_dem_tiles(
     let mut seen = std::collections::BTreeSet::new();
     let mut tiles = Vec::new();
     for coords in target_coords {
-        let Some(coords) = dem_tile_coords(*coords, minzoom, maxzoom) else {
+        let Some(ideal) = dem_tile_coords(*coords, minzoom, maxzoom) else {
             continue;
         };
-        if !seen.insert(coords) {
-            continue;
-        }
-        let path = local_tile_path(template, coords)?;
-        match image::open(&path) {
-            Ok(image) => tiles.push((coords, image.to_rgba8())),
-            Err(error) => tracing::debug!(%coords, path = %path.display(), %error, "no DEM tile"),
+        // A tile the fixture does not ship answers 404 in GL JS, which then loads the parent;
+        // the nearest ancestor on disk stands in the same way.
+        let mut coords = ideal;
+        loop {
+            if !seen.insert(coords) {
+                break;
+            }
+            let path = local_tile_path(template, coords)?;
+            match image::open(&path) {
+                Ok(image) => {
+                    tiles.push((coords, image.to_rgba8()));
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%coords, path = %path.display(), %error, "no DEM tile");
+                }
+            }
+            match coords.get_parent() {
+                Some(parent)
+                    if u8::from(parent.z) >= minzoom
+                        && u8::from(ideal.z) - u8::from(parent.z) <= MAX_OVERZOOMING =>
+                {
+                    coords = parent;
+                }
+                _ => break,
+            }
         }
     }
     Ok(tiles)

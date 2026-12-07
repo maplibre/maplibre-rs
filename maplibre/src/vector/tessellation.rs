@@ -1,6 +1,6 @@
 //! Tessellation for lines and polygons is implemented here.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::cell::RefCell;
 
 use bytemuck::Pod;
 use geozero::{
@@ -16,10 +16,15 @@ use lyon::{
     },
 };
 
+pub use circle::{CircleOptions, CIRCLE_QUAD_INDICES};
+
 use crate::{
     projection::globe::subdivision::{subdivide_line_segment, subdivide_triangles},
     render::ShaderVertex,
+    style::expression::{FeatureProperties, Value},
 };
+
+mod circle;
 
 const DEFAULT_TOLERANCE: f32 = 0.02;
 
@@ -136,11 +141,20 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     clip_x_to_tile: bool,
     extend_to_north_pole: bool,
     extend_to_south_pole: bool,
+    /// Factor from the source layer's coordinate extent to the 4096 tile grid.
+    pub coordinate_scale: f64,
+    /// When set, every coordinate becomes a circle quad and no path is built.
+    circle: Option<CircleOptions>,
+    /// The layer's opacity property and the zoom it is evaluated at, multiplied into every
+    /// feature's colour alpha.
+    feature_opacity: Option<(crate::style::layer::StyleProperty<f32>, f64)>,
 
     pub buffer: VertexBuffers<ShaderVertex, I>,
 
     pub feature_indices: Vec<u32>,
-    pub feature_properties: HashMap<String, String>,
+    pub feature_properties: FeatureProperties,
+    /// Zoom of the tile, at which zoom-driven properties are evaluated.
+    pub zoom: f64,
     pub feature_colors: Vec<[f32; 4]>,
     pub fallback_color: [f32; 4],
     pub style_property: Option<crate::style::layer::StyleProperty<csscolorparser::Color>>,
@@ -158,7 +172,8 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             path_builder: RefCell::new(Path::builder()),
             buffer: VertexBuffers::new(),
             feature_indices: Vec::new(),
-            feature_properties: HashMap::new(),
+            feature_properties: FeatureProperties::new(),
+            zoom: 0.0,
             feature_colors: Vec::new(),
             fallback_color: [0.0, 0.0, 0.0, 1.0],
             style_property: None,
@@ -172,6 +187,9 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             clip_x_to_tile: false,
             extend_to_north_pole: false,
             extend_to_south_pole: false,
+            coordinate_scale: 1.0,
+            circle: None,
+            feature_opacity: None,
         }
     }
 }
@@ -180,6 +198,18 @@ impl<I> ZeroTessellator<I>
 where
     I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex + Copy + Into<u32>,
 {
+    /// Multiplies the layer's opacity property, evaluated per feature at `zoom`, into every
+    /// feature colour, as GL JS folds `fill-opacity`, `line-opacity` and `circle-opacity`.
+    pub fn with_feature_opacity(
+        mut self,
+        opacity: Option<crate::style::layer::StyleProperty<f32>>,
+        zoom: f64,
+    ) -> Self {
+        self.feature_opacity = opacity.map(|opacity| (opacity, zoom));
+        self.zoom = zoom;
+        self
+    }
+
     /// Configures geometry subdivision for a globe tile.
     pub fn with_globe_subdivision(
         mut self,
@@ -295,12 +325,12 @@ where
     I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex + Copy + Into<u32>,
 {
     fn xy(&mut self, x: f64, y: f64, _idx: usize) -> GeoResult<()> {
-        // log::info!("xy");
-
-        if self.is_point {
-            // log::info!("point");
-        } else {
-            self.append_coordinate([x as f32, y as f32])?;
+        let scale = self.coordinate_scale;
+        let coordinate = [(x * scale) as f32, (y * scale) as f32];
+        if self.circle.is_some() {
+            self.emit_circle(coordinate[0], coordinate[1]);
+        } else if !self.is_point {
+            self.append_coordinate(coordinate)?;
         }
         Ok(())
     }
@@ -333,8 +363,9 @@ where
     }
 
     fn linestring_end(&mut self, tagged: bool, _idx: usize) -> GeoResult<()> {
-        // log::info!("linestring_end");
-
+        if self.circle.is_some() {
+            return Ok(());
+        }
         self.end(false)?;
 
         if tagged {
@@ -349,7 +380,9 @@ where
     }
 
     fn multilinestring_end(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("multilinestring_end");
+        if self.circle.is_some() {
+            return Ok(());
+        }
         self.tessellate_strokes()?;
         Ok(())
     }
@@ -360,8 +393,9 @@ where
     }
 
     fn polygon_end(&mut self, tagged: bool, _idx: usize) -> GeoResult<()> {
-        // log::info!("polygon_end");
-
+        if self.circle.is_some() {
+            return Ok(());
+        }
         self.end(true)?;
         if tagged {
             if self.is_line_layer {
@@ -379,8 +413,9 @@ where
     }
 
     fn multipolygon_end(&mut self, _idx: usize) -> GeoResult<()> {
-        // log::info!("multipolygon_end");
-
+        if self.circle.is_some() {
+            return Ok(());
+        }
         if self.is_line_layer {
             self.tessellate_strokes()?;
         } else {
@@ -399,8 +434,9 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> PropertyP
         name: &str,
         value: &ColumnValue,
     ) -> geozero::error::Result<bool> {
-        self.feature_properties
-            .insert(name.to_string(), value.to_string());
+        if let Some(value) = property_value(value) {
+            self.feature_properties.insert(name.to_string(), value);
+        }
         Ok(false)
     }
 }
@@ -411,8 +447,8 @@ where
 {
     fn feature_end(&mut self, _idx: u64) -> geozero::error::Result<()> {
         self.update_feature_indices();
-        let color = if let Some(style) = &self.style_property {
-            if let Some(c) = style.evaluate(&self.feature_properties) {
+        let mut color = if let Some(style) = &self.style_property {
+            if let Some(c) = style.evaluate_for(&self.feature_properties, self.zoom) {
                 [c.r as f32, c.g as f32, c.b as f32, c.a as f32]
             } else {
                 tracing::debug!(
@@ -425,6 +461,12 @@ where
         } else {
             self.fallback_color
         };
+        if let Some((opacity, zoom)) = &self.feature_opacity {
+            color[3] *= opacity
+                .evaluate_for(&self.feature_properties, *zoom)
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+        }
 
         self.feature_colors.push(color);
         self.feature_properties.clear();
@@ -434,3 +476,27 @@ where
 
 #[cfg(test)]
 mod tests;
+
+/// The typed value of a feature property, as an expression sees it.
+pub(crate) fn property_value(value: &ColumnValue) -> Option<Value> {
+    Some(match value {
+        ColumnValue::Bool(flag) => Value::Bool(*flag),
+        ColumnValue::Byte(number) => Value::Number(f64::from(*number)),
+        ColumnValue::UByte(number) => Value::Number(f64::from(*number)),
+        ColumnValue::Short(number) => Value::Number(f64::from(*number)),
+        ColumnValue::UShort(number) => Value::Number(f64::from(*number)),
+        ColumnValue::Int(number) => Value::Number(f64::from(*number)),
+        ColumnValue::UInt(number) => Value::Number(f64::from(*number)),
+        ColumnValue::Long(number) => Value::Number(*number as f64),
+        ColumnValue::ULong(number) => Value::Number(*number as f64),
+        ColumnValue::Float(number) => Value::Number(f64::from(*number)),
+        ColumnValue::Double(number) => Value::Number(*number),
+        ColumnValue::String(text) | ColumnValue::DateTime(text) => {
+            Value::String((*text).to_string())
+        }
+        ColumnValue::Json(text) => serde_json::from_str::<serde_json::Value>(text)
+            .map(|json| Value::from_json(&json))
+            .unwrap_or_else(|_| Value::String((*text).to_string())),
+        ColumnValue::Binary(_) => return None,
+    })
+}

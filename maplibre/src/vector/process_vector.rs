@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    marker::PhantomData,
-};
+use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
 
 use geozero::{
     mvt::{tile, Message},
@@ -11,7 +7,7 @@ use geozero::{
 use thiserror::Error;
 
 use crate::{
-    coords::WorldTileCoords,
+    coords::{WorldTileCoords, EXTENT},
     io::{
         apc::{Context, SendError},
         geometry_index::{IndexProcessor, IndexedGeometry, TileIndex},
@@ -22,9 +18,13 @@ use crate::{
         ShaderVertex,
     },
     sdf::{tessellation::TextTessellator, tessellation_new::TextTessellatorNew, Feature},
-    style::layer::{LayerPaint, StyleLayer},
+    style::{
+        expression::{FeatureProperties, Value},
+        filter::{FeatureContext, Filter, GeometryType},
+        layer::{LayerPaint, StyleLayer, StyleProperty, TextField},
+    },
     vector::{
-        tessellation::{IndexDataType, OverAlignedVertexBuffer, ZeroTessellator},
+        tessellation::{CircleOptions, IndexDataType, OverAlignedVertexBuffer, ZeroTessellator},
         transferables::{
             LayerIndexed, LayerMissing, LayerTessellated, SymbolLayerTessellated, TileTessellated,
             VectorTransferables,
@@ -42,6 +42,15 @@ pub enum ProcessVectorError {
     Decoding(Cow<'static, str>),
 }
 
+/// Scale from a layer's declared coordinate extent to the 4096 grid the shaders expect, so a
+/// producer emitting 8192 keeps its precision instead of landing twice as far from the origin.
+pub fn extent_scale(layer: &tile::Layer) -> f64 {
+    match layer.extent {
+        Some(extent) if extent > 0 => EXTENT / f64::from(extent),
+        _ => 1.0,
+    }
+}
+
 /// A request for a tile at the given coordinates and in the given layers.
 pub struct VectorTileRequest {
     pub coords: WorldTileCoords,
@@ -49,124 +58,59 @@ pub struct VectorTileRequest {
     pub projection: ProjectionType,
 }
 
-/// Resolve the properties of an MVT feature into a HashMap of string key-value pairs,
-/// using the layer's keys/values dictionaries.
-fn resolve_feature_properties(
-    layer: &tile::Layer,
-    feature: &tile::Feature,
-) -> HashMap<String, String> {
-    let mut props = HashMap::new();
+/// Reads an MVT feature's tags into typed filter values through the layer's key and value
+/// tables.
+fn feature_properties(layer: &tile::Layer, feature: &tile::Feature) -> FeatureProperties {
+    let mut properties = FeatureProperties::new();
     for pair in feature.tags.chunks(2) {
-        let [key_idx, value_idx] = [pair[0], pair[1]];
-        let Some(key) = layer.keys.get(key_idx as usize) else {
+        let [key_index, value_index] = pair else {
             continue;
         };
-        let Some(value) = layer.values.get(value_idx as usize) else {
+        let (Some(key), Some(value)) = (
+            layer.keys.get(*key_index as usize),
+            layer.values.get(*value_index as usize),
+        ) else {
             continue;
         };
-        let val_str = if let Some(ref v) = value.string_value {
-            v.clone()
-        } else if let Some(v) = value.float_value {
-            v.to_string()
-        } else if let Some(v) = value.double_value {
-            v.to_string()
-        } else if let Some(v) = value.int_value {
-            v.to_string()
-        } else if let Some(v) = value.uint_value {
-            v.to_string()
-        } else if let Some(v) = value.sint_value {
-            v.to_string()
-        } else if let Some(v) = value.bool_value {
-            v.to_string()
+        let value = if let Some(text) = &value.string_value {
+            Value::String(text.clone())
+        } else if let Some(number) = value.float_value {
+            Value::Number(f64::from(number))
+        } else if let Some(number) = value.double_value {
+            Value::Number(number)
+        } else if let Some(number) = value.int_value {
+            Value::Number(number as f64)
+        } else if let Some(number) = value.uint_value {
+            Value::Number(number as f64)
+        } else if let Some(number) = value.sint_value {
+            Value::Number(number as f64)
+        } else if let Some(flag) = value.bool_value {
+            Value::Bool(flag)
         } else {
             continue;
         };
-        props.insert(key.clone(), val_str);
+        properties.insert(key.clone(), value);
     }
-    props
+    properties
 }
 
-/// Evaluate a MapLibre GL JS legacy filter expression against feature properties.
-/// Supports: ["all", ...], ["any", ...], ["==", key, val], ["!=", key, val],
-/// ["has", key], ["!has", key], ["in", key, v1, v2, ...], ["!in", key, v1, v2, ...]
-fn evaluate_filter(filter: &serde_json::Value, props: &HashMap<String, String>) -> bool {
-    let Some(arr) = filter.as_array() else {
-        return true; // non-array filter passes everything
-    };
-    let Some(op) = arr.first().and_then(|v| v.as_str()) else {
-        return true;
-    };
-    match op {
-        "all" => arr[1..].iter().all(|f| evaluate_filter(f, props)),
-        "any" => arr[1..].iter().any(|f| evaluate_filter(f, props)),
-        "none" => !arr[1..].iter().any(|f| evaluate_filter(f, props)),
-        "==" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let expected = arr[2].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-                // Handle numeric comparisons
-                arr[2].as_f64().map(|n| n.to_string()).unwrap_or_default()
-            });
-            props.get(key).map(|v| v == &expected).unwrap_or(false)
-        }
-        "!=" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let expected = arr[2]
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| arr[2].as_f64().map(|n| n.to_string()).unwrap_or_default());
-            props.get(key).map(|v| v != &expected).unwrap_or(true)
-        }
-        "has" if arr.len() >= 2 => {
-            let key = arr[1].as_str().unwrap_or("");
-            props.contains_key(key)
-        }
-        "!has" if arr.len() >= 2 => {
-            let key = arr[1].as_str().unwrap_or("");
-            !props.contains_key(key)
-        }
-        "in" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let Some(val) = props.get(key) else {
-                return false;
-            };
-            arr[2..]
-                .iter()
-                .any(|v| v.as_str().map(|s| s == val).unwrap_or(false))
-        }
-        "!in" if arr.len() >= 3 => {
-            let key = arr[1].as_str().unwrap_or("");
-            let Some(val) = props.get(key) else {
-                return true;
-            };
-            !arr[2..]
-                .iter()
-                .any(|v| v.as_str().map(|s| s == val).unwrap_or(false))
-        }
-        _ => {
-            log::warn!("unsupported filter operator: {op}");
-            true
-        }
-    }
-}
-
-/// Filter an MVT layer's features in-place according to a style filter expression.
-fn apply_filter_to_layer(layer: &mut tile::Layer, filter: &serde_json::Value) {
-    // Collect which features pass the filter (can't borrow layer immutably
-    // inside retain because retain borrows features mutably).
+/// Keeps only the features of an MVT layer that pass the filter.
+fn apply_filter_to_layer(layer: &mut tile::Layer, filter: &Filter, zoom: f64) {
     let keep: Vec<bool> = layer
         .features
         .iter()
         .map(|feature| {
-            let props = resolve_feature_properties(layer, feature);
-            evaluate_filter(filter, &props)
+            let properties = feature_properties(layer, feature);
+            filter.evaluate(&FeatureContext {
+                properties: &properties,
+                geometry_type: GeometryType::from_mvt(feature.r#type.unwrap_or_default()),
+                id: feature.id.map(|id| Value::Number(id as f64)),
+                zoom,
+            })
         })
         .collect();
-    let mut idx = 0;
-    layer.features.retain(|_| {
-        let pass = keep[idx];
-        idx += 1;
-        pass
-    });
+    let mut keep = keep.into_iter();
+    layer.features.retain(|_| keep.next().unwrap_or(false));
 }
 
 pub fn process_vector_tile<T: VectorTransferables, C: Context>(
@@ -192,16 +136,33 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
                 // that reference the same source layer.
                 let mut filtered_layer = layer.clone();
 
-                // Apply style filter to exclude non-matching features
                 if let Some(filter) = &style_layer.filter {
-                    apply_filter_to_layer(&mut filtered_layer, filter);
+                    match Filter::parse(filter) {
+                        Ok(filter) => apply_filter_to_layer(
+                            &mut filtered_layer,
+                            &filter,
+                            f64::from(u8::from(coords.z)),
+                        ),
+                        Err(error) => {
+                            // Rendering every feature or none would both be wrong; nothing
+                            // plus a loud error is the one a style author can act on.
+                            tracing::error!(
+                                layer = %id,
+                                %error,
+                                "unsupported filter; the layer renders nothing"
+                            );
+                            context.layer_missing(coords, source_layer)?;
+                            continue;
+                        }
+                    }
                 }
 
                 let original_layer = filtered_layer.clone();
                 let layer = &mut filtered_layer;
+                let coordinate_scale = extent_scale(layer);
 
                 match paint {
-                    LayerPaint::Line(_) | LayerPaint::Fill(_) => {
+                    LayerPaint::Line(_) | LayerPaint::Fill(_) | LayerPaint::Circle(_) => {
                         let granularity = match paint {
                             LayerPaint::Fill(_) => {
                                 granularity_for_zoom(128, 2, u8::from(tile_request.coords.z))
@@ -214,21 +175,38 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
                         let use_globe_geometry = tile_request
                             .projection
                             .uses_globe_rendering(f64::from(u8::from(tile_request.coords.z)));
-                        let mut tessellator = if use_globe_geometry {
-                            let zoom = usize::from(u8::from(tile_request.coords.z));
-                            let last_tile = i64::from(crate::coords::ZOOM_BOUNDS[zoom]) - 1;
-                            ZeroTessellator::<IndexDataType>::default().with_globe_subdivision(
-                                granularity,
-                                u8::from(tile_request.coords.z) == 0,
-                                tile_request.coords.y == 0,
-                                i64::from(tile_request.coords.y) == last_tile,
-                            )
-                        } else {
-                            ZeroTessellator::<IndexDataType>::default()
-                        };
+                        let mut tessellator = match paint {
+                            LayerPaint::Circle(circle) => {
+                                ZeroTessellator::<IndexDataType>::default().with_circles(
+                                    CircleOptions::for_paint(
+                                        circle,
+                                        f64::from(u8::from(tile_request.coords.z)),
+                                    ),
+                                )
+                            }
+                            _ if use_globe_geometry => {
+                                let zoom = usize::from(u8::from(tile_request.coords.z));
+                                let last_tile = i64::from(crate::coords::ZOOM_BOUNDS[zoom]) - 1;
+                                ZeroTessellator::<IndexDataType>::default().with_globe_subdivision(
+                                    granularity,
+                                    u8::from(tile_request.coords.z) == 0,
+                                    tile_request.coords.y == 0,
+                                    i64::from(tile_request.coords.y) == last_tile,
+                                )
+                            }
+                            _ => ZeroTessellator::<IndexDataType>::default(),
+                        }
+                        .with_feature_opacity(
+                            paint.opacity(),
+                            f64::from(u8::from(tile_request.coords.z)),
+                        );
+                        tessellator.coordinate_scale = coordinate_scale;
                         match paint {
                             LayerPaint::Fill(p) => {
                                 tessellator.style_property = p.fill_color.clone()
+                            }
+                            LayerPaint::Circle(p) => {
+                                tessellator.style_property = p.circle_color.clone()
                             }
                             LayerPaint::Line(p) => {
                                 tessellator.style_property = p.line_color.clone();
@@ -260,8 +238,10 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
                         let text_field = symbol_paint
                             .text_field
                             .clone()
-                            .unwrap_or_else(|| "name".to_string());
-                        let mut tessellator_new = TextTessellatorNew::new(text_field);
+                            .unwrap_or_else(|| StyleProperty::Constant(TextField::default()));
+                        let zoom = f64::from(u8::from(tile_request.coords.z));
+                        let mut tessellator_new = TextTessellatorNew::new(text_field, zoom);
+                        tessellator_new.coordinate_scale = coordinate_scale;
 
                         if let Err(e) = layer.process(&mut tessellator_new) {
                             context.layer_missing(coords, &source_layer)?;
@@ -284,7 +264,8 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
                     }
                 }
             } else {
-                log::warn!("layer source {source_layer} not found in vector tile");
+                // A tile without the layer is routine: producers omit empty layers.
+                tracing::debug!(%coords, layer = %source_layer, "source layer absent from the tile");
             }
         } else {
             log::error!("vector style layer {id} misses a required attribute");
@@ -314,6 +295,7 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
     let mut index = IndexProcessor::new();
 
     for layer in &mut tile.layers {
+        index.set_coordinate_scale(extent_scale(layer));
         // A layer that the index cannot decode still rendered above; losing its query index is
         // better than losing the worker.
         if let Err(error) = layer.process(&mut index) {
@@ -422,28 +404,4 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ProcessVectorContext;
-    use crate::{
-        coords::ZoomLevel,
-        io::apc::tests::DummyContext,
-        vector::{
-            process_vector::{process_vector_tile, VectorTileRequest},
-            DefaultVectorTransferables,
-        },
-    };
-
-    #[test] // TODO: Add proper tile byte array
-    #[ignore]
-    fn test() {
-        let _output = process_vector_tile(
-            &[0],
-            VectorTileRequest {
-                coords: (0, 0, ZoomLevel::default()).into(),
-                layers: Default::default(),
-                projection: crate::projection::ProjectionType::Mercator,
-            },
-            &mut ProcessVectorContext::<DefaultVectorTransferables, _>::new(DummyContext),
-        );
-    }
-}
+mod tests;

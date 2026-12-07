@@ -11,9 +11,13 @@ use crate::{
     io::apc::{Context, SendError},
     projection::{globe::subdivision::granularity_for_zoom, ProjectionType},
     sdf::{tessellation::TextTessellator, tessellation_new::TextTessellatorNew},
-    style::layer::{LayerPaint, StyleLayer},
+    style::{
+        expression::Value,
+        filter::{properties_from_json, FeatureContext, Filter, GeometryType},
+        layer::{LayerPaint, StyleLayer, StyleProperty, TextField},
+    },
     vector::{
-        tessellation::{IndexDataType, ZeroTessellator},
+        tessellation::{CircleOptions, IndexDataType, ZeroTessellator},
         transferables::{
             LayerMissing, LayerTessellated, SymbolLayerTessellated, TileTessellated,
             VectorTransferables,
@@ -187,6 +191,59 @@ pub struct GeoJsonTileRequest {
     pub projection: ProjectionType,
 }
 
+/// Whether one GeoJSON feature passes a layer filter.
+fn feature_passes(feature: &serde_json::Value, filter: &Filter, zoom: f64) -> bool {
+    let properties = properties_from_json(feature.get("properties"));
+    let geometry_type = feature
+        .get("geometry")
+        .and_then(|geometry| geometry.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .map_or(GeometryType::Unknown, GeometryType::from_geojson);
+    filter.evaluate(&FeatureContext {
+        properties: &properties,
+        geometry_type,
+        id: feature.get("id").map(Value::from_json),
+        zoom,
+    })
+}
+
+/// The GeoJSON a layer sees after its filter: a collection keeps the passing features, a lone
+/// feature or geometry either stays or becomes an empty collection.
+pub fn filter_geojson(
+    geojson: &serde_json::Value,
+    filter: &Filter,
+    zoom: f64,
+) -> serde_json::Value {
+    let empty = serde_json::json!({"type": "FeatureCollection", "features": []});
+    match geojson.get("type").and_then(serde_json::Value::as_str) {
+        Some("FeatureCollection") => {
+            let features: Vec<serde_json::Value> = geojson
+                .get("features")
+                .and_then(serde_json::Value::as_array)
+                .map(|features| {
+                    features
+                        .iter()
+                        .filter(|feature| feature_passes(feature, filter, zoom))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::json!({"type": "FeatureCollection", "features": features})
+        }
+        Some("Feature") if feature_passes(geojson, filter, zoom) => geojson.clone(),
+        Some("Feature") => empty,
+        Some(_) => {
+            let feature = serde_json::json!({"type": "Feature", "geometry": geojson});
+            if feature_passes(&feature, filter, zoom) {
+                geojson.clone()
+            } else {
+                empty
+            }
+        }
+        None => geojson.clone(),
+    }
+}
+
 /// Process inline GeoJSON data and tessellate features for each matching style layer.
 ///
 /// This mirrors [`crate::vector::process_vector_tile`] but works with geographic
@@ -202,7 +259,7 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
     context: &C,
 ) -> Result<(), ProcessGeoJsonError> {
     let coords = request.coords;
-    let json_str = geojson_value.to_string();
+    let unfiltered = geojson_value.to_string();
 
     for style_layer in &request.layers {
         let matches_source = style_layer
@@ -218,8 +275,30 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
             continue;
         };
 
+        let json_str = match &style_layer.filter {
+            Some(filter) => match Filter::parse(filter) {
+                Ok(filter) => filter_geojson(geojson_value, &filter, f64::from(u8::from(coords.z)))
+                    .to_string(),
+                Err(error) => {
+                    tracing::error!(
+                        layer = %style_layer.id,
+                        %error,
+                        "unsupported filter; the layer renders nothing"
+                    );
+                    context
+                        .send_back(T::LayerMissing::build_from(coords, style_layer.id.clone()))
+                        .map_err(ProcessGeoJsonError::SendError)?;
+                    continue;
+                }
+            },
+            None => unfiltered.clone(),
+        };
+
         match paint {
-            LayerPaint::Fill(_) | LayerPaint::Line(_) | LayerPaint::Background(_) => {
+            LayerPaint::Fill(_)
+            | LayerPaint::Line(_)
+            | LayerPaint::Background(_)
+            | LayerPaint::Circle(_) => {
                 let zoom = u8::from(coords.z);
                 let granularity = match paint {
                     LayerPaint::Fill(_) => granularity_for_zoom(128, 2, zoom),
@@ -227,19 +306,25 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                     _ => 1,
                 };
                 let use_globe_geometry = request.projection.uses_globe_rendering(f64::from(zoom));
-                let mut tessellator = if use_globe_geometry {
-                    let last_tile = i64::from(crate::coords::ZOOM_BOUNDS[usize::from(zoom)]) - 1;
-                    ZeroTessellator::<IndexDataType>::default().with_globe_subdivision(
-                        granularity,
-                        zoom == 0,
-                        coords.y == 0,
-                        i64::from(coords.y) == last_tile,
-                    )
-                } else {
-                    ZeroTessellator::<IndexDataType>::default()
-                };
+                let mut tessellator = match paint {
+                    LayerPaint::Circle(circle) => ZeroTessellator::<IndexDataType>::default()
+                        .with_circles(CircleOptions::for_paint(circle, f64::from(zoom))),
+                    _ if use_globe_geometry => {
+                        let last_tile =
+                            i64::from(crate::coords::ZOOM_BOUNDS[usize::from(zoom)]) - 1;
+                        ZeroTessellator::<IndexDataType>::default().with_globe_subdivision(
+                            granularity,
+                            zoom == 0,
+                            coords.y == 0,
+                            i64::from(coords.y) == last_tile,
+                        )
+                    }
+                    _ => ZeroTessellator::<IndexDataType>::default(),
+                }
+                .with_feature_opacity(paint.opacity(), f64::from(zoom));
                 match paint {
                     LayerPaint::Fill(p) => tessellator.style_property = p.fill_color.clone(),
+                    LayerPaint::Circle(p) => tessellator.style_property = p.circle_color.clone(),
                     LayerPaint::Line(p) => {
                         tessellator.style_property = p.line_color.clone();
                         tessellator.is_line_layer = true;
@@ -295,8 +380,9 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                 let text_field = symbol_paint
                     .text_field
                     .clone()
-                    .unwrap_or_else(|| "name".to_string());
-                let tessellator_new = TextTessellatorNew::new(text_field);
+                    .unwrap_or_else(|| StyleProperty::Constant(TextField::default()));
+                let zoom = f64::from(u8::from(coords.z));
+                let tessellator_new = TextTessellatorNew::new(text_field, zoom);
                 let mut projecting = ProjectingTessellator::new(coords, tessellator_new);
 
                 let mut geojson_src = geozero::geojson::GeoJson(json_str.as_str());

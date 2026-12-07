@@ -1,6 +1,6 @@
 //! Uploads data to the GPU which is needed for rendering.
 
-use std::iter;
+use std::collections::HashSet;
 
 use crate::{
     context::MapContext,
@@ -14,7 +14,10 @@ use crate::{
         Renderer,
     },
     sdf::{SymbolBufferPool, SymbolLayerData, SymbolLayersDataComponent},
-    style::{layer::LayerPaint, Style},
+    style::{
+        layer::{LayerPaint, StyleLayer},
+        Style,
+    },
     tcs::{
         system::{SystemError, SystemResult},
         tiles::Tiles,
@@ -80,52 +83,28 @@ fn upload_symbol_layer(
             continue;
         };
 
-        let loaded_layers = symbol_buffer_pool
+        let loaded_layers: HashSet<String> = symbol_buffer_pool
             .get_loaded_style_layers_at(coords)
-            .unwrap_or_default();
-
-        let available_layers = vector_layers
-            .layers
-            .iter()
-            .filter(|data| !loaded_layers.contains(data.source_layer.as_str()))
-            .collect::<Vec<_>>();
+            .unwrap_or_default()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
 
         for style_layer in &style.layers {
-            let layer_id = &style_layer.id;
-            let source_layer = match style_layer.source_layer.as_ref() {
-                Some(layer) => layer,
-                None => {
-                    log::trace!("style layer {layer_id} does not have a source layer");
-                    continue;
-                }
-            };
-
             let Some(SymbolLayerData {
                 coords,
-                features,
-                //buffer,
                 new_buffer: buffer,
                 ..
-            }) = available_layers
-                .iter()
-                .find(|layer| source_layer.as_str() == layer.source_layer)
+            }) = pending_layer_data(&vector_layers.layers, &loaded_layers, style_layer)
             else {
                 continue;
             };
 
-            // Per-vertex opacity metadata. Default to 1.0 (visible) so text renders
-            // even when collision detection features are not yet populated.
-            let metadata_count = if features.is_empty() {
-                buffer.buffer.vertices.len()
-            } else {
-                features
-                    .last()
-                    .map(|feature| feature.indices.end)
-                    .unwrap_or_default()
-            };
-            let feature_metadata = iter::repeat(SDFShaderFeatureMetadata { opacity: 1.0 })
-                .take(metadata_count)
-                .collect::<Vec<_>>();
+            // One opacity entry per vertex, visible until collision detection hides a label;
+            // the features of a layout that does not attribute quads to labels cover no
+            // vertices, so the vertex count is the only reliable size.
+            let feature_metadata =
+                vec![SDFShaderFeatureMetadata { opacity: 1.0 }; buffer.buffer.vertices.len()];
 
             // FIXME avoid uploading empty indices
             if buffer.buffer.indices.is_empty() {
@@ -137,7 +116,7 @@ fn upload_symbol_layer(
                 Some(LayerPaint::Symbol(paint)) => paint
                     .text_size
                     .as_ref()
-                    .map(|s| s.evaluate_at_zoom(zoom))
+                    .and_then(|s| s.evaluate_at_zoom(f64::from(zoom)))
                     .unwrap_or(16.0),
                 _ => 16.0,
             };
@@ -148,13 +127,29 @@ fn upload_symbol_layer(
                 *coords,
                 style_layer.clone(),
                 buffer,
-                ShaderLayerMetadata {
-                    z_index: style_layer.index as f32,
-                    line_width: text_size, // repurposed as text_size for SDF pipeline
-                    translate: [0.0; 2],
-                },
+                // The line width slot carries the text size for the SDF pipeline.
+                ShaderLayerMetadata::new(style_layer.index as f32, text_size, [0.0; 2]),
                 &feature_metadata,
             );
         }
     }
 }
+
+/// The tessellated data of a style layer that is not in the pool yet. Style layers sharing a
+/// source layer each have their own data, so the match is on the style layer id: matching on
+/// the source layer would upload one layer's geometry under every sibling's name.
+fn pending_layer_data<'a>(
+    layers: &'a [SymbolLayerData],
+    loaded_style_layers: &HashSet<String>,
+    style_layer: &StyleLayer,
+) -> Option<&'a SymbolLayerData> {
+    if loaded_style_layers.contains(&style_layer.id) {
+        return None;
+    }
+    layers
+        .iter()
+        .find(|layer| layer.style_layer_id == style_layer.id)
+}
+
+#[cfg(test)]
+mod tests;

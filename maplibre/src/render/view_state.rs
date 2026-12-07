@@ -7,7 +7,7 @@ use cgmath::{prelude::*, *};
 
 use crate::{
     coords::{ViewRegion, WorldCoords, Zoom, ZoomLevel, TILE_SIZE},
-    projection::globe::EARTH_RADIUS_METERS,
+    projection::body::Body,
     render::camera::{
         Camera, EdgeInsets, InvertedViewProjection, Perspective, ViewProjection, FLIP_Y,
         OPENGL_TO_WGPU_MATRIX, REVERSED_Z,
@@ -26,6 +26,7 @@ const MAX_MERCATOR_HORIZON_ANGLE: Rad<f64> = Rad(89.25 * f64::consts::PI / 180.0
 /// Keeps some scene below the camera renderable when terrain dips under it.
 const MIN_RENDER_DISTANCE_BELOW_CAMERA_METERS: f64 = 100.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewStatePadding {
     // This is helpful for loading a set of tiles.
     Loose,
@@ -48,6 +49,10 @@ pub struct ViewState {
     min_elevation: f64,
     /// Whether a gesture holds the center elevation still, as GL JS `elevationFreeze` does.
     center_elevation_frozen: bool,
+    /// The body the map is drawn on; its radius turns metres into pixels.
+    body: Body,
+    /// Projection supplied by the host with an external view, used in place of the perspective.
+    external_projection: Option<Matrix4<f64>>,
 }
 
 impl ViewState {
@@ -77,7 +82,19 @@ impl ViewState {
             center_elevation: 0.0,
             min_elevation: 0.0,
             center_elevation_frozen: false,
+            body: Body::default(),
+            external_projection: None,
         }
+    }
+
+    /// The body the map is drawn on.
+    pub fn body(&self) -> Body {
+        self.body
+    }
+
+    /// Draws the map on another body; every metre-to-pixel conversion follows its radius.
+    pub fn set_body(&mut self, body: Body) {
+        self.body = body;
     }
 
     /// Terrain elevation in metres at the map center.
@@ -128,7 +145,7 @@ impl ViewState {
         let latitude = (f64::consts::PI * (1.0 - 2.0 * self.camera.position().y / world_size))
             .sinh()
             .atan();
-        world_size / (2.0 * f64::consts::PI * EARTH_RADIUS_METERS * latitude.cos())
+        world_size / (self.body.circumference_meters() * latitude.cos())
     }
     pub fn set_edge_insets(&mut self, edge_insets: EdgeInsets) {
         self.edge_insets = edge_insets;
@@ -163,6 +180,31 @@ impl ViewState {
             })
     }
 
+    /// Distance in pixels from the screen center to the Mercator horizon, positive above the
+    /// center, as GL JS `getMercatorHorizon`.
+    pub fn mercator_horizon(&self) -> f64 {
+        let pitch = self.camera.get_pitch().0.abs();
+        self.camera_to_center_distance()
+            * ((f64::consts::FRAC_PI_2 - pitch).tan() * 0.85)
+                .min((MAX_MERCATOR_HORIZON_ANGLE.0 - pitch).tan())
+    }
+
+    /// Distances in pixels the fog depth spans: from the camera's distance to sea level, where
+    /// the map center sits, to the far plane, as the GL JS fog matrix takes them.
+    pub fn fog_depth_range(&self) -> (f64, f64) {
+        let distance = self.camera_to_center_distance();
+        let limited_pitch = self
+            .camera
+            .get_pitch()
+            .0
+            .abs()
+            .min(MAX_MERCATOR_HORIZON_ANGLE.0);
+        let camera_to_sea_level = (distance / 2.0)
+            .max(distance + self.center_elevation * self.pixels_per_meter() / limited_pitch.cos());
+        let (_, far_z) = self.depth_range(self.center_offset());
+        (camera_to_sea_level, far_z)
+    }
+
     /// Near and far clip distances in pixels, following GL JS `_calculateNearFarZIfNeeded`.
     ///
     /// The far plane reaches the top of the screen on the lowest visible plane, capped at the
@@ -186,7 +228,13 @@ impl ViewState {
         };
 
         let ground_angle = f64::consts::FRAC_PI_2 + pitch;
-        let fov_above_center = self.perspective.fovy().0 * (0.5 + center_offset.y / self.height);
+        // A rolled view reaches further along the screen diagonal than the vertical field of
+        // view alone, so the far plane widens the field of view with the roll as GL JS does.
+        let roll = self.camera.get_roll().0;
+        let rolled_fov = self.perspective.fovy().0
+            * (roll.cos().abs() * self.height + roll.sin().abs() * self.width)
+            / self.height;
+        let fov_above_center = rolled_fov * (0.5 + center_offset.y / self.height);
         let surface_distance = |fov: f64| {
             fov.sin() * lowest_plane
                 / (f64::consts::PI - ground_angle - fov)
@@ -240,32 +288,54 @@ impl ViewState {
     /// of the mapbox -> maplibre fork: [src/geo/transform.ts#L680](https://github.com/maplibre/maplibre-gl-js/blob/e78ad7944ef768e67416daa4af86b0464bd0f617/src/geo/transform.ts#L680)
     #[tracing::instrument(skip_all)]
     pub fn view_projection(&self) -> ViewProjection {
-        let width = self.width;
-        let height = self.height;
+        let camera_matrix = self.camera_matrix();
+        match self.external_projection {
+            // The host's projection expects a camera space with y up; the map's camera space
+            // has y down and flips the clip space afterwards instead.
+            Some(projection) => {
+                ViewProjection(OPENGL_TO_WGPU_MATRIX * projection * FLIP_Y * camera_matrix)
+            }
+            None => ViewProjection(
+                FLIP_Y * OPENGL_TO_WGPU_MATRIX * self.perspective_matrix() * camera_matrix,
+            ),
+        }
+    }
 
-        let center = self.edge_insets.center(width, height);
-        // Offset between wanted center and usual/normal center
-        let center_offset = center - Vector2::new(width, height) / 2.0;
+    /// World to camera space: world x and y in pixels, z in metres above sea level.
+    ///
+    /// World z is metres above sea level: shift the center elevation to the orbit point, then
+    /// scale metres to pixels before the camera transform, as GL JS does.
+    fn camera_matrix(&self) -> Matrix4<f64> {
+        self.camera.calc_matrix(self.camera_to_center_distance())
+            * Matrix4::from_nonuniform_scale(1.0, 1.0, self.pixels_per_meter())
+            * Matrix4::from_translation(Vector3::new(0.0, 0.0, -self.center_elevation))
+    }
 
-        let camera_to_center_distance = self.camera_to_center_distance();
-        let pixels_per_meter = self.pixels_per_meter();
-
-        // World z is metres above sea level: shift the center elevation to the orbit point,
-        // then scale metres to pixels before the camera transform, as GL JS does.
-        let camera_matrix = self.camera.calc_matrix(camera_to_center_distance)
-            * Matrix4::from_nonuniform_scale(1.0, 1.0, pixels_per_meter)
-            * Matrix4::from_translation(Vector3::new(0.0, 0.0, -self.center_elevation));
-
+    /// The map's own perspective in OpenGL clip conventions, its vanishing point moved by the
+    /// edge insets.
+    fn perspective_matrix(&self) -> Matrix4<f64> {
+        let center_offset = self.center_offset();
         let (near_z, far_z) = self.depth_range(center_offset);
+        self.perspective.calc_matrix_with_center(
+            self.width,
+            self.height,
+            near_z,
+            far_z,
+            center_offset,
+        )
+    }
 
-        let perspective =
-            self.perspective
-                .calc_matrix_with_center(width, height, near_z, far_z, center_offset);
-
-        // Apply camera and move camera away from ground
-        let view_projection = perspective * camera_matrix;
-
-        ViewProjection(FLIP_Y * OPENGL_TO_WGPU_MATRIX * view_projection)
+    /// The camera's position in world space: x and y in world pixels, z in metres above sea
+    /// level, taken from the same transform that projects the scene so it agrees with the
+    /// frustum whatever the camera's angles are.
+    pub fn eye_position(&self) -> Vector3<f64> {
+        let eye = self
+            .camera_matrix()
+            .invert()
+            .map_or(Vector4::new(0.0, 0.0, 0.0, 1.0), |inverse| {
+                inverse * Vector4::new(0.0, 0.0, 0.0, 1.0)
+            });
+        Vector3::new(eye.x / eye.w, eye.y / eye.w, eye.z / eye.w)
     }
 
     /// Corners of the view frustum in world space: four on the far plane, then four on the
@@ -302,7 +372,7 @@ impl ViewState {
 
     pub fn update_zoom(&mut self, new_zoom: Zoom) {
         *self.zoom = new_zoom;
-        log::info!("zoom: {new_zoom}");
+        tracing::debug!(zoom = new_zoom.value(), "zoom changed");
     }
 
     /// Changes the zoom while the map center stays on the same geographic location.
@@ -610,6 +680,12 @@ impl ViewState {
     }
 }
 
+mod external;
+mod pose;
+
+pub use external::{ExternalAnchor, ExternalView, ExternalViewError};
+pub use pose::CameraPose;
+
 #[cfg(test)]
 mod tests {
     use cgmath::{Deg, Matrix4, Vector2, Vector4};
@@ -691,6 +767,25 @@ mod tests {
 
         assert!((window.x - 400.0).abs() < 1e-6);
         assert!((window.y - 300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_bearing_of_ninety_degrees_puts_east_at_the_top_of_the_screen() {
+        let mut state = state_at(2.0, Deg(0.0));
+        state.camera_mut().set_bearing(Deg(90.0));
+        let center = state.camera().position();
+
+        let clip =
+            state
+                .view_projection()
+                .project(Vector4::new(center.x + 100.0, center.y, 0.0, 1.0));
+        let window = state.clip_to_window(&clip);
+
+        assert!(
+            (window.x - 400.0).abs() < 1e-6,
+            "east stays centred: {window:?}"
+        );
+        assert!(window.y < 300.0, "east is above the centre: {window:?}");
     }
 
     #[test]

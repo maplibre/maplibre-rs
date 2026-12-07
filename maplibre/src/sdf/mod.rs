@@ -21,7 +21,7 @@ use crate::{
         RenderStageLabel,
     },
     schedule::Schedule,
-    sdf::resource::GlyphTexture,
+    sdf::resource::{GlyphTexture, SymbolTerrainFallback},
     tcs::{system::SystemContainer, tiles::TileComponent, world::World},
     vector::{
         resource::BufferPool,
@@ -82,6 +82,7 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for SdfPlugin<T> {
         resources.insert(Eventually::<SymbolPipeline>::Uninitialized);
         resources.insert(Eventually::<SymbolBufferPool>::Uninitialized);
         resources.insert(Eventually::<GlyphTexture>::Uninitialized);
+        resources.insert(Eventually::<SymbolTerrainFallback>::Uninitialized);
         resources.insert(Eventually::<(wgpu::Texture, wgpu::Sampler)>::Uninitialized);
 
         schedule.add_system_to_stage(
@@ -102,10 +103,16 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for SdfPlugin<T> {
     }
 }
 
+/// One label of a symbol bucket.
 pub struct Feature {
+    /// Extent of the label in tile space.
     pub bbox: Box2D<f32, TileSpace>,
+    /// Positions in the bucket's index buffer that draw the label; empty when the layout does
+    /// not attribute quads to labels.
     pub indices: Range<usize>,
+    /// Where the label is anchored in tile space.
     pub text_anchor: Point2D<f32, TileSpace>,
+    /// The text of the label.
     pub str: String,
 }
 

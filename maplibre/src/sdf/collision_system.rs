@@ -85,17 +85,12 @@ impl System for CollisionSystem {
             let coords = view_tile.coords();
             if let Some(component) = world.tiles.query::<&SymbolLayersDataComponent>(coords) {
                 for layer in &component.layers {
-                    let metadata_count = if layer.features.is_empty() {
+                    // One opacity entry per vertex; labels whose index ranges are empty
+                    // leave every vertex visible.
+                    let mut feature_metadata = vec![
+                        SDFShaderFeatureMetadata { opacity: 1.0 };
                         layer.new_buffer.buffer.vertices.len()
-                    } else {
-                        layer
-                            .features
-                            .last()
-                            .map(|feature| feature.indices.end)
-                            .unwrap_or_default()
-                    };
-                    let mut feature_metadata =
-                        vec![SDFShaderFeatureMetadata { opacity: 1.0 }; metadata_count];
+                    ];
 
                     for feature in &layer.features {
                         let is_occluded = globe_camera.as_ref().is_some_and(|camera| {
@@ -211,10 +206,8 @@ impl System for CollisionSystem {
                     if let Some(layer_at_coords) = symbol_buffer_pool.index().get_layers(coords) {
                         for entry in layer_at_coords {
                             debug_assert_eq!(entry.coords, coords);
-
-                            let source_layer = entry.style_layer.source_layer.as_ref().unwrap();
-
-                            if source_layer != &layer.source_layer {
+                            // Siblings on the same source layer have their own vertex counts.
+                            if entry.style_layer.id != layer.style_layer_id {
                                 continue;
                             }
 

@@ -1,12 +1,49 @@
-//! Sky properties used by globe rendering.
+//! The root `sky` of a style: the colours above the horizon, the fog on distant terrain and
+//! the atmosphere of a globe.
 
 use serde::{Deserialize, Serialize};
 
-use super::layer::StyleProperty;
+use crate::style::{expression::Color, layer::StyleProperty};
 
-/// Root-level sky configuration.
+/// Root-level sky configuration; an absent property means the specification default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SkySpecification {
+    /// Colour of the sky away from the horizon.
+    #[serde(rename = "sky-color", default, skip_serializing_if = "Option::is_none")]
+    pub sky_color: Option<StyleProperty<csscolorparser::Color>>,
+    /// Colour of the sky at the horizon.
+    #[serde(
+        rename = "horizon-color",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub horizon_color: Option<StyleProperty<csscolorparser::Color>>,
+    /// Colour of the fog on distant terrain.
+    #[serde(rename = "fog-color", default, skip_serializing_if = "Option::is_none")]
+    pub fog_color: Option<StyleProperty<csscolorparser::Color>>,
+    /// Fog depth, in `0..=1` of the range from the map center to the far plane, at which the
+    /// terrain starts to blend into the fog.
+    #[serde(
+        rename = "fog-ground-blend",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fog_ground_blend: Option<StyleProperty<f32>>,
+    /// Fog depth at which the fog colour starts to blend into the horizon colour.
+    #[serde(
+        rename = "horizon-fog-blend",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub horizon_fog_blend: Option<StyleProperty<f32>>,
+    /// Height of the band above the horizon, as a share of half the viewport, over which the
+    /// horizon colour blends into the sky colour.
+    #[serde(
+        rename = "sky-horizon-blend",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sky_horizon_blend: Option<StyleProperty<f32>>,
     /// Opacity of atmospheric scattering around a globe.
     #[serde(
         rename = "atmosphere-blend",
@@ -17,82 +54,78 @@ pub struct SkySpecification {
     pub atmosphere_blend: Option<StyleProperty<f32>>,
 }
 
+/// The sky at one zoom and pitch, as the shaders take it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyColors {
+    /// Premultiplied sky colour.
+    pub sky: [f32; 4],
+    /// Premultiplied horizon colour.
+    pub horizon: [f32; 4],
+    /// Premultiplied fog colour.
+    pub fog: [f32; 4],
+    /// Where the terrain starts to blend into the fog.
+    pub fog_ground_blend: f32,
+    /// Where the fog starts to blend into the horizon colour.
+    pub horizon_fog_blend: f32,
+    /// Share of half the viewport over which the horizon blends into the sky.
+    pub sky_horizon_blend: f32,
+}
+
 impl SkySpecification {
     /// Evaluates atmospheric opacity at a continuous camera zoom.
     pub fn atmosphere_blend_at_zoom(&self, zoom: f64) -> f32 {
-        let value = match self.atmosphere_blend.as_ref() {
-            Some(StyleProperty::Constant(value)) => *value,
-            Some(StyleProperty::Expression(expression)) => {
-                evaluate_expression(expression, zoom).unwrap_or(0.0)
-            }
-            None => 0.0,
-        };
+        let value = self
+            .atmosphere_blend
+            .as_ref()
+            .and_then(|blend| blend.evaluate_at_zoom(zoom))
+            .unwrap_or(0.0);
         if value.is_finite() {
             value.clamp(0.0, 1.0)
         } else {
             0.0
         }
     }
-}
 
-fn evaluate_expression(expression: &serde_json::Value, zoom: f64) -> Option<f32> {
-    let values = expression.as_array()?;
-    match values.first()?.as_str()? {
-        "interpolate" if is_zoom_input(values.get(2)) => interpolate_stops(values.get(3..)?, zoom),
-        "step" if is_zoom_input(values.get(1)) => {
-            let default = values.get(2)?.as_f64()? as f32;
-            step_stops(default, values.get(3..)?, zoom)
+    /// The sky and fog colours and blends at `zoom`, with the specification defaults filled in.
+    pub fn colors_at(&self, zoom: f64) -> SkyColors {
+        let color = |property: &Option<StyleProperty<csscolorparser::Color>>, default: Color| {
+            let color = property
+                .as_ref()
+                .and_then(|property| property.evaluate_at_zoom(zoom))
+                .map_or(default, Color::from);
+            let [r, g, b, a] = color.premultiplied();
+            [r as f32, g as f32, b as f32, a as f32]
+        };
+        let number = |property: &Option<StyleProperty<f32>>, default: f32| {
+            property
+                .as_ref()
+                .and_then(|property| property.evaluate_at_zoom(zoom))
+                .filter(|value| value.is_finite())
+                .unwrap_or(default)
+                .clamp(0.0, 1.0)
+        };
+        SkyColors {
+            sky: color(&self.sky_color, Color::new(0.533, 0.776, 0.988, 1.0)),
+            horizon: color(&self.horizon_color, Color::new(1.0, 1.0, 1.0, 1.0)),
+            fog: color(&self.fog_color, Color::new(1.0, 1.0, 1.0, 1.0)),
+            fog_ground_blend: number(&self.fog_ground_blend, 0.5),
+            horizon_fog_blend: number(&self.horizon_fog_blend, 0.8),
+            sky_horizon_blend: number(&self.sky_horizon_blend, 0.8),
         }
-        _ => None,
     }
-}
 
-fn interpolate_stops(values: &[serde_json::Value], zoom: f64) -> Option<f32> {
-    let stops = numeric_stops(values)?;
-    let first = *stops.first()?;
-    if zoom <= first.0 {
-        return Some(first.1);
-    }
-    for pair in stops.windows(2) {
-        if zoom <= pair[1].0 {
-            let amount = ((zoom - pair[0].0) / (pair[1].0 - pair[0].0)) as f32;
-            return Some(pair[0].1 + (pair[1].1 - pair[0].1) * amount);
+    /// How much of the fog shows at a pitch, as GL JS `calculateFogBlendOpacity`: the fog is
+    /// drawn from the far plane to the map center without knowing the horizon, so it fades in
+    /// only as the horizon comes into view between 60 and 70 degrees of pitch.
+    pub fn fog_blend_opacity(pitch_degrees: f64) -> f32 {
+        if pitch_degrees < 60.0 {
+            0.0
+        } else if pitch_degrees < 70.0 {
+            ((pitch_degrees - 60.0) / 10.0) as f32
+        } else {
+            1.0
         }
     }
-    stops.last().map(|stop| stop.1)
-}
-
-fn step_stops(default: f32, values: &[serde_json::Value], zoom: f64) -> Option<f32> {
-    let stops = numeric_stops(values)?;
-    Some(
-        stops
-            .iter()
-            .rev()
-            .find(|stop| zoom >= stop.0)
-            .map_or(default, |stop| stop.1),
-    )
-}
-
-fn numeric_stops(values: &[serde_json::Value]) -> Option<Vec<(f64, f32)>> {
-    if values.len() < 4 || !values.len().is_multiple_of(2) {
-        return None;
-    }
-    let stops = values
-        .chunks_exact(2)
-        .map(|pair| Some((pair[0].as_f64()?, pair[1].as_f64()? as f32)))
-        .collect::<Option<Vec<_>>>()?;
-    stops
-        .windows(2)
-        .all(|pair| pair[0].0 < pair[1].0)
-        .then_some(stops)
-}
-
-fn is_zoom_input(value: Option<&serde_json::Value>) -> bool {
-    value
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|input| {
-            input.len() == 1 && input.first().and_then(serde_json::Value::as_str) == Some("zoom")
-        })
 }
 
 #[cfg(test)]

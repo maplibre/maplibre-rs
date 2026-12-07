@@ -7,16 +7,17 @@ use cgmath::{Matrix4, SquareMatrix, Vector3};
 use crate::{
     context::MapContext,
     coords::{WorldTileCoords, Zoom, EXTENT, TILE_SIZE},
-    projection::{globe::EARTH_RADIUS_METERS, renderer_data::tile_mercator_coordinates},
+    hillshade::render_commands::DrawDemTiles,
+    projection::renderer_data::tile_mercator_coordinates,
     raster::{render_commands::DrawRasterTiles, resource::RasterResources},
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        projection::view_region_for_projection,
+        projection::{raster_source_regions, view_region_for_projection},
         render_commands::DrawMasks,
         render_phase::{Draw, DrawState, LayerItem, ProjectionBinding, RenderPhase, TileMaskItem},
         shaders::ShaderTileMetadata,
         tile_view_pattern::{TileShape, WgpuTileViewPattern, DEFAULT_TILE_SIZE},
-        view_state::ViewStatePadding,
+        view_state::{ViewState, ViewStatePadding},
         Renderer,
     },
     style::{source::TileAddressingScheme, Style},
@@ -29,6 +30,7 @@ use crate::{
         drape_cache::{fingerprint, SourceRevisions},
         drape_targets::{collect_layer_specs, is_drapeable, select_targets, TargetSpec},
         request_system::dem_tile_coords,
+        resources::TerrainFog,
         resources::{
             TerrainDraw, TerrainResources, TerrainTileUniforms, DRAPE_SIZE, UNIFORM_STRIDE,
         },
@@ -78,7 +80,12 @@ pub fn queue_system(
         return Ok(());
     };
 
-    let targets = select_targets(view_region.iter(), world);
+    let raster_coverings = raster_source_regions(style, view_state, world, ViewStatePadding::Tight)
+        .map_err(|error| {
+            tracing::error!(%error, "unable to select terrain raster tiles");
+            SystemError::Setup
+        })?;
+    let targets = select_targets(view_region.iter(), world, &raster_coverings);
     let specs = collect_layer_specs(targets, style, world, zoom.value());
     let revisions = source_revisions(world);
     let clear_color = background_clear_color(style);
@@ -124,7 +131,8 @@ pub fn queue_system(
     let phase = build_drape_phase(&specs, &redraw, &slots, &ranges, zoom, clear_color);
 
     let gpu_view_projection = view_state.gpu_view_projection();
-    let skirt_length = 2.0 * std::f64::consts::PI * EARTH_RADIUS_METERS
+    let fog = terrain_fog(style, view_state);
+    let skirt_length = view_state.body().circumference_meters()
         / 2_f64.powf(zoom.value().max(0.0))
         / SKIRT_DIVISOR;
     {
@@ -145,6 +153,7 @@ pub fn queue_system(
                     .to_model_view_projection(spec.coords.transform_for_zoom(zoom))
                     .downcast(),
                 skirt_length as f32,
+                &fog,
             ) else {
                 continue;
             };
@@ -169,6 +178,7 @@ pub fn queue_system(
             .filter_map(|(index, (dem_coords, coords))| {
                 let drape = terrain.drape_texture(*coords)?;
                 Some(TerrainDraw {
+                    coords: *coords,
                     bind_group: terrain.create_bind_group(
                         device,
                         terrain.dem_texture(*dem_coords),
@@ -324,9 +334,14 @@ fn build_drape_phase(
                     projection: ProjectionBinding::Flat,
                 });
             }
-            for (id, index) in &shape.raster_layers {
+            for (id, index, dem) in &shape.raster_layers {
+                let draw_function: Box<dyn Draw<LayerItem>> = if *dem {
+                    Box::new(DrawState::<LayerItem, DrawDemTiles>::new())
+                } else {
+                    Box::new(DrawState::<LayerItem, DrawRasterTiles>::new())
+                };
                 target.layers.push(LayerItem {
-                    draw_function: Box::new(DrawState::<LayerItem, DrawRasterTiles>::new()),
+                    draw_function,
                     index: *index,
                     is_line: false,
                     generate_borders: false,
@@ -377,6 +392,7 @@ fn tile_uniforms(
     dem: &DemSource,
     transform: &Matrix4<f32>,
     skirt_length: f32,
+    fog: &TerrainFog,
 ) -> Option<TerrainTileUniforms> {
     let (dem_matrix, dem_unpack, dem_dim) = match dem_coords {
         Some(dem_coords) => (
@@ -403,7 +419,36 @@ fn tile_uniforms(
         exaggeration: dem.exaggeration,
         skirt_length,
         padding: 0.0,
+        fog_color: fog.fog_color,
+        horizon_color: fog.horizon_color,
+        fog_range: [fog.near, fog.far, fog.ground_blend, fog.horizon_blend],
+        fog_opacity: [fog.opacity, if fog.globe { 1.0 } else { 0.0 }, 0.0, 0.0],
     })
+}
+
+/// The fog of the frame from the style's sky and the view, as GL JS `terrainUniformValues`.
+fn terrain_fog(style: &Style, view_state: &ViewState) -> TerrainFog {
+    let Some(sky) = &style.sky else {
+        return TerrainFog::default();
+    };
+    let colors = sky.colors_at(view_state.zoom().value());
+    let (near, far) = view_state.fog_depth_range();
+    let pitch = view_state.camera().get_pitch().0.to_degrees();
+    let globe = style.projection.as_ref().is_some_and(|specification| {
+        specification
+            .projection_type
+            .uses_globe_rendering(view_state.zoom().value())
+    });
+    TerrainFog {
+        fog_color: colors.fog,
+        horizon_color: colors.horizon,
+        near: near as f32,
+        far: far as f32,
+        ground_blend: colors.fog_ground_blend,
+        horizon_blend: colors.horizon_fog_blend,
+        opacity: crate::style::sky::SkySpecification::fog_blend_opacity(pitch),
+        globe,
+    }
 }
 
 /// Color the drape textures start from: the constant background paint, or transparent.
@@ -411,7 +456,7 @@ fn background_clear_color(style: &Style) -> wgpu::Color {
     style
         .layers
         .iter()
-        .find(|layer| layer.type_ == "background")
+        .find(|layer| layer.type_ == "background" && !layer.is_hidden())
         .and_then(|layer| layer.paint.as_ref()?.get_color())
         .map(|color| wgpu::Color {
             r: f64::from(color.color.r),
