@@ -17,6 +17,8 @@ impl Default for Style {
         Self {
             version: 8,
             glyphs: None,
+            font_faces: None,
+            local_ideograph_font_family: crate::font::default_local_ideograph_font_family(),
             sprite: None,
             name: Some("Default Style".into()),
             metadata: Default::default(),
@@ -30,6 +32,8 @@ impl Default for Style {
             light: None,
             sky: None,
             terrain: None,
+            transition: None,
+            active_transitions: Default::default(),
             state: Default::default(),
             global_state: Default::default(),
             feature_state: Default::default(),

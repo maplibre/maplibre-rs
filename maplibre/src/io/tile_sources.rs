@@ -131,12 +131,19 @@ impl TileKind {
         }
     }
 
-    fn source_from_template(self, template: &str, scheme: TileAddressingScheme) -> SourceType {
+    fn source_from_template(
+        self,
+        template: &str,
+        scheme: TileAddressingScheme,
+        volatile: bool,
+    ) -> SourceType {
         match self {
-            Self::Vector => {
-                SourceType::Tessellate(TessellateSource::from_template(template, scheme))
-            }
-            Self::Raster => SourceType::Raster(RasterSource::from_template(template, scheme)),
+            Self::Vector => SourceType::Tessellate(
+                TessellateSource::from_template(template, scheme).with_volatile(volatile),
+            ),
+            Self::Raster => SourceType::Raster(
+                RasterSource::from_template(template, scheme).with_volatile(volatile),
+            ),
         }
     }
 }
@@ -213,10 +220,30 @@ pub fn source_layer_groups(style: &Style, kind: TileKind) -> Vec<SourceLayerGrou
                     source: image.clone(),
                 }),
             ),
+            Some((name, Some(Source::Video(video)))) if kind == TileKind::Raster => (
+                Some(name.clone()),
+                SourceType::Image(ImageTileSource {
+                    source: crate::style::source::ImageSource {
+                        url: String::new(),
+                        coordinates: video.coordinates,
+                        generation: video.generation,
+                    },
+                }),
+            ),
+            Some((name, Some(Source::Canvas(canvas)))) if kind == TileKind::Raster => (
+                Some(name.clone()),
+                SourceType::Image(ImageTileSource {
+                    source: crate::style::source::ImageSource {
+                        url: String::new(),
+                        coordinates: canvas.coordinates,
+                        generation: canvas.generation,
+                    },
+                }),
+            ),
             Some((name, Some(source))) => match kind.template_of(source) {
                 Some((template, scheme)) => (
                     Some(name.clone()),
-                    kind.source_from_template(&template, scheme),
+                    kind.source_from_template(&template, scheme, source.is_volatile()),
                 ),
                 None if matches!(
                     (kind, source),

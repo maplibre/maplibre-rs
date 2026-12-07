@@ -25,8 +25,11 @@ pub mod euclid {
 
 pub mod context;
 pub mod coords;
+pub mod custom_layer;
+pub mod event;
 #[cfg(feature = "headless")]
 pub mod headless;
+pub mod input;
 pub mod io;
 pub mod platform;
 pub mod projection;
@@ -39,6 +42,7 @@ pub mod schedule;
 pub mod window;
 
 pub mod environment;
+pub mod font;
 
 pub mod benchmarking;
 

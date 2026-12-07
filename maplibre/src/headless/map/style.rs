@@ -20,7 +20,20 @@ impl HeadlessMap {
         source_name: &str,
         data: crate::style::source::GeoJsonData,
     ) -> Result<(), crate::geojson::update::SourceUpdateError> {
-        self.map_context.set_geojson_data(source_name, data)
+        let bus = self.map_context.event_bus();
+        match self.map_context.set_geojson_data(source_name, data) {
+            Ok(()) => {
+                bus.mark_busy();
+                bus.emit(crate::event::MapEvent::SourceDataLoaded {
+                    source: source_name.to_owned(),
+                });
+                Ok(())
+            }
+            Err(error) => {
+                bus.emit_error(crate::event::MapErrorKind::Source, error.to_string());
+                Err(error)
+            }
+        }
     }
 
     /// Replaces a GeoJSON source's data with the inline document `geojson`.
@@ -36,13 +49,82 @@ impl HeadlessMap {
         )
     }
 
+    /// Replaces the entire style via [`Style::diff_and_replace`], retaining loaded tiles for
+    /// unchanged sources and refreshing affected GPU state on the next frame.
+    pub fn set_style(&mut self, next: Style) -> crate::style::diff::StyleReplacementDiff {
+        let bus = self.map_context.event_bus();
+        let diff = self.map_context.set_style(next);
+        bus.mark_busy();
+        bus.emit(crate::event::MapEvent::StyleDataLoaded);
+        diff
+    }
+
+    /// Pushes a straight-alpha RGBA8 frame (`width * height * 4` bytes) and optional updated
+    /// `[longitude, latitude]` corner coordinates onto a `"video"` source.
+    pub fn set_video_source_frame(
+        &mut self,
+        source_name: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        coordinates: Option<[[f64; 2]; 4]>,
+    ) -> Result<StyleChange, StyleMutationError> {
+        self.mutate_style(|style| {
+            style.set_video_source_frame(source_name, width, height, rgba, coordinates)
+        })
+    }
+
+    /// Updates the four `[longitude, latitude]` corners of a `"video"` source.
+    pub fn set_video_coordinates(
+        &mut self,
+        source_name: &str,
+        coordinates: [[f64; 2]; 4],
+    ) -> Result<StyleChange, StyleMutationError> {
+        self.mutate_style(|style| style.set_video_coordinates(source_name, coordinates))
+    }
+
+    /// Pushes a straight-alpha RGBA8 frame (`width * height * 4` bytes) and optional updated
+    /// `[longitude, latitude]` corner coordinates onto a `"canvas"` source.
+    pub fn set_canvas_source_frame(
+        &mut self,
+        source_name: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        coordinates: Option<[[f64; 2]; 4]>,
+    ) -> Result<StyleChange, StyleMutationError> {
+        self.mutate_style(|style| {
+            style.set_canvas_source_frame(source_name, width, height, rgba, coordinates)
+        })
+    }
+
+    /// Updates the four `[longitude, latitude]` corners of a `"canvas"` source.
+    pub fn set_canvas_coordinates(
+        &mut self,
+        source_name: &str,
+        coordinates: [[f64; 2]; 4],
+    ) -> Result<StyleChange, StyleMutationError> {
+        self.mutate_style(|style| style.set_canvas_coordinates(source_name, coordinates))
+    }
+
     /// Applies a style change and drops or reloads what it leaves stale, as
     /// [`crate::context::MapContext::mutate_style`] does.
     pub fn mutate_style(
         &mut self,
         apply: impl FnOnce(&mut Style) -> Result<StyleChange, StyleMutationError>,
     ) -> Result<StyleChange, StyleMutationError> {
-        self.map_context.mutate_style(apply)
+        let bus = self.map_context.event_bus();
+        match self.map_context.mutate_style(apply) {
+            Ok(change) => {
+                bus.mark_busy();
+                bus.emit(crate::event::MapEvent::StyleDataLoaded);
+                Ok(change)
+            }
+            Err(error) => {
+                bus.emit_error(crate::event::MapErrorKind::Style, error.to_string());
+                Err(error)
+            }
+        }
     }
 
     /// Merges `state` into the runtime state of feature `id` in `target`, updating resident GPU

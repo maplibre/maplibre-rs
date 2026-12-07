@@ -51,6 +51,11 @@ impl LayerValidation<'_> {
                     p.fill_extrusion_part.as_ref(),
                     Feature,
                 );
+                self.property(
+                    "paint.fill-extrusion-rounded-corner-distance",
+                    p.fill_extrusion_rounded_corner_distance.as_ref(),
+                    Feature,
+                );
                 let opacity = p.fill_extrusion_opacity.as_ref();
                 let opacity_scope = if p.fill_extrusion_translucent == Some(true) {
                     Feature
@@ -108,6 +113,7 @@ impl LayerValidation<'_> {
             }
             LayerPaint::Symbol(p) => self.symbol(p),
             LayerPaint::Raster(p) => self.raster(p),
+            LayerPaint::Custom(_) => {}
         }
     }
 

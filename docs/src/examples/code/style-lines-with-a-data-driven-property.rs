@@ -81,6 +81,8 @@ pub fn build_style(mut style: Style) -> Style {
             }))),
             maxzoom: None,
             buffer: None,
+            tolerance: None,
+            line_metrics: false,
             minzoom: None,
             promote_id: None,
             generate_id: false,
@@ -90,6 +92,7 @@ pub fn build_style(mut style: Style) -> Style {
             cluster_min_points: None,
             cluster_properties: None,
             filter: None,
+            volatile: false,
             generation: fresh_generation(),
         }),
     );

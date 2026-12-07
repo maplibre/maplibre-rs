@@ -11,7 +11,7 @@ impl Style {
     pub(super) fn ensure_shape(&self, layer: &StyleLayer) -> Result<(), StyleMutationError> {
         let id = layer.id.clone();
         ensure_zoom_range(layer)?;
-        if layer.type_ == "background" {
+        if layer.type_ == "background" || layer.type_ == "custom" {
             return Ok(());
         }
         let Some(source_name) = &layer.source else {
@@ -26,7 +26,11 @@ impl Style {
         let fits = match layer.type_.as_str() {
             "raster" => matches!(
                 source,
-                Source::Raster(_) | Source::RasterDem(_) | Source::Image(_)
+                Source::Raster(_)
+                    | Source::RasterDem(_)
+                    | Source::Image(_)
+                    | Source::Video(_)
+                    | Source::Canvas(_)
             ),
             "hillshade" | "color-relief" => matches!(source, Source::RasterDem(_)),
             _ => matches!(source, Source::Vector(_) | Source::GeoJson(_)),

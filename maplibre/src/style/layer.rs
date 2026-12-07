@@ -23,8 +23,8 @@ mod paint;
 mod serialization;
 pub use datum::{ElevationDatum, ExtrusionPart};
 pub use paint::{
-    BackgroundPaint, FillExtrusionPaint, FillPaint, LinePaint, RasterPaint, RasterResampling,
-    SymbolPaint, TranslateAnchor,
+    BackgroundPaint, CustomPaint, FillExtrusionPaint, FillPaint, LinePaint, RasterPaint,
+    RasterResampling, SymbolPaint, TranslateAnchor,
 };
 pub use serialization::LayerProperties;
 
@@ -62,6 +62,9 @@ pub enum LayerPaint {
     /// Point density radius, weight, intensity, opacity and colour ramp.
     #[serde(rename = "heatmap")]
     Heatmap(HeatmapPaint),
+    /// Host-provided GPU custom style layer (`"type": "custom"`).
+    #[serde(rename = "custom")]
+    Custom(CustomPaint),
 }
 
 impl LayerPaint {
@@ -80,7 +83,8 @@ impl LayerPaint {
             | LayerPaint::Raster(_)
             | LayerPaint::Hillshade(_)
             | LayerPaint::Symbol(_)
-            | LayerPaint::Heatmap(_) => None,
+            | LayerPaint::Heatmap(_)
+            | LayerPaint::Custom(_) => None,
         }
     }
 
@@ -98,7 +102,8 @@ impl LayerPaint {
             | Self::Hillshade(_)
             | Self::ColorRelief(_)
             | Self::Symbol(_)
-            | Self::Heatmap(_) => return None,
+            | Self::Heatmap(_)
+            | Self::Custom(_) => return None,
         };
         match property.as_ref()? {
             StyleProperty::Constant(color) => Some((*color).into()),
@@ -146,6 +151,8 @@ pub struct StyleLayer {
     pub source_layer: Option<String>,
     /// Whether the layer is drawn at all.
     pub visibility: LayerVisibility,
+    /// Per-property `<prop>-transition` timing declarations carried in `paint`.
+    pub transitions: std::collections::BTreeMap<String, crate::style::transitions::TransitionSpec>,
     /// Properties without a typed representation, retained for diagnostics and round trips.
     pub unrecognized: LayerProperties,
 }
@@ -168,9 +175,10 @@ impl StyleLayer {
             && self.maxzoom.is_none_or(|maxzoom| zoom < maxzoom)
     }
 
-    /// Whether both layers carry identical typed and unrecognized paint properties.
+    /// Whether both layers carry identical typed, transition and unrecognized paint properties.
     pub(crate) fn same_paint(&self, other: &Self) -> bool {
         serde_json::to_value(&self.paint).ok() == serde_json::to_value(&other.paint).ok()
+            && self.transitions == other.transitions
             && self.unrecognized.paint == other.unrecognized.paint
     }
 
@@ -216,6 +224,7 @@ impl Default for StyleLayer {
             source: None,
             source_layer: Some("does not exist".to_string()),
             visibility: LayerVisibility::Visible,
+            transitions: Default::default(),
             unrecognized: Default::default(),
         }
     }

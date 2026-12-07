@@ -26,6 +26,7 @@ native-io = [
     "dep:reqwest",
     "dep:http-cache-reqwest",
     "dep:reqwest-middleware",
+    "dep:rusqlite",
 ]
 web-webgl = ["wgpu/webgl"]
 # Enable tracing using tracy on desktop/mobile and the chrome profiler on web
@@ -47,13 +48,17 @@ env_logger = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 http-cache-reqwest = { workspace = true, optional = true }
 reqwest-middleware = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 tracing-tracy = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontdb.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Request", "RequestInit", "Response", "Headers", "Window", "WorkerGlobalScope", "WorkerLocation"] }
+web-sys = { workspace = true, features = ["Cache", "CacheStorage", "Request", "RequestCache", "RequestInit", "Response", "ResponseInit", "Headers", "Window", "WorkerGlobalScope", "WorkerLocation"] }
 
 [dependencies]
 unicode-bidi = "0.3"
@@ -115,12 +120,17 @@ png = { workspace = true, optional = true }
 image.workspace = true
 moxcms = "0.9.1"
 
-# Text/glyphs & locale-aware collation / number formatting
+# Text/glyphs, OpenType shaping, and locale-aware collation / number formatting
 prost = "0.14.4"
 fixed_decimal = { version = "0.7", features = ["ryu"] }
 icu_collator = "2.4"
 icu_decimal = { version = "2.4", features = ["alloc", "ryu"] }
 icu_locale_core = "2.4"
+harfrust.workspace = true
+skrifa.workspace = true
+read-fonts.workspace = true
+ab_glyph_rasterizer.workspace = true
+brotli-decompressor.workspace = true
 
 [dev-dependencies]
 geozero = { workspace = true, features = ["with-geojson"] }
