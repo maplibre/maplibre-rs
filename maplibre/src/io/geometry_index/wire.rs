@@ -235,11 +235,13 @@ impl WireTileIndex {
                         ));
                         prev = rel_end;
                     }
-                    if !valid || rings.is_empty() {
+                    if !valid {
                         continue;
                     }
                     let mut iter = rings.into_iter();
-                    let exterior = iter.next().unwrap();
+                    let Some(exterior) = iter.next() else {
+                        continue;
+                    };
                     let interiors: Vec<LineString<f64>> = iter.collect();
                     IndexedGeometry::from_polygon(Polygon::new(exterior, interiors), meta)
                 }
@@ -271,7 +273,7 @@ fn slice_linestring(xy: &[f64], start_coord: usize, end_coord: usize) -> LineStr
     LineString::new(coords)
 }
 
-fn encode_properties(props: &FeatureProperties, out: &mut Vec<u8>) {
+pub(crate) fn encode_properties(props: &FeatureProperties, out: &mut Vec<u8>) {
     out.extend_from_slice(&(props.len() as u32).to_le_bytes());
     for (key, value) in props {
         encode_str(key, out);
@@ -319,30 +321,41 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) {
                 encode_value(v, out);
             }
         }
-        Value::Collator(_) | Value::Image(_) | Value::Formatted(_) => {
+        Value::Collator(_)
+        | Value::Image(_)
+        | Value::Formatted(_)
+        | Value::Padding(_)
+        | Value::NumberArray(_)
+        | Value::ColorArray(_)
+        | Value::ProjectionDefinition(_)
+        | Value::VariableAnchorOffsetCollection(_) => {
             out.push(TAG_NULL);
         }
     }
 }
 
 fn decode_properties(mut buf: &[u8]) -> Option<FeatureProperties> {
-    let count = read_u32(&mut buf)? as usize;
+    decode_properties_from(&mut buf)
+}
+
+pub(crate) fn decode_properties_from(buf: &mut &[u8]) -> Option<FeatureProperties> {
+    let count = read_u32(buf)? as usize;
     let mut props = FeatureProperties::new();
     for _ in 0..count {
-        let key = read_string(&mut buf)?;
-        let val = decode_value(&mut buf)?;
+        let key = read_string(buf)?;
+        let val = decode_value(buf)?;
         props.insert(key, val);
     }
     Some(props)
 }
 
-fn read_u8(buf: &mut &[u8]) -> Option<u8> {
+pub(crate) fn read_u8(buf: &mut &[u8]) -> Option<u8> {
     let (&byte, rest) = buf.split_first()?;
     *buf = rest;
     Some(byte)
 }
 
-fn read_u32(buf: &mut &[u8]) -> Option<u32> {
+pub(crate) fn read_u32(buf: &mut &[u8]) -> Option<u32> {
     if buf.len() < 4 {
         return None;
     }

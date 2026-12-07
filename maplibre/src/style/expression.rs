@@ -36,7 +36,10 @@ pub use parse::{
     IMAGE_PLACEHOLDER as FORMAT_IMAGE, SECTION as FORMAT_SECTION,
 };
 use parse::{Annotation, Parser};
-pub use value::{js_number, Color, Formatted, FormattedSection, ResolvedImage, Type, Value};
+pub use value::{
+    js_number, Color, ColorArray, Formatted, FormattedSection, NumberArray, Padding,
+    ProjectionDefinition, ResolvedImage, Type, Value, VariableAnchorOffsetCollection,
+};
 
 impl Expression {
     /// Parses an expression with no expectation about its type.
@@ -141,6 +144,17 @@ fn find_zoom_curve(expression: &Expression) -> Result<Option<&Expression>, Parse
         }
     }
     Ok(result)
+}
+
+/// Whether `layer`'s paint or layout reads the feature's id or geometry type.
+pub(crate) fn layer_reads_identity(layer: &super::layer::StyleLayer) -> bool {
+    serde_json::to_value(&layer.paint).is_ok_and(|paint| reads_identity(&paint))
+}
+
+/// Whether `layer` has an expression that reads the feature's geometry.
+pub(crate) fn layer_reads_geometry(layer: &super::layer::StyleLayer) -> bool {
+    serde_json::to_string(layer)
+        .is_ok_and(|text| text.contains("\"within\"") || text.contains("\"distance\""))
 }
 
 #[cfg(test)]

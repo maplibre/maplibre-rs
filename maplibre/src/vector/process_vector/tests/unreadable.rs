@@ -44,10 +44,31 @@ fn a_feature_whose_geometry_cannot_be_read_is_left_out_without_its_layer() {
         "the square is tessellated"
     );
     assert_eq!(
-        layers[0].layer_data.features.len(),
-        1,
-        "the unreadable feature is left out of the layer data too"
+        layers[0].feature_indices.len(),
+        2,
+        "only the readable feature produces tessellated fill + default-outline metadata (2 entries, not 4)"
     );
+    let entries = layers[0].feature_paint.as_deref().unwrap_or_default();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.kind, entry.raw_id, entry.properties.is_empty()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                crate::vector::feature_paint::BucketEntryKind::Feature,
+                None,
+                true
+            ),
+            (
+                crate::vector::feature_paint::BucketEntryKind::FillOutline,
+                None,
+                true
+            )
+        ],
+        "a constant fill keeps which slot is the outline, and no feature's id or properties"
+    );
+    assert!(layers[0].layer_data.features.is_empty());
 }
 
 #[test]

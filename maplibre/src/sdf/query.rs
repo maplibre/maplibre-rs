@@ -58,6 +58,8 @@ pub struct RenderedSymbol {
     pub id: Option<u64>,
     /// Original source attributes.
     pub properties: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Runtime `feature-state` entries currently assigned to this feature.
+    pub state: std::collections::BTreeMap<String, serde_json::Value>,
     /// The kind of the source feature's geometry, which GL JS reports for a label.
     pub geometry_type: GeometryType,
     /// Rendered text, also useful for accessible selection feedback.
@@ -248,6 +250,7 @@ pub fn query_rendered_symbols_in(
                 source_layer: layer.source_layer.clone(),
                 id: feature.data.id,
                 properties: crate::query::source_properties(&feature.data.properties),
+                state: crate::style::feature_state::extract_feature_state(&feature.data.properties),
                 geometry_type: feature.data.geometry_type,
                 text: feature.str.clone(),
                 coordinates: [
@@ -268,6 +271,17 @@ pub fn query_rendered_symbols_in(
         .into_iter()
         .map(|(_, _, _, feature)| feature)
         .collect())
+}
+
+impl crate::context::MapContext {
+    /// Placed symbols under a point or box, topmost first; see [`query_rendered_symbols_in`].
+    pub fn query_rendered_symbols(
+        &self,
+        geometry: QueryGeometry,
+        options: &QueryOptions,
+    ) -> Result<Vec<RenderedSymbol>, QueryError> {
+        query_rendered_symbols_in(&self.world, &self.style, geometry, options)
+    }
 }
 
 #[cfg(test)]

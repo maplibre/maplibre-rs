@@ -16,12 +16,21 @@ members = [
 
 [workspace.package]
 description = "Maps for Desktop, Mobile and Web"
-edition = "2021"
+edition = "2024"
 rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"
 keywords = ["graphics", "maps", "webgl", "tiles"]
 categories = ["graphics", "science::geo"]
 authors = ["MapLibre"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_pendantic_os_check)'] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+collapsible_if = "allow"
 
 [workspace.dependencies]
 rand = { version = "0.10.3" }
@@ -39,10 +48,11 @@ console_log = { version = "1.0.0", features = ["color"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 csscolorparser = { version = "0.9.0", features = ["serde", "cint"] }
 downcast-rs = "2.0.2"
+earcut = "0.4"
 env_logger = "0.11.3"
 flatbuffers = "25.12.19"
 flatc-rust = "0.2.0"
-flate2 = "1.0.27"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 geo = "0.33.1"
 geo-types = { version = "0.7.20", features = ["rstar_0_12"] }
 geozero = { version = "0.15.1", default-features = false, features = ["with-mvt", "with-geo"] }
@@ -91,3 +101,9 @@ strip = "debuginfo"
 
 [profile.bench]
 debug = true
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.test.package.zlib-rs]
+opt-level = 3

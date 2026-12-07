@@ -23,14 +23,9 @@ pub struct CpuWorkError(#[source] Box<dyn std::error::Error + Send + Sync>);
 pub(crate) async fn run_cpu_bound<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, CpuWorkError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        return runtime
-            .spawn_blocking(work)
-            .await
-            .map_err(|error| CpuWorkError(Box::new(error)));
-    }
-    Ok(work())
+    crate::platform::run_cpu_bound(work)
+        .await
+        .map_err(CpuWorkError)
 }
 
 /// Runs `work`, which replies through `context`, as [`run_cpu_bound`] does.

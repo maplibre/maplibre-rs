@@ -73,7 +73,9 @@ impl Parser {
             let index = offset * 2 + 1;
             let condition = self.parse_at(&pair[0], index, Some(&Type::Boolean))?;
             let result = self.parse_at(&pair[1], index + 1, output.as_ref())?;
-            output.get_or_insert_with(|| result.output_type());
+            if output.is_none() && result.output_type() != Type::Error {
+                output = Some(result.output_type());
+            }
             branches.push((condition, result));
         }
         let last = args.len() - 1;
@@ -148,7 +150,9 @@ impl Parser {
                 values.push(value);
             }
             let result = self.parse_at(&pair[1], index + 1, output.as_ref())?;
-            output.get_or_insert_with(|| result.output_type());
+            if output.is_none() && result.output_type() != Type::Error {
+                output = Some(result.output_type());
+            }
             cases.push((values, result));
         }
         let input = self.parse_at(&args[0], 1, Some(&Type::Value))?;
@@ -181,7 +185,9 @@ impl Parser {
         let mut operands = Vec::new();
         for (offset, arg) in args.iter().enumerate() {
             let operand = self.parse_unwrapped_at(arg, offset + 1, output.as_ref())?;
-            output.get_or_insert_with(|| operand.output_type());
+            if output.is_none() && operand.output_type() != Type::Error {
+                output = Some(operand.output_type());
+            }
             operands.push(operand);
         }
         let output = output.unwrap_or(Type::Value);
@@ -279,15 +285,30 @@ impl Parser {
             _ => ColorSpace::Rgb,
         };
         let seed = if space != ColorSpace::Rgb {
-            Some(Type::Color)
+            if expected == Some(&Type::ColorArray) {
+                Some(Type::ColorArray)
+            } else {
+                Some(Type::Color)
+            }
         } else {
             expected.cloned()
         };
         let (stops, output) = self.parse_stops(&args[2..], 3, "interpolate", seed)?;
-        // Arrays interpolate item by item, which needs a length both stops share.
-        let interpolatable = output == Type::Number
-            || output == Type::Color
-            || matches!(&output, Type::Array { item, length: Some(_) } if **item == Type::Number);
+        // Arrays and composite types interpolate item by item; non-RGB spaces accept colours only.
+        let interpolatable = if space != ColorSpace::Rgb {
+            matches!(output, Type::Color | Type::ColorArray)
+        } else {
+            matches!(
+                output,
+                Type::Number
+                    | Type::Color
+                    | Type::Padding
+                    | Type::NumberArray
+                    | Type::ColorArray
+                    | Type::ProjectionDefinition
+                    | Type::VariableAnchorOffsetCollection
+            ) || matches!(&output, Type::Array { item, length: Some(_) } if **item == Type::Number)
+        };
         if !interpolatable {
             return Err(self.error(format!("Type {output} is not interpolatable.")));
         }
@@ -335,7 +356,9 @@ impl Parser {
                 )));
             }
             let parsed = self.parse_at(value, index, output.as_ref())?;
-            output.get_or_insert_with(|| parsed.output_type());
+            if output.is_none() && parsed.output_type() != Type::Error {
+                output = Some(parsed.output_type());
+            }
             stops.push((label, parsed));
             cursor += 1;
             index += 1;

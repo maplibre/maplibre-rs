@@ -6,6 +6,7 @@ use super::{
 };
 
 mod children;
+mod classify;
 mod format;
 pub use format::FormatSection;
 
@@ -134,6 +135,16 @@ pub enum Coercion {
     Formatted,
     /// A name into an image, as an image property takes it.
     ResolvedImage,
+    /// A number or 1..=4 numeric array into directional `[top, right, bottom, left]` padding.
+    Padding,
+    /// A number or numeric array into a `numberArray`.
+    NumberArray,
+    /// A colour, colour string, or colour array into a `colorArray`.
+    ColorArray,
+    /// A projection name, `[from, to, transition]` tuple, or transition object into `projectionDefinition`.
+    ProjectionDefinition,
+    /// Alternating anchor strings and `[x, y]` offset arrays into `variableAnchorOffsetCollection`.
+    VariableAnchorOffsetCollection,
 }
 
 /// One-operand string functions.
@@ -164,6 +175,8 @@ pub enum Expression {
     Global(Global),
     /// A property of the feature.
     Feature(FeatureProperty),
+    /// `accumulated`: the cluster property value accumulated so far, or `null` outside clustering.
+    Accumulated,
     /// `global-state`: a map-level value, `null` unless the evaluation context carries one.
     GlobalState(String),
     /// `get`: a property of the feature, or of `object` when given.
@@ -329,7 +342,7 @@ pub enum Expression {
     Image(Box<Expression>),
     /// `format`: text in sections, each of which may be an image.
     Format(Vec<FormatSection>),
-    /// `to-number`, `to-string`, `to-boolean` and `to-color`.
+    /// Type coercions (`to-number`, `to-string`, `to-boolean`, `to-color`, and composite property coercions).
     Coerce {
         /// Conversion.
         coercion: Coercion,
@@ -371,96 +384,29 @@ pub enum Expression {
         /// The string.
         operand: Box<Expression>,
     },
-}
-
-impl Expression {
-    /// The type the expression evaluates to, as far as it is known before evaluation.
-    pub fn output_type(&self) -> Type {
-        match self {
-            Self::Literal(value) => value.type_of(),
-            Self::Folded { output, .. } => output.clone(),
-            Self::Global(_) => Type::Number,
-            Self::Feature(FeatureProperty::Id) => Type::Value,
-            Self::Feature(FeatureProperty::GeometryType) => Type::String,
-            Self::Feature(FeatureProperty::Properties) => Type::Object,
-            Self::Get { .. } | Self::GlobalState(_) => Type::Value,
-            Self::Has { .. }
-            | Self::Compare { .. }
-            | Self::All(_)
-            | Self::Any(_)
-            | Self::Not(_)
-            | Self::IsSupportedScript(_)
-            | Self::Within(_)
-            | Self::In { .. } => Type::Boolean,
-            Self::Distance(_) => Type::Number,
-            Self::Collator { .. } => Type::Collator,
-            Self::Var { bound, .. } => bound.output_type(),
-            Self::Let { body, .. } => body.output_type(),
-            Self::Case { output, .. }
-            | Self::Match { output, .. }
-            | Self::Coalesce { output, .. }
-            | Self::Slice { output, .. }
-            | Self::Interpolate { output, .. }
-            | Self::Step { output, .. } => output.clone(),
-            Self::IndexOf { .. }
-            | Self::Length(_)
-            | Self::Arithmetic { .. }
-            | Self::Math { .. }
-            | Self::MinMax { .. } => Type::Number,
-            Self::TypeOf(_)
-            | Self::Concat(_)
-            | Self::StringCase { .. }
-            | Self::ResolvedLocale(_)
-            | Self::NumberFormat { .. } => Type::String,
-            Self::Image(_) => Type::ResolvedImage,
-            Self::Format(_) => Type::Formatted,
-            Self::Assert { required, .. } => required.clone(),
-            Self::Coerce { coercion, .. } => match coercion {
-                Coercion::Number => Type::Number,
-                Coercion::String => Type::String,
-                Coercion::Boolean => Type::Boolean,
-                Coercion::Color => Type::Color,
-                Coercion::Formatted => Type::Formatted,
-                Coercion::ResolvedImage => Type::ResolvedImage,
-            },
-            Self::ToRgba(_) => Type::array(Type::Number, Some(4)),
-            Self::Rgba(_) => Type::Color,
-        }
-    }
-
-    /// Whether the result is the same for every feature.
-    pub fn is_feature_constant(&self) -> bool {
-        match self {
-            Self::Feature(_) | Self::Within(_) | Self::Distance(_) => false,
-            Self::Get { object: None, .. } | Self::Has { object: None, .. } => false,
-            _ => self.children_all(Self::is_feature_constant),
-        }
-    }
-
-    /// Whether the result is the same at every zoom.
-    pub fn is_zoom_constant(&self) -> bool {
-        match self {
-            Self::Global(Global::Zoom) => false,
-            _ => self.children_all(Self::is_zoom_constant),
-        }
-    }
-
-    /// Whether the result depends on neither the feature nor the map.
-    pub fn is_constant(&self) -> bool {
-        match self {
-            // Whether an image exists is known only where it is drawn.
-            Self::Global(_) | Self::GlobalState(_) | Self::Image(_) => false,
-            _ => self.is_feature_constant() && self.children_all(Self::is_constant),
-        }
-    }
-
-    fn children_all(&self, predicate: fn(&Expression) -> bool) -> bool {
-        let mut all = true;
-        self.for_each_child(&mut |child| {
-            if all && !predicate(child) {
-                all = false;
-            }
-        });
-        all
-    }
+    /// `error`: raises a user-specified evaluation error when reached.
+    Error(Box<Expression>),
+    /// `at`: element lookup at an integer index in an array.
+    At {
+        /// Zero-based integer index.
+        index: Box<Expression>,
+        /// Array operand.
+        array: Box<Expression>,
+        /// Static item type of the array.
+        output: Type,
+    },
+    /// `split`: splits a string by a delimiter into `array<string>`.
+    Split {
+        /// Source string.
+        input: Box<Expression>,
+        /// Separator string.
+        delimiter: Box<Expression>,
+    },
+    /// `join`: joins array elements into a string with a separator.
+    Join {
+        /// Array operand.
+        input: Box<Expression>,
+        /// Separator string.
+        separator: Box<Expression>,
+    },
 }

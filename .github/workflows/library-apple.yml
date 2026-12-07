@@ -59,6 +59,9 @@ jobs:
       - name: Test
         if: ${{ matrix.arch == 'x86_64' }} # TODO: We can only test on x86_64, this is current limitation
         shell: bash
+        env:
+          MTL_SHADER_VALIDATION: "1"
+          MTL_DEBUG_LAYER: "1"
         run: just test apple ${{ matrix.target }}
       - name: Check fat
         if: ${{ matrix.fat-target }}
@@ -67,6 +70,9 @@ jobs:
       - name: Test fat
         if: ${{ matrix.fat-target && matrix.fat-arch == 'x86_64' }} # TODO: We can only test on x86_64, this is current limitation
         shell: bash
+        env:
+          MTL_SHADER_VALIDATION: "1"
+          MTL_DEBUG_LAYER: "1"
         run: just check apple ${{ matrix.fat-target }}
 
   library-apple-test-xcode-project:
@@ -117,4 +123,3 @@ jobs:
       - name: Build Swift Package (x86_64)
         shell: bash
         run: cd apple/MapLibreRs && swift build -v --arch=x86_64 --scratch-path .build-x86_64
-

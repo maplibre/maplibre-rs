@@ -52,10 +52,12 @@ impl<E: Environment> Plugin<E> for BackgroundPlugin {
         );
         world.resources.init::<buffers::BackgroundGpuBuffers>();
 
+        let _ = renderer;
         schedule.add_system_to_stage(
             crate::render::RenderStageLabel::Queue,
             queue_system::queue_system,
         )?;
+        let _ = renderer;
         schedule.add_system_to_stage(
             crate::render::RenderStageLabel::Prepare,
             crate::background::resource_system::resource_system,

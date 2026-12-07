@@ -1,11 +1,11 @@
 //! The operations the evaluator applies: type expectations, comparisons, searches,
-//! arithmetic, coercions and stop lookups.
+//! arithmetic, and stop lookups.
 
 use super::{EvaluationContext, EvaluationError, Result};
 use crate::style::expression::{
-    ast::{Arithmetic, Coercion, Comparison, Expression, MathFunction},
+    ast::{Arithmetic, Comparison, Expression, MathFunction},
     collation::Collation,
-    interpolation::{interpolate_number, ColorSpace},
+    number_format,
     value::{Color, Type, Value},
 };
 
@@ -212,129 +212,6 @@ pub(super) fn js_round(number: f64) -> f64 {
     (number + 0.5).floor()
 }
 
-pub(super) fn coerce(
-    coercion: Coercion,
-    operands: &[Expression],
-    context: &EvaluationContext,
-) -> Result<Value> {
-    match coercion {
-        Coercion::Boolean => Ok(Value::Bool(operands[0].evaluate(context)?.truthy())),
-        Coercion::Formatted => Ok(super::images::to_formatted(operands[0].evaluate(context)?)),
-        Coercion::ResolvedImage => Ok(super::images::to_image(
-            operands[0].evaluate(context)?,
-            context,
-        )),
-        Coercion::String => Ok(Value::String(
-            operands[0].evaluate(context)?.to_display_string(),
-        )),
-        Coercion::Number => {
-            let mut last = Value::Null;
-            for operand in operands {
-                last = operand.evaluate(context)?;
-                if last.is_null() {
-                    return Ok(Value::Number(0.0));
-                }
-                let number = match &last {
-                    Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
-                    Value::Number(number) => Some(*number),
-                    Value::String(text) => {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            Some(0.0)
-                        } else {
-                            trimmed.parse::<f64>().ok()
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(number) = number {
-                    return Ok(Value::Number(number));
-                }
-            }
-            Err(EvaluationError::NotANumber {
-                value: last.to_json().to_string(),
-            })
-        }
-        Coercion::Color => {
-            let mut error = None;
-            let mut last = Value::Null;
-            for operand in operands {
-                last = operand.evaluate(context)?;
-                error = None;
-                match &last {
-                    Value::Color(color) => return Ok(Value::Color(*color)),
-                    Value::String(text) => {
-                        if let Some(color) = Color::parse(text) {
-                            return Ok(Value::Color(color));
-                        }
-                    }
-                    Value::Array(items) => {
-                        let numbers: Vec<f64> = items.iter().filter_map(Value::as_number).collect();
-                        if numbers.len() != items.len() || !(3..=4).contains(&items.len()) {
-                            error = Some(EvaluationError::InvalidRgba {
-                                value: last.to_json().to_string(),
-                                reason: "expected an array containing either three or four numeric values"
-                                    .to_string(),
-                            });
-                        } else {
-                            match rgba(numbers[0], numbers[1], numbers[2], numbers.get(3).copied())
-                            {
-                                Ok(color) => return Ok(Value::Color(color)),
-                                Err(rgba_error) => error = Some(rgba_error),
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Err(error.unwrap_or_else(|| EvaluationError::InvalidColor {
-                value: match &last {
-                    Value::String(text) => text.clone(),
-                    other => other.to_json().to_string(),
-                },
-            }))
-        }
-    }
-}
-
-/// A colour from `0..=255` channels and an optional alpha, validated as GL JS does.
-pub(super) fn rgba(r: f64, g: f64, b: f64, a: Option<f64>) -> Result<Color> {
-    let value = || {
-        Value::Array(
-            [Some(r), Some(g), Some(b), a]
-                .into_iter()
-                .flatten()
-                .map(Value::Number)
-                .collect(),
-        )
-        .to_json()
-        .to_string()
-    };
-    if ![r, g, b]
-        .iter()
-        .all(|channel| (0.0..=255.0).contains(channel))
-    {
-        return Err(EvaluationError::InvalidRgba {
-            value: value(),
-            reason: "'r', 'g', and 'b' must be between 0 and 255".to_string(),
-        });
-    }
-    if let Some(alpha) = a {
-        if !(0.0..=1.0).contains(&alpha) {
-            return Err(EvaluationError::InvalidRgba {
-                value: value(),
-                reason: "'a' must be between 0 and 1".to_string(),
-            });
-        }
-    }
-    Ok(Color::new(
-        r / 255.0,
-        g / 255.0,
-        b / 255.0,
-        a.unwrap_or(1.0),
-    ))
-}
-
 /// Index of the last stop whose input is at or below `input`; the caller keeps `input`
 /// strictly inside the stop range.
 pub(super) fn stop_at_or_below(stops: &[(f64, Expression)], input: f64) -> usize {
@@ -347,36 +224,106 @@ pub(super) fn stop_at_or_below(stops: &[(f64, Expression)], input: f64) -> usize
     index.min(stops.len().saturating_sub(2))
 }
 
-pub(super) fn interpolate_values(
-    from: Value,
-    to: Value,
-    t: f64,
-    space: ColorSpace,
+pub(super) fn eval_number_format(
+    input: &Expression,
+    options: &[(String, Expression)],
+    context: &EvaluationContext<'_>,
 ) -> Result<Value> {
-    match (from, to) {
-        (Value::Number(from), Value::Number(to)) => {
-            Ok(Value::Number(interpolate_number(from, to, t)))
+    let number = expect_number(input.evaluate(context)?)?;
+    let read = |name: &str| -> Result<Option<Value>> {
+        options
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, option)| option.evaluate(context))
+            .transpose()
+    };
+    let digits = |value: Option<Value>| {
+        value
+            .and_then(|value| value.as_number())
+            .map(|digits| digits.clamp(0.0, 20.0) as usize)
+    };
+    let locale = read("locale")?.and_then(|value| value.as_str().map(str::to_owned));
+    let currency = read("currency")?.and_then(|value| value.as_str().map(str::to_owned));
+    let min = digits(read("min-fraction-digits")?);
+    let max = digits(read("max-fraction-digits")?);
+    Ok(Value::String(number_format::format(
+        number,
+        locale.as_deref(),
+        currency.as_deref(),
+        min,
+        max,
+    )))
+}
+
+pub(super) fn eval_at(
+    index: &Expression,
+    array: &Expression,
+    context: &EvaluationContext<'_>,
+) -> Result<Value> {
+    let index = expect_number(index.evaluate(context)?)?;
+    let items = match array.evaluate(context)? {
+        Value::Array(items) => items,
+        other => {
+            return Err(EvaluationError::Expected {
+                expected: Type::array(Type::Value, None),
+                found: other.type_of(),
+            });
         }
-        (Value::Color(from), Value::Color(to)) => {
-            Ok(Value::Color(Color::interpolate(from, to, t, space)))
-        }
-        (Value::Array(from), Value::Array(to)) => Ok(Value::Array(
-            from.iter()
-                .zip(&to)
-                .map(|(from, to)| match (from, to) {
-                    (Value::Number(from), Value::Number(to)) => {
-                        Ok(Value::Number(interpolate_number(*from, *to, t)))
-                    }
-                    (other, _) => Err(EvaluationError::Expected {
-                        expected: Type::Number,
-                        found: other.type_of(),
-                    }),
-                })
-                .collect::<Result<Vec<Value>>>()?,
-        )),
-        (from, _) => Err(EvaluationError::Expected {
-            expected: Type::Number,
-            found: from.type_of(),
-        }),
+    };
+    if !index.is_finite() || index.fract() != 0.0 {
+        return Err(EvaluationError::InvalidArrayIndex {
+            reason: format!("Array index must be an integer, but found {index} instead."),
+        });
     }
+    if index < 0.0 || (index as usize) >= items.len() {
+        return Err(EvaluationError::InvalidArrayIndex {
+            reason: format!(
+                "Array index out of bounds: {index} is not within 0..{}.",
+                items.len()
+            ),
+        });
+    }
+    Ok(items[index as usize].clone())
+}
+
+pub(super) fn eval_split(
+    input: &Expression,
+    delimiter: &Expression,
+    context: &EvaluationContext<'_>,
+) -> Result<Value> {
+    let text = expect_string(input.evaluate(context)?)?;
+    let delimiter = expect_string(delimiter.evaluate(context)?)?;
+    let parts = if delimiter.is_empty() {
+        text.chars()
+            .map(|ch| Value::String(ch.to_string()))
+            .collect()
+    } else {
+        text.split(&delimiter)
+            .map(|part| Value::String(part.to_owned()))
+            .collect()
+    };
+    Ok(Value::Array(parts))
+}
+
+pub(super) fn eval_join(
+    input: &Expression,
+    separator: &Expression,
+    context: &EvaluationContext<'_>,
+) -> Result<Value> {
+    let items = match input.evaluate(context)? {
+        Value::Array(items) => items,
+        other => {
+            return Err(EvaluationError::Expected {
+                expected: Type::array(Type::Value, None),
+                found: other.type_of(),
+            });
+        }
+    };
+    let separator = expect_string(separator.evaluate(context)?)?;
+    let joined = items
+        .iter()
+        .map(Value::to_display_string)
+        .collect::<Vec<_>>()
+        .join(&separator);
+    Ok(Value::String(joined))
 }

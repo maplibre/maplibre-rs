@@ -8,6 +8,7 @@
 //!
 //! The official guide book can be found [here](https://maplibre.org/maplibre-rs/docs/book/).
 //!
+#![forbid(unsafe_code)]
 #![deny(dead_code, unused_imports)]
 // The uncounted wgpu upload methods listed in clippy.toml are errors, not warnings.
 #![deny(clippy::disallowed_methods)]
@@ -49,11 +50,13 @@ pub mod plugin;
 pub mod tcs;
 
 pub mod debug;
+#[cfg(feature = "geojson")]
 pub mod geojson;
 pub mod heatmap;
 pub mod hillshade;
 pub mod hud;
 pub mod navigation;
+#[cfg(feature = "raster")]
 pub mod raster;
 pub mod vector;
 

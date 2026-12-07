@@ -1,8 +1,6 @@
 //! Rendering, querying and readback for maps supplied with decoded source tiles.
 
-use std::{cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc, time::Duration};
-
-use image::RgbaImage;
+use std::{cell::RefCell, ops::Deref, rc::Rc, time::Duration};
 
 use crate::{
     context::MapContext,
@@ -16,22 +14,16 @@ use crate::{
     kernel::Kernel,
     map::MapError,
     plugin::Plugin,
-    raster::{AvailableRasterLayerData, RasterSourceId},
     render::{
         frame_input::FrameInput,
-        projection::{raster_source_regions, view_region_for_projection, ProjectionStateError},
+        projection::{view_region_for_projection, ProjectionStateError},
         tile_view_pattern::DEFAULT_TILE_SIZE,
         view_state::{ViewState, ViewStatePadding},
         Renderer,
     },
     schedule::Schedule,
-    sdf::SymbolLayersDataComponent,
     style::{layer::StyleLayer, Style},
     tcs::world::World,
-    vector::{
-        transferables::{LayerIndexed, SymbolLayerTessellated},
-        AvailableVectorLayerBucket, VectorLayerBucket, VectorLayerBucketComponent,
-    },
 };
 
 mod camera;
@@ -44,6 +36,7 @@ pub mod multi_view;
 pub use error::HeadlessMapOperationError;
 mod processed;
 mod provided_images;
+#[cfg(feature = "raster")]
 mod raster;
 pub mod readback;
 pub mod reference;
@@ -56,6 +49,8 @@ mod targets;
 #[cfg(test)]
 mod terrain_coverage;
 mod terrain_patch;
+#[cfg(test)]
+mod test_async;
 #[cfg(all(test))]
 mod vertical_perspective;
 mod xr;
@@ -64,9 +59,11 @@ pub use multi_view::{
     CoveringPolicy, MultiViewError, MultiViewFrame, SlotView, ViewSlotConfig, ViewSlotEntry,
     ViewSlotId,
 };
+#[cfg(feature = "geojson")]
+pub use processed::{process_geojson_layers, process_geojson_layers_with_atlas};
 pub use processed::{
-    process_geojson_layers, process_geojson_layers_with_atlas, process_tile_layers,
-    process_tile_layers_with_atlas, ProcessedLayers, SymbolLayer, VectorLayer,
+    process_tile_layers, process_tile_layers_for_style, process_tile_layers_with_atlas,
+    ProcessedLayers, SymbolLayer, VectorLayer,
 };
 pub use terrain_patch::TerrainPatchSnapshot;
 pub use xr::XrFrameError;
@@ -130,129 +127,15 @@ impl HeadlessMap {
         &mut self,
         layers: ProcessedLayers,
     ) -> Result<(), HeadlessMapOperationError> {
-        self.render_sources(layers, Vec::new())
-    }
-
-    /// Renders already-decoded vector and raster source tiles in one frame.
-    pub fn render_sources(
-        &mut self,
-        layers: ProcessedLayers,
-        raster_layers: Vec<AvailableRasterLayerData>,
-    ) -> Result<(), HeadlessMapOperationError> {
-        self.render_source_frames(layers, raster_layers, 1)
-    }
-
-    /// Renders the same decoded source tiles for a fixed number of consecutive frames.
-    pub fn render_source_frames(
-        &mut self,
-        layers: ProcessedLayers,
-        raster_layers: Vec<AvailableRasterLayerData>,
-        frame_count: u8,
-    ) -> Result<(), HeadlessMapOperationError> {
-        self.render_frames_with_terrain(layers, raster_layers, Vec::new(), frame_count)
-    }
-
-    /// Loads processed vector, raster and DEM data, then runs `frame_count` offscreen frames.
-    /// A zero count is rejected before loading data. DEM decode failures use ancestor fallback;
-    /// invalid tile coordinates and schedule failures are returned with their cause.
-    pub fn render_frames_with_terrain(
-        &mut self,
-        layers: ProcessedLayers,
-        raster_layers: Vec<AvailableRasterLayerData>,
-        dem_tiles: Vec<(WorldTileCoords, RgbaImage)>,
-        frame_count: u8,
-    ) -> Result<(), HeadlessMapOperationError> {
-        if frame_count == 0 {
-            return Err(HeadlessMapOperationError::InvalidFrameCount);
-        }
-        if !dem_tiles.is_empty() {
-            self.load_dem_tiles(dem_tiles)?;
-        }
         let context = &mut self.map_context;
-        let tiles = &mut context.world.tiles;
-        let ProcessedLayers {
-            vector,
-            symbols,
-            indexes,
-        } = layers;
-        for index in indexes {
-            tiles.geometry_index.index_tile(
-                &index.coords(),
-                index.source(),
-                (*index).to_tile_index(),
-            );
-        }
-
-        let mut layers_by_tile = BTreeMap::new();
-        for layer in vector {
-            layers_by_tile
-                .entry(layer.coords)
-                .or_insert_with(Vec::new)
-                .push(VectorLayerBucket::AvailableLayer(
-                    AvailableVectorLayerBucket {
-                        coords: layer.coords,
-                        source_layer: layer.layer_data.name,
-                        style_layer_id: layer.style_layer_id,
-                        buffer: layer.buffer,
-                        feature_indices: layer.feature_indices,
-                        feature_colors: layer.feature_colors,
-                        feature_sort_keys: layer.feature_sort_keys,
-                    },
-                ));
-        }
-
-        for (coords, layers) in layers_by_tile {
-            tiles
-                .spawn_mut(coords)
-                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?
-                .insert(VectorLayerBucketComponent {
-                    done: true,
-                    failed: false,
-                    layers,
-                    overscaled_zoom: 0,
-                });
-        }
-
-        let mut symbols_by_tile = BTreeMap::new();
-        for layer in symbols {
-            symbols_by_tile
-                .entry(layer.coords())
-                .or_insert_with(Vec::new)
-                .push((*layer).to_bucket());
-        }
-        // A tile whose only layers are symbols is still a delivered tile, as when a worker
-        // reports it finished, or its labels would never be covered.
-        for coords in symbols_by_tile.keys() {
-            if tiles
-                .query::<&VectorLayerBucketComponent>(*coords)
-                .is_none()
-            {
-                tiles
-                    .spawn_mut(*coords)
-                    .ok_or(HeadlessMapOperationError::InvalidTile { coords: *coords })?
-                    .insert(VectorLayerBucketComponent {
-                        done: true,
-                        failed: false,
-                        layers: Vec::new(),
-                        overscaled_zoom: 0,
-                    });
-            }
-        }
-        for (coords, layers) in symbols_by_tile {
-            tiles
-                .spawn_mut(coords)
-                .ok_or(HeadlessMapOperationError::InvalidTile { coords })?
-                .insert(SymbolLayersDataComponent {
-                    layers,
-                    pending_assets: false,
-                });
-        }
-
-        self.load_raster_layers(raster_layers)?;
-        self.advance_frames(frame_count)
+        layers.insert_into_tiles(&context.style, &mut context.world.tiles)?;
+        self.advance_frames(1)
     }
 
-    fn advance_frames(&mut self, frame_count: u8) -> Result<(), HeadlessMapOperationError> {
+    pub(super) fn advance_frames(
+        &mut self,
+        frame_count: u8,
+    ) -> Result<(), HeadlessMapOperationError> {
         for _ in 0..frame_count {
             self.map_context
                 .world
@@ -379,13 +262,6 @@ impl HeadlessMap {
             .unwrap_or_default()
     }
 
-    /// Fades out raster tiles a camera change left behind, drawing them over the tiles that
-    /// replace them as GL JS does during `raster-fade-duration`.
-    pub fn set_raster_cross_fade(&mut self, fade: crate::raster::cross_fade::RasterCrossFade) {
-        self.map_context.world.resources.insert(fade);
-        crate::render::frame_signals::mark_dirty(&mut self.map_context.world);
-    }
-
     /// Whether terrain tiles hang skirts below their edges, as GL JS `terrainSkirtLength`.
     pub fn set_terrain_skirts(&mut self, skirts: crate::terrain::TerrainSkirts) {
         self.map_context.world.resources.insert(skirts);
@@ -420,47 +296,6 @@ impl HeadlessMap {
                 .filter(|coords| coords.build_quad_key().is_some())
                 .collect()
         }))
-    }
-
-    /// Returns the tiles a raster source must make available for this view: its own covering
-    /// at its tile size and rounding, as the request system asks for them.
-    pub fn required_raster_tile_coords(
-        &self,
-        source_name: &str,
-    ) -> Result<Vec<WorldTileCoords>, ProjectionStateError> {
-        let source = crate::io::tile_sources::source_layer_groups(
-            &self.map_context.style,
-            crate::io::tile_sources::TileKind::Raster,
-        )
-        .into_iter()
-        .find(|group| {
-            group
-                .layers
-                .iter()
-                .any(|layer| layer.source.as_deref() == Some(source_name))
-        })
-        .map(|group| RasterSourceId::new(group.source_name));
-        source.map_or_else(
-            || Ok(Vec::new()),
-            |source| self.required_raster_source_tile_coords(&source),
-        )
-    }
-
-    /// Returns this source's visible tile coordinates, including the explicit unnamed fallback.
-    pub fn required_raster_source_tile_coords(
-        &self,
-        source: &RasterSourceId,
-    ) -> Result<Vec<WorldTileCoords>, ProjectionStateError> {
-        let context = &self.map_context;
-        Ok(raster_source_regions(
-            &context.style,
-            &context.view_state,
-            &context.world,
-            ViewStatePadding::Loose,
-        )?
-        .into_iter()
-        .find(|(id, _)| id == source)
-        .map_or_else(Vec::new, |(_, tiles)| tiles))
     }
 
     /// Fetches a vector tile from [`TessellateSource::default`], independent of style sources.
@@ -505,6 +340,7 @@ impl HeadlessMap {
     /// Process inline GeoJSON data for the given style layers and tile coordinates.
     ///
     /// Returns tessellated layers ready to be passed to [`Self::render_tile`].
+    #[cfg(feature = "geojson")]
     pub fn process_geojson(
         &mut self,
         geojson_value: &serde_json::Value,

@@ -1,31 +1,30 @@
-//! Runs the expression conformance cases of the maplibre style specification, vendored under
+//! Runs the expression conformance cases of the MapLibre Style Specification, vendored under
 //! `tests/expressions`, against the expression engine through its public API.
 //!
 //! Each case parses one expression, checks its compiled classification and type, and
-//! evaluates it for a list of inputs. Cases that use operators or types the engine does not
-//! implement are counted as unsupported rather than failed; the floor on passing cases keeps
-//! the supported subset from shrinking silently.
+//! evaluates it for a list of inputs. Unsupported specification types and known deviations are
+//! tracked in a ratcheted `EXPECTED_FAILURES` list mapping `<group>/<case>` to an explicit
+//! reason: any unlisted failure OR any listed case that starts passing fails the test.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    path::Path,
+};
 
 use maplibre::style::expression::{
-    EvaluationContext, Expression, FeatureProperties, LegacyPropertySpec, PropertyKind, Type, Value,
+    EvaluationContext, Expression, FeatureProperties, LegacyPropertySpec, PropertyKind, Type,
+    Value, FEATURE_STATE_PREFIX, GEOMETRY_PROPERTY,
 };
 use serde_json::Value as Json;
 
 /// Passing cases the vendored suite must keep producing.
-const MIN_PASSING_CASES: usize = 408;
+const MIN_PASSING_CASES: usize = 451;
 
-/// Types of the specification the engine has no value for.
-const UNSUPPORTED_TYPES: &[&str] = &[
-    "padding",
-    "numberArray",
-    "colorArray",
-    "projectionDefinition",
-    "variableAnchorOffsetCollection",
-];
+/// Ratcheted map of exact `<group>/<case>` IDs expected not to pass, paired with explicit reasons.
+const EXPECTED_FAILURES: &[(&str, &str)] = &[];
 
 enum Outcome {
     Pass,
@@ -41,36 +40,81 @@ fn the_engine_agrees_with_the_style_specification() {
     cases.sort();
     assert!(!cases.is_empty(), "no cases under {}", root.display());
 
-    let mut passed = 0;
-    let mut unsupported = Vec::new();
-    let mut failures = Vec::new();
+    let mut expected_map = BTreeMap::new();
+    for (id, reason) in EXPECTED_FAILURES {
+        assert!(
+            !reason.trim().is_empty(),
+            "EXPECTED_FAILURES entry `{id}` must have a non-empty reason"
+        );
+        assert!(
+            expected_map.insert(*id, *reason).is_none(),
+            "duplicate EXPECTED_FAILURES entry `{id}`"
+        );
+    }
+
+    let mut passed = 0_usize;
+    let mut expected_non_passing = 0_usize;
+    let mut unexpected_failures = Vec::new();
+    let mut unexpected_passes = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
     for case in &cases {
         let name = case
             .strip_prefix(&root)
             .expect("under root")
             .parent()
             .expect("a directory")
-            .display()
-            .to_string();
-        match run_case(case) {
-            Outcome::Pass => passed += 1,
-            Outcome::Unsupported(reason) => unsupported.push(format!("{name}: {reason}")),
-            Outcome::Fail(reason) => failures.push(format!("{name}: {reason}")),
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        seen_ids.insert(name.clone());
+
+        let expected_reason = expected_map.get(name.as_str()).copied();
+        match (run_case(case), expected_reason) {
+            (Outcome::Pass, None) => passed += 1,
+            (Outcome::Pass, Some(reason)) => {
+                unexpected_passes.push(format!("{name} (listed as: {reason})"));
+            }
+            (Outcome::Unsupported(_), Some(_)) | (Outcome::Fail(_), Some(_)) => {
+                expected_non_passing += 1;
+            }
+            (Outcome::Unsupported(reason), None) => {
+                unexpected_failures.push(format!("{name}: unsupported ({reason})"));
+            }
+            (Outcome::Fail(reason), None) => {
+                unexpected_failures.push(format!("{name}: {reason}"));
+            }
         }
     }
+
+    let stale_entries: Vec<&str> = expected_map
+        .keys()
+        .copied()
+        .filter(|id| !seen_ids.contains(*id))
+        .collect();
+
     eprintln!(
-        "expression conformance: {passed} passed, {} unsupported, {} failed of {}",
-        unsupported.len(),
-        failures.len(),
+        "expression conformance: {passed} passed, {expected_non_passing} expected-unsupported, {} unexpected failures, {} unexpected passes of {}",
+        unexpected_failures.len(),
+        unexpected_passes.len(),
         cases.len()
     );
-    for reason in &unsupported {
-        eprintln!("unsupported {reason}");
-    }
+
     assert!(
-        failures.is_empty(),
-        "failed cases:\n{}",
-        failures.join("\n")
+        stale_entries.is_empty(),
+        "stale EXPECTED_FAILURES entries missing from disk:\n{}",
+        stale_entries.join("\n")
+    );
+    assert!(
+        unexpected_passes.is_empty(),
+        "cases in EXPECTED_FAILURES now pass — remove them from EXPECTED_FAILURES:\n{}",
+        unexpected_passes.join("\n")
+    );
+    assert!(
+        unexpected_failures.is_empty(),
+        "unexpected expression conformance failures:\n{}",
+        unexpected_failures.join("\n")
     );
     assert!(
         passed >= MIN_PASSING_CASES,
@@ -92,13 +136,6 @@ fn collect_cases(directory: &Path, cases: &mut Vec<std::path::PathBuf>) {
 fn run_case(path: &Path) -> Outcome {
     let case: Json = serde_json::from_str(&fs::read_to_string(path).expect("readable case"))
         .expect("valid JSON");
-    let text = case.to_string();
-    if let Some(unsupported) = UNSUPPORTED_TYPES
-        .iter()
-        .find(|kind| text.contains(&format!("\"{kind}\"")))
-    {
-        return Outcome::Unsupported(format!("uses the {unsupported} type"));
-    }
     let spec = property_spec(case.get("propertySpec"));
     let expected = &case["expected"];
     let compiled = &expected["compiled"];
@@ -116,10 +153,10 @@ fn run_case(path: &Path) -> Outcome {
         .any(|message| message.starts_with("Unknown expression"));
     let expression = match (parsed, compiled["result"].as_str()) {
         (Err(error), Some("error")) if !error.is_unknown_operator() || expects_unknown => {
-            return Outcome::Pass
+            return Outcome::Pass;
         }
         (Err(error), _) if error.is_unknown_operator() => {
-            return Outcome::Unsupported(error.message)
+            return Outcome::Unsupported(error.message);
         }
         (Err(error), _) => return Outcome::Fail(format!("parse error {error}")),
         (Ok(_), Some("error")) => return Outcome::Fail("parsed but an error was expected".into()),
@@ -135,10 +172,10 @@ fn run_case(path: &Path) -> Outcome {
         ("isFeatureConstant", expression.is_feature_constant()),
         ("isZoomConstant", expression.is_zoom_constant()),
     ] {
-        if let Some(expected) = compiled[flag].as_bool() {
-            if expected != actual {
-                return Outcome::Fail(format!("{flag} is {actual}, expected {expected}"));
-            }
+        if let Some(expected) = compiled[flag].as_bool()
+            && expected != actual
+        {
+            return Outcome::Fail(format!("{flag} is {actual}, expected {expected}"));
         }
     }
     let inputs = case["inputs"].as_array().cloned().unwrap_or_default();
@@ -146,7 +183,7 @@ fn run_case(path: &Path) -> Outcome {
     for (index, (input, expected)) in inputs.iter().zip(&outputs).enumerate() {
         let globals = &input[0];
         let feature = &input[1];
-        let properties: FeatureProperties = feature
+        let mut properties: FeatureProperties = feature
             .get("properties")
             .and_then(Json::as_object)
             .map(|object| {
@@ -156,11 +193,29 @@ fn run_case(path: &Path) -> Outcome {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(geometry) = feature.get("geometry") {
+            properties.insert(
+                GEOMETRY_PROPERTY.to_owned(),
+                Value::String(geometry.to_string()),
+            );
+        }
+        if let Some(feature_state) = globals
+            .get("featureState")
+            .or_else(|| feature.get("state"))
+            .and_then(Json::as_object)
+        {
+            for (key, value) in feature_state {
+                properties.insert(
+                    format!("{FEATURE_STATE_PREFIX}{key}"),
+                    Value::from_json(value),
+                );
+            }
+        }
         let id = feature.get("id").map(Value::from_json);
-        // The suite keeps the map-level state at the case root.
-        let global_state: Option<FeatureProperties> = case
+        // Per-input `globals.globalState` overrides a root `case.globalState` default.
+        let global_state: Option<FeatureProperties> = globals
             .get("globalState")
-            .or_else(|| globals.get("globalState"))
+            .or_else(|| case.get("globalState"))
             .and_then(Json::as_object)
             .map(|state| {
                 state
@@ -180,6 +235,7 @@ fn run_case(path: &Path) -> Outcome {
             .get("geometry")
             .and_then(|geometry| geometry.get("type"))
             .and_then(Json::as_str);
+        let accumulated = globals.get("accumulated").map(Value::from_json);
         let context = EvaluationContext {
             zoom: globals.get("zoom").and_then(Json::as_f64).unwrap_or(0.0),
             elevation: globals
@@ -197,6 +253,7 @@ fn run_case(path: &Path) -> Outcome {
             properties: Some(&properties),
             geometry_type,
             id: id.as_ref(),
+            accumulated: accumulated.as_ref(),
             global_state: global_state.as_ref(),
             available_images: Some(&available_images),
         };
@@ -209,7 +266,7 @@ fn run_case(path: &Path) -> Outcome {
                 return Outcome::Fail(format!(
                     "input {index}: got {} but an error was expected",
                     value.to_json()
-                ))
+                ));
             }
             (Ok(value), false) => {
                 if !matches(&value, expected) {
@@ -233,6 +290,11 @@ fn property_spec(spec: Option<&Json>) -> Option<LegacyPropertySpec> {
         "color" => PropertyKind::Color,
         "formatted" => PropertyKind::Formatted,
         "resolvedImage" => PropertyKind::ResolvedImage,
+        "padding" => PropertyKind::Padding,
+        "numberArray" => PropertyKind::NumberArray,
+        "colorArray" => PropertyKind::ColorArray,
+        "projectionDefinition" => PropertyKind::ProjectionDefinition,
+        "variableAnchorOffsetCollection" => PropertyKind::VariableAnchorOffsetCollection,
         "enum" => PropertyKind::Enum(
             spec.get("values")
                 .and_then(Json::as_object)
@@ -300,9 +362,16 @@ fn matches(value: &Value, expected: &Json) -> bool {
                         .is_some_and(|expected| matches(value, expected))
                 })
         }
-        (Value::Image(_) | Value::Formatted(_), expected) => {
-            json_matches(&value.to_json(), expected)
-        }
+        (
+            Value::Image(_)
+            | Value::Formatted(_)
+            | Value::Padding(_)
+            | Value::NumberArray(_)
+            | Value::ColorArray(_)
+            | Value::ProjectionDefinition(_)
+            | Value::VariableAnchorOffsetCollection(_),
+            expected,
+        ) => json_matches(&value.to_json(), expected),
         (value, expected) => value.to_json() == *expected,
     }
 }
@@ -344,6 +413,17 @@ fn the_vendored_suite_covers_every_supported_operator() {
         "format",
         "image",
         "coalesce",
+        "at",
+        "split",
+        "join",
+        "error",
+        "within",
+        "distance",
+        "collator",
+        "number-format",
+        "feature-state",
+        "global-state",
+        "accumulated",
     ] {
         assert!(
             root.join(operator).is_dir(),
