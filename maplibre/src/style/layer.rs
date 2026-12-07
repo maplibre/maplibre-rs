@@ -7,170 +7,14 @@ use std::{
 
 use cint::{Alpha, EncodedSrgb};
 use csscolorparser::Color;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(untagged)]
-pub enum StyleProperty<T> {
-    Constant(T),
-    Expression(serde_json::Value),
-}
+use crate::style::{
+    circle::CirclePaint,
+    hillshade::{ColorReliefPaint, HillshadePaint},
+};
 
-impl<T: std::str::FromStr + Clone> StyleProperty<T> {
-    pub fn evaluate(&self, feature_properties: &HashMap<String, String>) -> Option<T> {
-        match self {
-            StyleProperty::Constant(value) => Some(value.clone()),
-            StyleProperty::Expression(expr) => {
-                if let Some(arr) = expr.as_array() {
-                    if let Some(op) = arr.get(0).and_then(|v| v.as_str()) {
-                        if op == "match" && arr.len() > 3 {
-                            // Extract the getter e.g. ["get", "ADM0_A3"]
-                            if let Some(get_arr) = arr.get(1).and_then(|v| v.as_array()) {
-                                if get_arr.get(0).and_then(|v| v.as_str()) == Some("get") {
-                                    if let Some(prop_name) = get_arr.get(1).and_then(|v| v.as_str())
-                                    {
-                                        let feature_val_opt = feature_properties.get(prop_name);
-
-                                        // If property is missing, skip match pairs and return fallback
-                                        if feature_val_opt.is_none() {
-                                            if let Some(fallback) =
-                                                arr.last().and_then(|v| v.as_str())
-                                            {
-                                                return fallback.parse::<T>().ok();
-                                            }
-                                            return None;
-                                        }
-
-                                        let feature_val = feature_val_opt.unwrap();
-
-                                        // Search the match array pairs
-                                        let mut i = 2;
-                                        while i < arr.len() - 1 {
-                                            if let Some(match_keys) =
-                                                arr.get(i).and_then(|v| v.as_array())
-                                            {
-                                                // Does this feature_val exist in the match keys?
-                                                let matches = match_keys.iter().any(|k| {
-                                                    k.as_str() == Some(feature_val.as_str())
-                                                });
-                                                if matches {
-                                                    if let Some(color_str) =
-                                                        arr.get(i + 1).and_then(|v| v.as_str())
-                                                    {
-                                                        return color_str.parse::<T>().ok();
-                                                    }
-                                                }
-                                            }
-                                            i += 2;
-                                        }
-                                        // Fallback (last element)
-                                        if i == arr.len() - 1 {
-                                            if let Some(fallback) =
-                                                arr.get(i).and_then(|v| v.as_str())
-                                            {
-                                                return fallback.parse::<T>().ok();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    pub fn deserialize_color_or_none<'de, D>(
-        deserializer: D,
-    ) -> Result<Option<StyleProperty<T>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        // For Color types, allow either a raw color string, or an expression value.
-        let v = serde_json::Value::deserialize(deserializer).map_err(serde::de::Error::custom)?;
-        if let Some(s) = v.as_str() {
-            if let Ok(color) = s.parse::<T>() {
-                return Ok(Some(StyleProperty::Constant(color)));
-            }
-        }
-        // If it's a structural generic expression like match arrays
-        if v.is_array() {
-            return Ok(Some(StyleProperty::Expression(v)));
-        }
-        Ok(None)
-    }
-}
-
-impl StyleProperty<f32> {
-    pub fn deserialize_f32_or_none<'de, D>(
-        deserializer: D,
-    ) -> Result<Option<StyleProperty<f32>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let v = serde_json::Value::deserialize(deserializer).map_err(serde::de::Error::custom)?;
-        if let Some(f) = v.as_f64() {
-            return Ok(Some(StyleProperty::Constant(f as f32)));
-        }
-        if v.is_array() {
-            return Ok(Some(StyleProperty::Expression(v)));
-        }
-        // Handle {"stops": [[zoom, value], ...]} format
-        if v.is_object() {
-            return Ok(Some(StyleProperty::Expression(v)));
-        }
-        Ok(None)
-    }
-
-    /// Evaluate a zoom-dependent f32 property at the given zoom level.
-    /// Supports constants and `{"stops": [[z0, v0], [z1, v1], ...]}`.
-    pub fn evaluate_at_zoom(&self, zoom: f32) -> f32 {
-        match self {
-            StyleProperty::Constant(v) => *v,
-            StyleProperty::Expression(expr) => {
-                let stops = expr
-                    .get("stops")
-                    .and_then(|s| s.as_array())
-                    .or_else(|| expr.as_array());
-                let Some(stops) = stops else {
-                    return 1.0;
-                };
-                // Parse stops as [(zoom, value), ...]
-                let parsed: Vec<(f32, f32)> = stops
-                    .iter()
-                    .filter_map(|stop| {
-                        let arr = stop.as_array()?;
-                        let z = arr.first()?.as_f64()? as f32;
-                        let v = arr.get(1)?.as_f64()? as f32;
-                        Some((z, v))
-                    })
-                    .collect();
-
-                if parsed.is_empty() {
-                    return 1.0;
-                }
-                if zoom <= parsed[0].0 {
-                    return parsed[0].1;
-                }
-                if zoom >= parsed[parsed.len() - 1].0 {
-                    return parsed[parsed.len() - 1].1;
-                }
-                // Linear interpolation between stops
-                for window in parsed.windows(2) {
-                    let (z0, v0) = window[0];
-                    let (z1, v1) = window[1];
-                    if zoom >= z0 && zoom <= z1 {
-                        let t = (zoom - z0) / (z1 - z0);
-                        return v0 + t * (v1 - v0);
-                    }
-                }
-                parsed[parsed.len() - 1].1
-            }
-        }
-    }
-}
+pub use crate::style::property::{PropertyValue, StyleProperty, TextField};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BackgroundPaint {
@@ -184,7 +28,19 @@ pub struct BackgroundPaint {
     // TODO a lot
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+/// Coordinate frame used by fill and line paint translations.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum TranslateAnchor {
+    /// Translation follows map axes.
+    #[default]
+    #[serde(rename = "map")]
+    Map,
+    /// Translation follows viewport axes.
+    #[serde(rename = "viewport")]
+    Viewport,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct FillPaint {
     #[serde(rename = "fill-color")]
     #[serde(
@@ -193,10 +49,24 @@ pub struct FillPaint {
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill_color: Option<StyleProperty<Color>>,
+    /// Opacity multiplied into the fill colour, per feature where data driven.
+    #[serde(rename = "fill-opacity")]
+    #[serde(
+        default,
+        deserialize_with = "StyleProperty::<f32>::deserialize_f32_or_none"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_opacity: Option<StyleProperty<f32>>,
+    /// Translation in screen pixels before conversion to tile units.
+    #[serde(rename = "fill-translate", default)]
+    pub fill_translate: Option<[f32; 2]>,
+    /// Coordinate frame for `fill_translate`.
+    #[serde(rename = "fill-translate-anchor", default)]
+    pub fill_translate_anchor: TranslateAnchor,
     // TODO a lot
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct LinePaint {
     #[serde(rename = "line-color")]
     #[serde(
@@ -212,6 +82,20 @@ pub struct LinePaint {
         deserialize_with = "StyleProperty::<f32>::deserialize_f32_or_none"
     )]
     pub line_width: Option<StyleProperty<f32>>,
+    /// Opacity multiplied into the line colour, per feature where data driven.
+    #[serde(rename = "line-opacity")]
+    #[serde(
+        default,
+        deserialize_with = "StyleProperty::<f32>::deserialize_f32_or_none"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_opacity: Option<StyleProperty<f32>>,
+    /// Translation in screen pixels before conversion to tile units.
+    #[serde(rename = "line-translate", default)]
+    pub line_translate: Option<[f32; 2]>,
+    /// Coordinate frame for `line_translate`.
+    #[serde(rename = "line-translate-anchor", default)]
+    pub line_translate_anchor: TranslateAnchor,
     // TODO a lot
 }
 
@@ -269,9 +153,15 @@ impl Default for RasterPaint {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SymbolPaint {
+    /// Text of each symbol: a `{token}` template, a literal, or an expression; `None` draws
+    /// no text.
     #[serde(rename = "text-field")]
+    #[serde(
+        default,
+        deserialize_with = "StyleProperty::<TextField>::deserialize_or_none"
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_field: Option<String>,
+    pub text_field: Option<StyleProperty<TextField>>,
 
     #[serde(rename = "text-size")]
     #[serde(
@@ -283,49 +173,15 @@ pub struct SymbolPaint {
     // TODO a lot
 }
 
-/// Extract the property name from a text-field template string like "{NAME}" → "NAME".
-/// If no braces, returns the string as-is.
-fn extract_text_field_property(template: &str) -> String {
-    let trimmed = template.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        trimmed.to_string()
-    }
+/// The `text-field` of a layout: a `{token}` template, a literal, a legacy function or an
+/// expression.
+fn parse_text_field_from_layout(layout: &serde_json::Value) -> Option<StyleProperty<TextField>> {
+    Some(StyleProperty::parse(layout.get("text-field")?))
 }
 
-/// Extract a text-field property name from a layout JSON value.
-/// Handles both:
-///   - `"text-field": "{NAME}"` (constant string)
-///   - `"text-field": {"stops": [[2, "{ABBREV}"], [4, "{NAME}"]]}` (zoom-dependent)
-fn parse_text_field_from_layout(layout: &serde_json::Value) -> Option<String> {
-    let tf = layout.get("text-field")?;
-    if let Some(s) = tf.as_str() {
-        return Some(extract_text_field_property(s));
-    }
-    // Zoom-dependent: use the last stop's value (highest zoom = most detailed)
-    if let Some(stops) = tf.get("stops").and_then(|v| v.as_array()) {
-        if let Some(last_stop) = stops.last() {
-            if let Some(s) = last_stop.get(1).and_then(|v| v.as_str()) {
-                return Some(extract_text_field_property(s));
-            }
-        }
-    }
-    None
-}
-
-/// Extract text-size from a layout JSON value.
-/// Handles constant numbers and zoom-dependent `{"stops": [[z, size], ...]}`.
+/// The `text-size` of a layout: a constant, a legacy function or an expression.
 fn parse_text_size_from_layout(layout: &serde_json::Value) -> Option<StyleProperty<f32>> {
-    let ts = layout.get("text-size")?;
-    if let Some(f) = ts.as_f64() {
-        return Some(StyleProperty::Constant(f as f32));
-    }
-    // Object with stops or array
-    if ts.is_object() || ts.is_array() {
-        return Some(StyleProperty::Expression(ts.clone()));
-    }
-    None
+    Some(StyleProperty::parse(layout.get("text-size")?))
 }
 
 /// The different types of paints.
@@ -340,11 +196,31 @@ pub enum LayerPaint {
     Fill(FillPaint),
     #[serde(rename = "raster")]
     Raster(RasterPaint),
+    #[serde(rename = "hillshade")]
+    Hillshade(HillshadePaint),
+    #[serde(rename = "color-relief")]
+    ColorRelief(ColorReliefPaint),
     #[serde(rename = "symbol")]
     Symbol(SymbolPaint),
+    #[serde(rename = "circle")]
+    Circle(CirclePaint),
 }
 
 impl LayerPaint {
+    /// The opacity property multiplied into the layer's colour, when the layer type has one.
+    pub fn opacity(&self) -> Option<StyleProperty<f32>> {
+        match self {
+            LayerPaint::Fill(paint) => paint.fill_opacity.clone(),
+            LayerPaint::Line(paint) => paint.line_opacity.clone(),
+            LayerPaint::Circle(paint) => paint.circle_opacity.clone(),
+            LayerPaint::ColorRelief(paint) => paint.color_relief_opacity.clone(),
+            LayerPaint::Background(_)
+            | LayerPaint::Raster(_)
+            | LayerPaint::Hillshade(_)
+            | LayerPaint::Symbol(_) => None,
+        }
+    }
+
     pub fn get_color(&self) -> Option<Alpha<EncodedSrgb<f32>>> {
         match self {
             LayerPaint::Background(paint) => paint.background_color.as_ref().and_then(|property| {
@@ -368,10 +244,31 @@ impl LayerPaint {
                     None
                 }
             }),
-            LayerPaint::Raster(_) => None,
-            LayerPaint::Symbol(_) => None,
+            LayerPaint::Circle(paint) => paint.circle_color.as_ref().and_then(|property| {
+                if let StyleProperty::Constant(color) = property {
+                    Some(color.clone().into())
+                } else {
+                    None
+                }
+            }),
+            LayerPaint::Raster(_)
+            | LayerPaint::Hillshade(_)
+            | LayerPaint::ColorRelief(_)
+            | LayerPaint::Symbol(_) => None,
         }
     }
+}
+
+/// Whether a layer is drawn at all, the `layout.visibility` property.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum LayerVisibility {
+    /// The layer is drawn.
+    #[default]
+    #[serde(rename = "visible")]
+    Visible,
+    /// The layer is neither laid out nor drawn.
+    #[serde(rename = "none")]
+    None,
 }
 
 /// Stores all the styles for a specific layer.
@@ -387,6 +284,26 @@ pub struct StyleLayer {
     pub paint: Option<LayerPaint>,
     pub source: Option<String>,
     pub source_layer: Option<String>,
+    /// Whether the layer is drawn at all.
+    pub visibility: LayerVisibility,
+}
+
+impl StyleLayer {
+    /// Whether the layer is switched off by its `layout.visibility`, at every zoom.
+    pub fn is_hidden(&self) -> bool {
+        self.visibility == LayerVisibility::None
+    }
+
+    /// Returns whether the layer is drawn at a continuous zoom: it is not hidden and the zoom
+    /// lies in its range, using the style-spec rule that `minzoom` is inclusive and `maxzoom`
+    /// exclusive.
+    pub fn is_visible_at(&self, zoom: f64) -> bool {
+        !self.is_hidden()
+            && self
+                .minzoom
+                .is_none_or(|minzoom| zoom >= f64::from(minzoom))
+            && self.maxzoom.is_none_or(|maxzoom| zoom < f64::from(maxzoom))
+    }
 }
 
 impl Serialize for StyleLayer {
@@ -440,7 +357,10 @@ impl Serialize for StyleLayer {
                 LayerPaint::Line(p) => map.serialize_entry("paint", p)?,
                 LayerPaint::Fill(p) => map.serialize_entry("paint", p)?,
                 LayerPaint::Raster(p) => map.serialize_entry("paint", p)?,
+                LayerPaint::Hillshade(p) => map.serialize_entry("paint", p)?,
+                LayerPaint::ColorRelief(p) => map.serialize_entry("paint", p)?,
                 LayerPaint::Symbol(p) => map.serialize_entry("paint", p)?,
+                LayerPaint::Circle(p) => map.serialize_entry("paint", p)?,
             }
         }
         if let Some(ref source) = self.source {
@@ -492,6 +412,18 @@ impl<'de> serde::Deserialize<'de> for StyleLayer {
                 "raster" => serde_json::from_value(p.clone())
                     .map(LayerPaint::Raster)
                     .ok(),
+                "hillshade" => serde_json::from_value(p.clone())
+                    .map(LayerPaint::Hillshade)
+                    .map_err(|e| log::error!("hillshade paint failed {}: {:?}", def.id, e))
+                    .ok(),
+                "color-relief" => serde_json::from_value(p.clone())
+                    .map(LayerPaint::ColorRelief)
+                    .map_err(|e| log::error!("color-relief paint failed {}: {:?}", def.id, e))
+                    .ok(),
+                "circle" => serde_json::from_value(p.clone())
+                    .map(LayerPaint::Circle)
+                    .map_err(|e| log::error!("circle paint failed {}: {:?}", def.id, e))
+                    .ok(),
                 "symbol" => {
                     let mut paint: Option<SymbolPaint> = serde_json::from_value(p.clone())
                         .map_err(|e| log::error!("symbol paint failed {}: {:?}", def.id, e))
@@ -509,6 +441,14 @@ impl<'de> serde::Deserialize<'de> for StyleLayer {
                 }
                 _ => None,
             }
+        } else if def.type_ == "circle" {
+            // Every circle paint property has a specification default, so a layer without
+            // paint still draws.
+            Some(LayerPaint::Circle(CirclePaint::default()))
+        } else if def.type_ == "hillshade" {
+            Some(LayerPaint::Hillshade(HillshadePaint::default()))
+        } else if def.type_ == "color-relief" {
+            Some(LayerPaint::ColorRelief(ColorReliefPaint::default()))
         } else if def.type_ == "symbol" {
             // Symbol layers may have no paint but still have layout with text-field/text-size
             let text_field = def.layout.as_ref().and_then(parse_text_field_from_layout);
@@ -532,6 +472,12 @@ impl<'de> serde::Deserialize<'de> for StyleLayer {
             paint,
             source: def.source,
             source_layer: def.source_layer,
+            visibility: def
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.get("visibility"))
+                .and_then(|visibility| serde_json::from_value(visibility.clone()).ok())
+                .unwrap_or_default(),
         })
     }
 }
@@ -562,12 +508,66 @@ impl Default for StyleLayer {
             paint: None,
             source: None,
             source_layer: Some("does not exist".to_string()),
+            visibility: LayerVisibility::Visible,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::style::expression::{FeatureProperties, Value};
+
+    #[test]
+    fn zoom_range_is_min_inclusive_max_exclusive() {
+        let mut layer = super::StyleLayer {
+            index: 0,
+            id: "labels".to_string(),
+            type_: "symbol".to_string(),
+            filter: None,
+            maxzoom: Some(6),
+            minzoom: Some(2),
+            metadata: None,
+            paint: None,
+            source: None,
+            source_layer: None,
+            visibility: super::LayerVisibility::Visible,
+        };
+
+        assert!(!layer.is_visible_at(1.99));
+        assert!(layer.is_visible_at(2.0));
+        assert!(layer.is_visible_at(5.99));
+        assert!(!layer.is_visible_at(6.0));
+
+        layer.minzoom = None;
+        layer.maxzoom = None;
+        assert!(layer.is_visible_at(0.0));
+        assert!(layer.is_visible_at(24.0));
+    }
+
+    #[test]
+    fn a_layer_with_visibility_none_is_hidden_at_every_zoom() {
+        let hidden: super::StyleLayer = serde_json::from_value(serde_json::json!({
+            "id": "water", "type": "fill", "source": "s", "source-layer": "water",
+            "layout": {"visibility": "none"}
+        }))
+        .expect("layer parses");
+        assert!(hidden.is_hidden());
+        assert!(!hidden.is_visible_at(0.0) && !hidden.is_visible_at(12.0));
+
+        for layout in [
+            serde_json::json!({"visibility": "visible"}),
+            serde_json::json!({}),
+        ] {
+            let visible: super::StyleLayer = serde_json::from_value(serde_json::json!({
+                "id": "water", "type": "fill", "source": "s", "source-layer": "water",
+                "layout": layout
+            }))
+            .expect("layer parses");
+            assert!(!visible.is_hidden());
+            assert!(visible.is_visible_at(0.0));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -582,12 +582,41 @@ mod tests {
         ]
         "#;
         let expr: serde_json::Value = serde_json::from_str(json).unwrap();
-        let prop: StyleProperty<csscolorparser::Color> = StyleProperty::Expression(expr);
+        let prop: StyleProperty<csscolorparser::Color> = StyleProperty::parse(&expr);
 
         // Feature that does NOT have the property → should return the JSON fallback color
-        let empty_props = HashMap::new();
-        let color = prop.evaluate(&empty_props).unwrap();
+        let empty_props = FeatureProperties::new();
+        let color = prop.evaluate_for(&empty_props, 0.0).unwrap();
         assert_eq!(color.to_rgba8(), [9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn fill_and_line_layers_carry_their_opacity_property() {
+        let fill: StyleLayer = serde_json::from_value(serde_json::json!({
+            "id": "water", "type": "fill", "source": "s",
+            "paint": {"fill-color": "#0000ff", "fill-opacity": 0.3}
+        }))
+        .expect("layer parses");
+        let line: StyleLayer = serde_json::from_value(serde_json::json!({
+            "id": "road", "type": "line", "source": "s",
+            "paint": {"line-opacity": {"stops": [[0, 0.5], [1, 0.6]]}}
+        }))
+        .expect("layer parses");
+        let plain: StyleLayer = serde_json::from_value(serde_json::json!({
+            "id": "land", "type": "fill", "source": "s", "paint": {"fill-color": "#00ff00"}
+        }))
+        .expect("layer parses");
+
+        let opacity = |layer: &StyleLayer| layer.paint.as_ref().and_then(LayerPaint::opacity);
+        assert!(matches!(opacity(&fill), Some(StyleProperty::Constant(value)) if value == 0.3));
+        assert!(
+            opacity(&line)
+                .expect("line opacity")
+                .evaluate_at_zoom(0.5)
+                .is_some_and(|value| (value - 0.55).abs() < 1e-6),
+            "zoom functions evaluate at the zoom"
+        );
+        assert!(opacity(&plain).is_none());
     }
 
     #[test]
@@ -602,12 +631,12 @@ mod tests {
         ]
         "#;
         let expr: serde_json::Value = serde_json::from_str(json).unwrap();
-        let prop: StyleProperty<csscolorparser::Color> = StyleProperty::Expression(expr);
+        let prop: StyleProperty<csscolorparser::Color> = StyleProperty::parse(&expr);
 
-        let mut feature_properties = HashMap::new();
-        feature_properties.insert("ADM0_A3".to_string(), "ARM".to_string());
+        let mut feature_properties = FeatureProperties::new();
+        feature_properties.insert("ADM0_A3".to_string(), Value::from("ARM"));
 
-        let color = prop.evaluate(&feature_properties).unwrap();
+        let color = prop.evaluate_for(&feature_properties, 0.0).unwrap();
         assert_eq!(color.to_rgba8(), [1, 2, 3, 255]);
     }
 
@@ -630,10 +659,23 @@ mod tests {
         assert_eq!(layer.type_, "symbol");
         match &layer.paint {
             Some(LayerPaint::Symbol(sp)) => {
-                assert_eq!(sp.text_field.as_deref(), Some("NAME"));
+                assert_eq!(text_of(sp, 3.0).as_deref(), Some("Berlin"));
             }
             other => panic!("expected Symbol paint, got {:?}", other),
         }
+    }
+
+    /// The text a symbol paint produces for a feature named `Berlin` and abbreviated `BER`.
+    fn text_of(paint: &SymbolPaint, zoom: f64) -> Option<String> {
+        let properties = crate::style::expression::FeatureProperties::from([
+            ("NAME".to_string(), Value::String("Berlin".to_string())),
+            ("ABBREV".to_string(), Value::String("BER".to_string())),
+        ]);
+        paint
+            .text_field
+            .as_ref()?
+            .evaluate_for(&properties, zoom)
+            .map(|text| text.0)
     }
 
     #[test]
@@ -651,8 +693,8 @@ mod tests {
         let layer: StyleLayer = serde_json::from_str(json).unwrap();
         match &layer.paint {
             Some(LayerPaint::Symbol(sp)) => {
-                // Should pick the last stop (highest zoom) → NAME
-                assert_eq!(sp.text_field.as_deref(), Some("NAME"));
+                assert_eq!(text_of(sp, 3.0).as_deref(), Some("BER"));
+                assert_eq!(text_of(sp, 5.0).as_deref(), Some("Berlin"));
             }
             other => panic!("expected Symbol paint, got {:?}", other),
         }
@@ -675,5 +717,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parses_fill_and_line_translation_properties() {
+        let style: crate::style::Style = serde_json::from_str(
+            r#"{
+                "version": 8,
+                "sources": {},
+                "layers": [
+                    {
+                        "id": "fill",
+                        "type": "fill",
+                        "paint": {
+                            "fill-color": "red",
+                            "fill-translate": [10, 50],
+                            "fill-translate-anchor": "viewport"
+                        }
+                    },
+                    {
+                        "id": "line",
+                        "type": "line",
+                        "paint": {
+                            "line-color": "blue",
+                            "line-translate": [2, 3]
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let Some(LayerPaint::Fill(fill)) = style.layers[0].paint.as_ref() else {
+            panic!("first layer should be a fill");
+        };
+        assert_eq!(fill.fill_translate, Some([10.0, 50.0]));
+        assert_eq!(fill.fill_translate_anchor, TranslateAnchor::Viewport);
+
+        let Some(LayerPaint::Line(line)) = style.layers[1].paint.as_ref() else {
+            panic!("second layer should be a line");
+        };
+        assert_eq!(line.line_translate, Some([2.0, 3.0]));
+        assert_eq!(line.line_translate_anchor, TranslateAnchor::Map);
     }
 }

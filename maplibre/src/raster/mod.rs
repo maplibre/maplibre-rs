@@ -5,6 +5,7 @@ use image::RgbaImage;
 use crate::{
     coords::WorldTileCoords,
     environment::Environment,
+    io::tile_sources::TileKind,
     kernel::Kernel,
     plugin::Plugin,
     raster::{
@@ -12,7 +13,11 @@ use crate::{
         request_system::RequestSystem, resource::RasterResources, resource_system::resource_system,
         upload_system::upload_system,
     },
-    render::{eventually::Eventually, tile_view_pattern::ViewTileSources, RenderStageLabel},
+    render::{
+        eventually::Eventually,
+        tile_view_pattern::{HasTile, ViewTileSources},
+        RenderStageLabel,
+    },
     schedule::Schedule,
     tcs::{system::SystemContainer, tiles::TileComponent, world::World},
 };
@@ -20,9 +25,9 @@ use crate::{
 mod populate_world_system;
 mod process_raster;
 mod queue_system;
-mod render_commands;
+pub mod render_commands;
 mod request_system;
-mod resource;
+pub mod resource;
 mod resource_system;
 mod transferables;
 mod upload_system;
@@ -56,7 +61,7 @@ impl<E: Environment, T: RasterTransferables> Plugin<E> for RasterPlugin<T> {
         world
             .resources
             .get_or_init_mut::<ViewTileSources>()
-            .add_resource_query::<&Eventually<RasterResources>>();
+            .add::<RasterTilesDone>(TileKind::Raster);
 
         schedule.add_system_to_stage(
             RenderStageLabel::Extract,
@@ -88,9 +93,35 @@ pub enum RasterLayerData {
     Missing(MissingRasterLayerData),
 }
 
+impl RasterLayersDataComponent {
+    /// Whether any source delivered an image for the tile.
+    pub fn has_image(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(layer, RasterLayerData::Available(_)))
+    }
+
+    /// Whether every source answered that it has no tile here.
+    pub fn is_missing(&self) -> bool {
+        !self.layers.is_empty() && !self.has_image()
+    }
+}
+
 #[derive(Default)]
 pub struct RasterLayersDataComponent {
     pub layers: Vec<RasterLayerData>,
 }
 
 impl TileComponent for RasterLayersDataComponent {}
+
+#[derive(Default)]
+struct RasterTilesDone;
+
+impl HasTile for RasterTilesDone {
+    fn has_tile(&self, coords: WorldTileCoords, world: &World) -> bool {
+        world
+            .tiles
+            .query::<&RasterLayersDataComponent>(coords)
+            .is_some_and(RasterLayersDataComponent::has_image)
+    }
+}

@@ -33,7 +33,7 @@ use crate::{
         settings::{RendererSettings, WgpuSettings},
         systems::{
             cleanup_system::cleanup_system, resource_system::ResourceSystem,
-            sort_phase_system::sort_phase_system,
+            retention_system::retention_system, sort_phase_system::sort_phase_system,
             tile_view_pattern_system::tile_view_pattern_system,
         },
     },
@@ -60,9 +60,12 @@ pub mod builder;
 pub mod camera;
 pub mod error;
 pub mod eventually;
+pub mod frame_input;
+pub mod projection;
 pub mod render_commands;
 pub mod render_phase;
 pub mod settings;
+pub mod tile_mesh;
 pub mod tile_view_pattern;
 pub mod view_state;
 
@@ -193,6 +196,7 @@ impl Renderer {
         )
         .await?;
 
+        let settings = settings.with_float_depth_if_supported(device.features());
         let surface = Surface::from_surface(surface, &adapter, window, &settings);
 
         match surface.head() {
@@ -238,6 +242,7 @@ impl Renderer {
         )
         .await?;
 
+        let settings = settings.with_float_depth_if_supported(device.features());
         let surface = Surface::from_image(&device, window, &settings);
 
         Ok(Self {
@@ -539,7 +544,7 @@ pub mod main_graph {
 }
 
 /// Labels for the "draw" graph
-mod draw_graph {
+pub mod draw_graph {
     pub const NAME: &str = "draw";
     // Labels for input nodes
     pub mod input {}
@@ -610,11 +615,18 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
         resources.init::<RenderPhase<TranslucentItem>>();
         // tile_view_pattern:
         resources.insert(Eventually::<WgpuTileViewPattern>::Uninitialized);
+        resources.insert(Eventually::<projection::ProjectionGpuResources>::Uninitialized);
+        resources.init::<tile_mesh::GlobeTileMeshCache>();
         resources.init::<ViewTileSources>();
         // masks
         resources.insert(Eventually::<MaskPipeline>::Uninitialized);
 
-        schedule.add_stage(RenderStageLabel::Extract, SystemStage::default());
+        // The frame input comes first: the request systems the plugins add to Extract must
+        // already see the frame's view.
+        schedule.add_stage(
+            RenderStageLabel::Extract,
+            SystemStage::default().with_system(frame_input::frame_input_system),
+        );
         schedule.add_stage(
             RenderStageLabel::Prepare,
             SystemStage::default().with_system(SystemContainer::new(ResourceSystem)),
@@ -635,7 +647,9 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
         );
         schedule.add_stage(
             RenderStageLabel::Cleanup,
-            SystemStage::default().with_system(cleanup_system),
+            SystemStage::default()
+                .with_system(cleanup_system)
+                .with_system(retention_system),
         );
     }
 }

@@ -16,6 +16,8 @@ pub struct RasterResources {
     msaa: Msaa,
     pipeline: wgpu::RenderPipeline,
     bound_textures: HashMap<WorldTileCoords, wgpu::BindGroup>,
+    /// Advances whenever a texture is bound, so cached renders of raster tiles can refresh.
+    revision: u64,
 }
 
 impl RasterResources {
@@ -34,7 +36,13 @@ impl RasterResources {
             msaa,
             pipeline,
             bound_textures: Default::default(),
+            revision: 0,
         }
+    }
+
+    /// Number of texture bindings so far; changes whenever a raster tile becomes drawable.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn create_texture(
@@ -53,6 +61,12 @@ impl RasterResources {
         self.bound_textures.get(coords)
     }
 
+    /// Releases the texture of a tile that left the store. The revision stays put: no drape
+    /// in view drew from it, so nothing needs redrawing.
+    pub fn remove_texture(&mut self, coords: WorldTileCoords) {
+        self.bound_textures.remove(&coords);
+    }
+
     /// Creates a bind group for each fetched raster tile and store it inside a hashmap.
     pub fn bind_texture(
         &mut self,
@@ -60,10 +74,11 @@ impl RasterResources {
         coords: &WorldTileCoords,
         texture: Texture,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         self.bound_textures.insert(
             *coords,
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                layout: &self.pipeline.get_bind_group_layout(0),
+                layout: &self.pipeline.get_bind_group_layout(1),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,

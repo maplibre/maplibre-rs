@@ -1,7 +1,15 @@
 #![allow(clippy::identity_op)]
 
+mod background;
+mod circle;
+
+pub use background::{
+    AtmosphereLayerMetadata, AtmosphereShader, BackgroundLayerMetadata, BackgroundShader,
+    GlobeBackgroundShader, SkyLayerMetadata, SkyShader,
+};
 use bytemuck_derive::{Pod, Zeroable};
 use cgmath::SquareMatrix;
+pub use circle::CircleShader;
 
 use crate::{
     coords::WorldCoords,
@@ -33,52 +41,81 @@ pub struct TileMaskShader {
 
 impl Shader for TileMaskShader {
     fn describe_vertex(&self) -> VertexState {
+        let metadata = VertexBufferLayout {
+            array_stride: std::mem::size_of::<ShaderTileMetadata>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: vec![
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 4,
+                },
+                wgpu::VertexAttribute {
+                    offset: wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 5,
+                },
+                wgpu::VertexAttribute {
+                    offset: 2 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 6,
+                },
+                wgpu::VertexAttribute {
+                    offset: 3 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 7,
+                },
+                wgpu::VertexAttribute {
+                    offset: 4 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32,
+                    shader_location: 9,
+                },
+                wgpu::VertexAttribute {
+                    offset: 4 * wgpu::VertexFormat::Float32x4.size()
+                        + 3 * wgpu::VertexFormat::Float32.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 2,
+                },
+            ],
+        };
+        let buffers = if self.debug_lines {
+            vec![metadata]
+        } else {
+            vec![
+                VertexBufferLayout {
+                    array_stride: std::mem::size_of::<
+                        crate::projection::globe::tile_mesh::TileMeshVertex,
+                    >() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: vec![wgpu::VertexAttribute {
+                        offset: 0,
+                        format: wgpu::VertexFormat::Sint16x2,
+                        shader_location: 0,
+                    }],
+                },
+                metadata,
+            ]
+        };
         VertexState {
             source: if self.debug_lines {
-                include_str!("tile_debug.vertex.wgsl")
+                concat!(
+                    include_str!("projection.vertex.wgsl"),
+                    include_str!("tile_debug.vertex.wgsl")
+                )
             } else {
-                include_str!("tile_mask.vertex.wgsl")
+                concat!(
+                    include_str!("projection.vertex.wgsl"),
+                    include_str!("tile_mask.vertex.wgsl")
+                )
             },
             entry_point: "main",
-            buffers: vec![VertexBufferLayout {
-                array_stride: std::mem::size_of::<ShaderTileMetadata>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: vec![
-                    // translate
-                    wgpu::VertexAttribute {
-                        offset: 0,
-                        format: wgpu::VertexFormat::Float32x4,
-                        shader_location: 4,
-                    },
-                    wgpu::VertexAttribute {
-                        offset: 1 * wgpu::VertexFormat::Float32x4.size(),
-                        format: wgpu::VertexFormat::Float32x4,
-                        shader_location: 5,
-                    },
-                    wgpu::VertexAttribute {
-                        offset: 2 * wgpu::VertexFormat::Float32x4.size(),
-                        format: wgpu::VertexFormat::Float32x4,
-                        shader_location: 6,
-                    },
-                    wgpu::VertexAttribute {
-                        offset: 3 * wgpu::VertexFormat::Float32x4.size(),
-                        format: wgpu::VertexFormat::Float32x4,
-                        shader_location: 7,
-                    },
-                    // zoom factor
-                    wgpu::VertexAttribute {
-                        offset: 4 * wgpu::VertexFormat::Float32x4.size(),
-                        format: wgpu::VertexFormat::Float32,
-                        shader_location: 9,
-                    },
-                ],
-            }],
+            buffers,
         }
     }
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("basic.fragment.wgsl"),
+            source: include_str!("tile_mask.fragment.wgsl"),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,
@@ -100,7 +137,10 @@ pub struct FillShader {
 impl Shader for FillShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
-            source: include_str!("fill.vertex.wgsl"),
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("fill.vertex.wgsl")
+            ),
             entry_point: "main",
             buffers: vec![
                 // vertex data
@@ -154,6 +194,13 @@ impl Shader for FillShader {
                             format: wgpu::VertexFormat::Float32,
                             shader_location: 9,
                         },
+                        // tile_mercator_coords
+                        wgpu::VertexAttribute {
+                            offset: 4 * wgpu::VertexFormat::Float32x4.size()
+                                + 3 * wgpu::VertexFormat::Float32.size(),
+                            format: wgpu::VertexFormat::Float32x4,
+                            shader_location: 2,
+                        },
                     ],
                 },
                 // layer metadata
@@ -166,6 +213,11 @@ impl Shader for FillShader {
                             offset: 0,
                             format: wgpu::VertexFormat::Float32,
                             shader_location: 10,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 2 * wgpu::VertexFormat::Float32.size(),
+                            format: wgpu::VertexFormat::Float32x2,
+                            shader_location: 15,
                         },
                     ],
                 },
@@ -206,7 +258,10 @@ pub struct LineShader {
 impl Shader for LineShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
-            source: include_str!("line.vertex.wgsl"),
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("line.vertex.wgsl")
+            ),
             entry_point: "main",
             buffers: vec![
                 // vertex data
@@ -274,6 +329,20 @@ impl Shader for LineShader {
                             format: wgpu::VertexFormat::Float32,
                             shader_location: 12,
                         },
+                        // tile_mercator_coords
+                        wgpu::VertexAttribute {
+                            offset: 4 * wgpu::VertexFormat::Float32x4.size()
+                                + 3 * wgpu::VertexFormat::Float32.size(),
+                            format: wgpu::VertexFormat::Float32x4,
+                            shader_location: 2,
+                        },
+                        // clip_antimeridian
+                        wgpu::VertexAttribute {
+                            offset: 5 * wgpu::VertexFormat::Float32x4.size()
+                                + 3 * wgpu::VertexFormat::Float32.size(),
+                            format: wgpu::VertexFormat::Uint32,
+                            shader_location: 14,
+                        },
                     ],
                 },
                 // layer metadata
@@ -292,6 +361,11 @@ impl Shader for LineShader {
                             offset: wgpu::VertexFormat::Float32.size(),
                             format: wgpu::VertexFormat::Float32,
                             shader_location: 13,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 2 * wgpu::VertexFormat::Float32.size(),
+                            format: wgpu::VertexFormat::Float32x2,
+                            shader_location: 15,
                         },
                     ],
                 },
@@ -411,6 +485,27 @@ pub struct SDFShaderFeatureMetadata {
 pub struct ShaderLayerMetadata {
     pub z_index: f32,
     pub line_width: f32,
+    pub translate: Vec2f32,
+    /// Circle stroke colour as straight RGBA; other layers leave it black.
+    pub stroke_color: Vec4f32,
+    /// Circle opacity, stroke opacity and blur ratio; the last slot is padding.
+    pub circle_params: Vec4f32,
+    /// Circle pitch-scale (x) and pitch-alignment (y), 1.0 for `map`; the rest is padding.
+    pub circle_flags: Vec4f32,
+}
+
+impl ShaderLayerMetadata {
+    /// Metadata for a layer without circle paint.
+    pub fn new(z_index: f32, line_width: f32, translate: Vec2f32) -> Self {
+        Self {
+            z_index,
+            line_width,
+            translate,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            circle_params: [1.0, 1.0, 0.0, 0.0],
+            circle_flags: [0.0; 4],
+        }
+    }
 }
 
 #[repr(C)]
@@ -420,6 +515,8 @@ pub struct ShaderTileMetadata {
     pub zoom_factor: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub tile_mercator_coords: Vec4f32,
+    pub clip_antimeridian: u32,
 }
 
 impl ShaderTileMetadata {
@@ -429,6 +526,8 @@ impl ShaderTileMetadata {
             zoom_factor,
             viewport_width: 512.0,
             viewport_height: 512.0,
+            tile_mercator_coords: [0.0, 0.0, 1.0 / 4096.0, 1.0 / 4096.0],
+            clip_antimeridian: 0,
         }
     }
 }
@@ -455,6 +554,78 @@ impl Default for ShaderTextureVertex {
     }
 }
 
+/// The vertex buffers every tile-quad texture draw binds: the subdivided tile mesh, the
+/// tile metadata and the layer metadata.
+pub fn tile_texture_vertex_buffers() -> Vec<VertexBufferLayout> {
+    vec![
+        // subdivided tile mesh
+        VertexBufferLayout {
+            array_stride: std::mem::size_of::<crate::projection::globe::tile_mesh::TileMeshVertex>()
+                as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: vec![wgpu::VertexAttribute {
+                offset: 0,
+                format: wgpu::VertexFormat::Sint16x2,
+                shader_location: 0,
+            }],
+        },
+        // tile metadata
+        VertexBufferLayout {
+            array_stride: std::mem::size_of::<ShaderTileMetadata>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: vec![
+                // translate
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 1 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 5,
+                },
+                wgpu::VertexAttribute {
+                    offset: 2 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 6,
+                },
+                wgpu::VertexAttribute {
+                    offset: 3 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 7,
+                },
+                // zoom_factor
+                wgpu::VertexAttribute {
+                    offset: 4 * wgpu::VertexFormat::Float32x4.size(),
+                    format: wgpu::VertexFormat::Float32,
+                    shader_location: 9,
+                },
+                // tile_mercator_coords
+                wgpu::VertexAttribute {
+                    offset: 4 * wgpu::VertexFormat::Float32x4.size()
+                        + 3 * wgpu::VertexFormat::Float32.size(),
+                    format: wgpu::VertexFormat::Float32x4,
+                    shader_location: 2,
+                },
+            ],
+        },
+        // layer metadata
+        VertexBufferLayout {
+            array_stride: std::mem::size_of::<ShaderLayerMetadata>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: vec![
+                // z_index
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32,
+                    shader_location: 10,
+                },
+            ],
+        },
+    ]
+}
+
 pub struct RasterShader {
     pub format: wgpu::TextureFormat,
 }
@@ -462,57 +633,12 @@ pub struct RasterShader {
 impl Shader for RasterShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
-            source: include_str!("raster.vertex.wgsl"),
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("raster.vertex.wgsl")
+            ),
             entry_point: "main",
-            buffers: vec![
-                // tile metadata
-                VertexBufferLayout {
-                    array_stride: std::mem::size_of::<ShaderTileMetadata>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: vec![
-                        // translate
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            format: wgpu::VertexFormat::Float32x4,
-                            shader_location: 4,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 1 * wgpu::VertexFormat::Float32x4.size(),
-                            format: wgpu::VertexFormat::Float32x4,
-                            shader_location: 5,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 2 * wgpu::VertexFormat::Float32x4.size(),
-                            format: wgpu::VertexFormat::Float32x4,
-                            shader_location: 6,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 3 * wgpu::VertexFormat::Float32x4.size(),
-                            format: wgpu::VertexFormat::Float32x4,
-                            shader_location: 7,
-                        },
-                        // zoom_factor
-                        wgpu::VertexAttribute {
-                            offset: 4 * wgpu::VertexFormat::Float32x4.size(),
-                            format: wgpu::VertexFormat::Float32,
-                            shader_location: 9,
-                        },
-                    ],
-                },
-                // layer metadata
-                VertexBufferLayout {
-                    array_stride: std::mem::size_of::<ShaderLayerMetadata>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: vec![
-                        // z_index
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            format: wgpu::VertexFormat::Float32,
-                            shader_location: 10,
-                        },
-                    ],
-                },
-            ],
+            buffers: tile_texture_vertex_buffers(),
         }
     }
 
@@ -526,6 +652,51 @@ impl Shader for RasterShader {
                     color: wgpu::BlendComponent::REPLACE,
                     alpha: wgpu::BlendComponent::REPLACE,
                 }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }
+    }
+}
+
+/// Which DEM-shaded layer a [`DemShader`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemShading {
+    /// Slopes shaded with the layer's lights.
+    Hillshade,
+    /// Elevation mapped through a colour ramp.
+    ColorRelief,
+}
+
+/// Shader of the DEM-shaded layers, drawn on the raster tile quad with premultiplied blending.
+pub struct DemShader {
+    /// Render target format.
+    pub format: wgpu::TextureFormat,
+    /// Which shading the fragment stage applies.
+    pub shading: DemShading,
+}
+
+impl Shader for DemShader {
+    fn describe_vertex(&self) -> VertexState {
+        VertexState {
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("dem.vertex.wgsl")
+            ),
+            entry_point: "main",
+            buffers: tile_texture_vertex_buffers(),
+        }
+    }
+
+    fn describe_fragment(&self) -> FragmentState {
+        FragmentState {
+            source: match self.shading {
+                DemShading::Hillshade => include_str!("hillshade.fragment.wgsl"),
+                DemShading::ColorRelief => include_str!("color_relief.fragment.wgsl"),
+            },
+            entry_point: "main",
+            targets: vec![Some(wgpu::ColorTargetState {
+                format: self.format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }
@@ -592,7 +763,10 @@ pub struct SymbolShader {
 impl Shader for SymbolShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
-            source: include_str!("sdf_new.vertex.wgsl"),
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("sdf_new.vertex.wgsl")
+            ),
             entry_point: "main",
             buffers: vec![
                 // vertex data
@@ -653,6 +827,13 @@ impl Shader for SymbolShader {
                             format: wgpu::VertexFormat::Float32,
                             shader_location: 9,
                         },
+                        // tile_mercator_coords
+                        wgpu::VertexAttribute {
+                            offset: 4 * wgpu::VertexFormat::Float32x4.size()
+                                + 3 * wgpu::VertexFormat::Float32.size(),
+                            format: wgpu::VertexFormat::Float32x4,
+                            shader_location: 3,
+                        },
                     ],
                 },
                 // layer metadata
@@ -675,18 +856,15 @@ impl Shader for SymbolShader {
                     ],
                 },
                 // features
-                //VertexBufferLayout {
-                //    array_stride: std::mem::size_of::<SDFShaderFeatureMetadata>() as u64,
-                //    step_mode: wgpu::VertexStepMode::Vertex,
-                //    attributes: vec![
-                //        // opacity
-                //        wgpu::VertexAttribute {
-                //            offset: 0,
-                //            format: wgpu::VertexFormat::Float32,
-                //            shader_location: 12,
-                //        },
-                //    ],
-                //},
+                VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SDFShaderFeatureMetadata>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: vec![wgpu::VertexAttribute {
+                        offset: 0,
+                        format: wgpu::VertexFormat::Float32,
+                        shader_location: 12,
+                    }],
+                },
             ],
         }
     }
@@ -715,34 +893,31 @@ impl Shader for SymbolShader {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct BackgroundLayerMetadata {
-    pub color: [f32; 4],
-    pub z_index: f32,
-}
-
-pub struct BackgroundShader {
+/// Terrain mesh shader: elevation from a DEM texture, color from a drape texture.
+pub struct TerrainShader {
     pub format: wgpu::TextureFormat,
 }
 
-impl Shader for BackgroundShader {
+impl Shader for TerrainShader {
     fn describe_vertex(&self) -> VertexState {
         VertexState {
-            source: include_str!("background.vertex.wgsl"),
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("terrain.vertex.wgsl")
+            ),
             entry_point: "main",
             buffers: vec![VertexBufferLayout {
-                array_stride: std::mem::size_of::<BackgroundLayerMetadata>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
+                array_stride: std::mem::size_of::<crate::terrain::mesh::TerrainVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: vec![
                     wgpu::VertexAttribute {
                         offset: 0,
-                        format: wgpu::VertexFormat::Float32x4,
+                        format: wgpu::VertexFormat::Sint16x2,
                         shader_location: 0,
                     },
                     wgpu::VertexAttribute {
-                        offset: 16,
-                        format: wgpu::VertexFormat::Float32,
+                        offset: wgpu::VertexFormat::Sint16x2.size(),
+                        format: wgpu::VertexFormat::Uint16x2,
                         shader_location: 1,
                     },
                 ],
@@ -752,11 +927,11 @@ impl Shader for BackgroundShader {
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("basic.fragment.wgsl"),
+            source: include_str!("terrain.fragment.wgsl"),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,
-                blend: None,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }

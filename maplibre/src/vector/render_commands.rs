@@ -3,28 +3,38 @@
 use crate::{
     render::{
         eventually::{Eventually, Eventually::Initialized},
+        projection::ProjectionGpuResources,
         render_phase::{LayerItem, PhaseItem, RenderCommand, RenderCommandResult},
         resource::TrackedRenderPass,
         tile_view_pattern::WgpuTileViewPattern,
         INDEX_FORMAT,
     },
     tcs::world::World,
-    vector::{LinePipeline, VectorBufferPool, VectorPipeline},
+    vector::{CirclePipeline, LinePipeline, VectorBufferPool, VectorPipeline},
 };
 
 pub struct SetVectorTilePipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetVectorTilePipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
+        item: &P,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(Initialized(pipeline)) = world.resources.get::<Eventually<VectorPipeline>>()
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<VectorPipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
         else {
             return RenderCommandResult::Failure;
         };
 
         pass.set_render_pipeline(pipeline);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
         RenderCommandResult::Success
     }
 }
@@ -81,9 +91,9 @@ impl RenderCommand<LayerItem> for DrawVectorTile {
             0,
             buffer_pool.vertices().slice(entry.vertices_buffer_range()),
         );
-        let tile_view_pattern_buffer = source_shape
-            .buffer_range()
-            .expect("tile_view_pattern needs to be uploaded first"); // FIXME tcs
+        let Some(tile_view_pattern_buffer) = source_shape.buffer_range() else {
+            return RenderCommandResult::Failure;
+        };
         pass.set_vertex_buffer(
             1,
             tile_view_pattern.buffer().slice(tile_view_pattern_buffer),
@@ -110,17 +120,54 @@ pub struct SetLineTilePipeline;
 impl<P: PhaseItem> RenderCommand<P> for SetLineTilePipeline {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
+        item: &P,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(Initialized(pipeline)) = world.resources.get::<Eventually<LinePipeline>>() else {
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<LinePipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
+        else {
             return RenderCommandResult::Failure;
         };
 
         pass.set_render_pipeline(pipeline);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
+        RenderCommandResult::Success
+    }
+}
+
+pub struct SetCircleTilePipeline;
+impl<P: PhaseItem> RenderCommand<P> for SetCircleTilePipeline {
+    fn render<'w>(
+        world: &'w World,
+        item: &P,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some((Initialized(pipeline), Initialized(projection_resources))) =
+            world.resources.query::<(
+                &Eventually<CirclePipeline>,
+                &Eventually<ProjectionGpuResources>,
+            )>()
+        else {
+            return RenderCommandResult::Failure;
+        };
+
+        pass.set_render_pipeline(pipeline);
+        pass.set_bind_group(
+            0,
+            projection_resources.bind_group_for(item.projection_binding()),
+            &[],
+        );
         RenderCommandResult::Success
     }
 }
 
 pub type DrawVectorTiles = (SetVectorTilePipeline, DrawVectorTile);
 pub type DrawLineTiles = (SetLineTilePipeline, DrawVectorTile);
+pub type DrawCircleTiles = (SetCircleTilePipeline, DrawVectorTile);

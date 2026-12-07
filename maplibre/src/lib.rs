@@ -33,6 +33,7 @@ pub mod coords;
 pub mod headless;
 pub mod io;
 pub mod platform;
+pub mod projection;
 // TODO: Exposed because of camera
 pub mod render;
 pub mod style;
@@ -57,8 +58,10 @@ pub mod tcs;
 // Plugins
 pub mod debug;
 pub mod geojson;
+pub mod hillshade;
 pub mod raster;
 pub mod vector;
 
 mod legacy;
 pub mod sdf;
+pub mod terrain;

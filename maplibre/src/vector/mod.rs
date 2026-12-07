@@ -9,6 +9,7 @@ pub use transferables::{
 use crate::{
     coords::WorldTileCoords,
     environment::Environment,
+    io::tile_sources::TileKind,
     kernel::Kernel,
     plugin::Plugin,
     render::{
@@ -34,7 +35,7 @@ use crate::{
 mod populate_world_system;
 mod process_vector;
 mod queue_system;
-mod render_commands;
+pub mod render_commands;
 mod request_system;
 pub(crate) mod resource;
 mod resource_system;
@@ -55,6 +56,15 @@ impl Deref for VectorPipeline {
 
 struct LinePipeline(wgpu::RenderPipeline);
 impl Deref for LinePipeline {
+    type Target = wgpu::RenderPipeline;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+struct CirclePipeline(wgpu::RenderPipeline);
+impl Deref for CirclePipeline {
     type Target = wgpu::RenderPipeline;
 
     fn deref(&self) -> &Self::Target {
@@ -107,11 +117,11 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for VectorPlugin<T> {
         resources.insert(Eventually::<VectorBufferPool>::Uninitialized);
         resources.insert(Eventually::<VectorPipeline>::Uninitialized);
         resources.insert(Eventually::<LinePipeline>::Uninitialized);
+        resources.insert(Eventually::<CirclePipeline>::Uninitialized);
 
         resources
             .get_or_init_mut::<ViewTileSources>()
-            .add_resource_query::<&Eventually<VectorBufferPool>>()
-            .add::<VectorTilesDone>();
+            .add::<VectorTilesDone>(TileKind::Vector);
 
         schedule.add_system_to_stage(
             RenderStageLabel::Extract,

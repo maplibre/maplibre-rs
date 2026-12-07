@@ -4,10 +4,11 @@ use std::{borrow::Cow, collections::HashSet, marker::PhantomData, rc::Rc};
 
 use crate::{
     context::MapContext,
+    coords::WorldTileCoords,
     environment::{Environment, OffscreenKernel},
     io::{
         apc::{AsyncProcedureCall, AsyncProcedureFuture, Context, Input, ProcedureError},
-        source_type::{RasterSource, SourceType},
+        tile_sources::{missing_tile_fallback, source_layer_groups, source_min_zoom, TileKind},
     },
     kernel::Kernel,
     raster::{
@@ -15,8 +16,7 @@ use crate::{
         transferables::{LayerRasterMissing, RasterTransferables},
         RasterLayersDataComponent,
     },
-    render::{tile_view_pattern::DEFAULT_TILE_SIZE, view_state::ViewStatePadding},
-    style::layer::LayerPaint,
+    render::{projection::raster_source_regions, view_state::ViewStatePadding},
     tcs::system::{System, SystemResult},
 };
 
@@ -48,17 +48,34 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        let view_region = view_state.create_view_region(
-            view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-            ViewStatePadding::Loose,
-        );
-
         if view_state.did_camera_change() || view_state.did_zoom_change() {
-            if let Some(view_region) = &view_region {
-                // TODO: We also need to request tiles from layers above if we are over the maximum zoom level
-
-                for coords in view_region.iter() {
-                    if coords.build_quad_key().is_none() {
+            // Each raster source covers the view at its own tile size and rounding, as GL JS's
+            // per-source tile managers do; the tiles of every source are requested together.
+            let regions = raster_source_regions(style, view_state, world, ViewStatePadding::Loose)
+                .map_err(|error| {
+                    tracing::error!(%error, "unable to select raster request tiles");
+                    crate::tcs::system::SystemError::Setup
+                })?;
+            {
+                let mut requested = HashSet::new();
+                let minzoom = source_min_zoom(style, TileKind::Raster).unwrap_or(0);
+                // A tile the source answered 404 for is stood in for by its nearest ancestor,
+                // as GL JS retains and loads parents for it.
+                let wanted: Vec<WorldTileCoords> = regions
+                    .into_iter()
+                    .flat_map(|(_, tiles)| tiles)
+                    .flat_map(|coords| {
+                        let fallback = missing_tile_fallback(coords, minzoom, |coords| {
+                            world
+                                .tiles
+                                .query::<&RasterLayersDataComponent>(coords)
+                                .is_some_and(RasterLayersDataComponent::is_missing)
+                        });
+                        [Some(coords), fallback].into_iter().flatten()
+                    })
+                    .collect();
+                for coords in wanted {
+                    if !requested.insert(coords) {
                         continue;
                     }
 
@@ -77,8 +94,7 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
                         .expect("unable to spawn a raster tile")
                         .insert(RasterLayersDataComponent::default());
 
-                    tracing::event!(tracing::Level::ERROR, %coords, "tile request started: {coords}");
-                    log::info!("tile request started: {coords}");
+                    tracing::debug!(%coords, "tile request started");
 
                     self.kernel
                         .apc()
@@ -100,8 +116,6 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             }
         }
 
-        view_state.update_references();
-
         Ok(())
     }
 }
@@ -115,25 +129,11 @@ pub fn fetch_raster_apc<K: OffscreenKernel, T: RasterTransferables, C: Context +
             return Err(ProcedureError::IncompatibleInput);
         };
 
-        let raster_layers: HashSet<String> = style
-            .layers
-            .iter()
-            .filter_map(|layer| {
-                if matches!(layer.paint, Some(LayerPaint::Raster(_))) {
-                    layer.source_layer.clone()
-                } else {
-                    None
-                }
-            })
-            .collect();
-
         let client = kernel.source_client();
 
-        if !raster_layers.is_empty() {
+        for group in source_layer_groups(&style, TileKind::Raster) {
             let context = context.clone();
-            let source = SourceType::Raster(RasterSource::default());
-
-            match client.fetch(&coords, &source).await {
+            match client.fetch(&coords, &group.source).await {
                 Ok(data) => {
                     let data = data.into_boxed_slice();
 
@@ -142,8 +142,21 @@ pub fn fetch_raster_apc<K: OffscreenKernel, T: RasterTransferables, C: Context +
                     process_raster_tile(&data, RasterTileRequest { coords }, &mut process_context)
                         .map_err(|e| ProcedureError::Execution(Box::new(e)))?;
                 }
-                Err(e) => {
-                    log::error!("{e:?}");
+                Err(error) => {
+                    if error.is_not_found() {
+                        tracing::debug!(
+                            %coords,
+                            source = ?group.source_name,
+                            "no raster tile at the source; the layer is empty"
+                        );
+                    } else {
+                        tracing::error!(
+                            %coords,
+                            source = ?group.source_name,
+                            error = %error.describe(),
+                            "raster tile fetch failed"
+                        );
+                    }
 
                     context
                         .send_back(<T as RasterTransferables>::LayerRasterMissing::build_from(
