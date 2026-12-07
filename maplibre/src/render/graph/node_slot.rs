@@ -5,17 +5,14 @@ use crate::render::resource::TextureView;
 /// A value passed between render [`Nodes`](super::Node).
 /// Corresponds to the [`SlotType`] specified in the [`RenderGraph`](super::RenderGraph).
 ///
-/// Slots can have four different types of values:
-/// [`Buffer`], [`TextureView`], [`Sampler`] and [`Entity`].
-///
-/// These values do not contain the actual render data, but only the ids to retrieve them.
+/// Slots share GPU resources by reference so connected nodes use the same allocation.
 #[derive(Clone, Debug)]
 pub enum SlotValue {
-    /// A GPU-accessible [`Buffer`].
+    /// A GPU-accessible [`Buffer`](wgpu::Buffer).
     Buffer(Rc<wgpu::Buffer>),
     /// A [`TextureView`] describes a texture used in a pipeline.
     TextureView(Rc<TextureView>),
-    /// A texture [`Sampler`] defines how a pipeline will sample from a [`TextureView`].
+    /// A texture [`Sampler`](wgpu::Sampler) defines how a pipeline will sample from a [`TextureView`].
     Sampler(Rc<wgpu::Sampler>),
 }
 
@@ -54,11 +51,11 @@ impl From<wgpu::Sampler> for SlotValue {
 /// This should not be confused with [`SlotValue`], which actually contains the passed data.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum SlotType {
-    /// A GPU-accessible [`Buffer`].
+    /// A GPU-accessible [`Buffer`](wgpu::Buffer).
     Buffer,
     /// A [`TextureView`] describes a texture used in a pipeline.
     TextureView,
-    /// A texture [`Sampler`] defines how a pipeline will sample from a [`TextureView`].
+    /// A texture [`Sampler`](wgpu::Sampler) defines how a pipeline will sample from a [`TextureView`].
     Sampler,
 }
 
@@ -78,7 +75,9 @@ impl fmt::Display for SlotType {
 /// inside the [`RenderGraph`](super::RenderGraph).
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum SlotLabel {
+    /// Zero-based position within one node's input or output declarations.
     Index(usize),
+    /// Name resolved within one node's input or output declarations.
     Name(Cow<'static, str>),
 }
 
@@ -115,11 +114,14 @@ impl From<usize> for SlotLabel {
 /// The internal representation of a slot, which specifies its [`SlotType`] and name.
 #[derive(Clone, Debug)]
 pub struct SlotInfo {
+    /// Lookup name; uniqueness within a slot collection is the caller's responsibility.
     pub name: Cow<'static, str>,
+    /// GPU resource type required for this input or produced by this output.
     pub slot_type: SlotType,
 }
 
 impl SlotInfo {
+    /// Declares a named resource slot without allocating a GPU resource.
     pub fn new(name: impl Into<Cow<'static, str>>, slot_type: SlotType) -> Self {
         SlotInfo {
             name: name.into(),
@@ -170,11 +172,12 @@ impl SlotInfos {
         self.slots.get_mut(index)
     }
 
-    /// Retrieves the index (inside input or output slots) of the slot for the provided label.
+    /// Resolves a name or index to a declared slot position, returning `None` outside the collection.
+    /// If names are duplicated, the first matching declaration wins.
     pub fn get_slot_index(&self, label: impl Into<SlotLabel>) -> Option<usize> {
         let label = label.into();
         match label {
-            SlotLabel::Index(index) => Some(index),
+            SlotLabel::Index(index) => (index < self.slots.len()).then_some(index),
             SlotLabel::Name(ref name) => self
                 .slots
                 .iter()

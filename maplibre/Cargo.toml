@@ -25,7 +25,7 @@ raster = ["image"]
 geojson = []
 
 
-[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos", target_os = "linux", target_os = "android", target_os = "windows"))'.dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 env_logger.workspace = true
@@ -92,10 +92,9 @@ image = { workspace = true, optional = true }
 # Text/glyphs
 prost = "0.13.1"
 
-# Symbols
-bitflags = { workspace = true }
-widestring = "1.1.0"
-guillotiere = "0.6.2"
+[[test]]
+name = "headless_symbol_render"
+required-features = ["headless"]
 
 [build-dependencies]
 maplibre-build-tools = { path = "../maplibre-build-tools", version = "0.1.0" }

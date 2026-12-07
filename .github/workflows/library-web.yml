@@ -26,7 +26,7 @@ jobs:
     name: Build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
       - name: Setup
         uses: ./.github/actions/setup
         with:
@@ -42,7 +42,7 @@ jobs:
         # We want a specific, as Cargo uses a pinned version of wasm-bindgen as dependency of the web crate
         with:
           # Update version in flake.nix and Cargo.toml
-          name: wasm-bindgen-cli@0.2.126
+          name: wasm-bindgen-cli@0.2.129
       - name: Build lib
         shell: bash
         run: just web-lib build --release ${{ inputs.webgl && '--webgl' || '' }} ${{ inputs.multithreaded && '--multithreaded' || '' }}
@@ -55,7 +55,7 @@ jobs:
       - name: Test
         shell: bash
         run: just web-test "web-webgl"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ inputs.name }}
           path: web/demo/dist/
@@ -66,8 +66,8 @@ jobs:
     name: Deploy
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: ${{ inputs.name }}
           path: demo

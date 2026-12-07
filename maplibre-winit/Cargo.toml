@@ -30,6 +30,25 @@ winit.workspace = true
 cgmath.workspace = true
 instant.workspace = true
 log.workspace = true
+tracing.workspace = true
 thiserror.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 serde_json.workspace = true
+
+[features]
+window-lifecycle-test = []
+
+[dev-dependencies]
+image.workspace = true
+geozero.workspace = true
+wgpu.workspace = true
+
+[[test]]
+name = "lifecycle"
+harness = false
+required-features = ["window-lifecycle-test"]
+
+[[test]]
+name = "reset"
+harness = false
+required-features = ["window-lifecycle-test"]

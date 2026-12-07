@@ -5,7 +5,9 @@ use std::{borrow::Cow, mem};
 use crate::{
     context::MapContext,
     render::{
+        depth_copy::DepthCopyPipeline,
         eventually::Eventually,
+        projection::ProjectionGpuResources,
         resource::{BackingBufferDescriptor, RenderPipeline, Texture, TilePipeline},
         settings::Msaa,
         shaders,
@@ -38,10 +40,14 @@ impl System for ResourceSystem {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        let Some((tile_view_pattern, mask_pipeline)) = world.resources.query_mut::<(
-            &mut Eventually<WgpuTileViewPattern>,
-            &mut Eventually<MaskPipeline>,
-        )>() else {
+        let Some((tile_view_pattern, mask_pipeline, projection_resources, depth_copy)) =
+            world.resources.query_mut::<(
+                &mut Eventually<WgpuTileViewPattern>,
+                &mut Eventually<MaskPipeline>,
+                &mut Eventually<ProjectionGpuResources>,
+                &mut Eventually<DepthCopyPipeline>,
+            )>()
+        else {
             return Err(SystemError::Dependencies);
         };
 
@@ -51,10 +57,21 @@ impl System for ResourceSystem {
 
         surface.reconfigure(device);
 
-        state
-            .render_target
-            .initialize(|| surface.create_view(device));
+        let projection_resources =
+            projection_resources.initialize(|| ProjectionGpuResources::new(device));
 
+        if matches!(state.render_target, Eventually::Uninitialized) {
+            let view = surface
+                .create_view(device)
+                .map_err(crate::render::error::RenderError::from)?;
+            state.render_target = Eventually::Initialized(view);
+        }
+
+        let depth_msaa = if surface.is_multisampling_supported(settings.msaa) {
+            settings.msaa
+        } else {
+            Msaa { samples: 1 }
+        };
         state.depth_texture.reinitialize(
             || {
                 Texture::new(
@@ -63,16 +80,16 @@ impl System for ResourceSystem {
                     settings.depth_texture_format,
                     size.width(),
                     size.height(),
-                    if surface.is_multisampling_supported(settings.msaa) {
-                        settings.msaa
-                    } else {
-                        Msaa { samples: 1 }
-                    },
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    depth_msaa,
+                    // A host compositor reads the depth back through the depth copy pass.
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 )
             },
             &(size.width(), size.height()),
         );
+        if state.eye_depth_target.is_some() {
+            depth_copy.initialize(|| DepthCopyPipeline::new(device, depth_msaa.samples));
+        }
 
         state.multisampling_texture.reinitialize(
             || {
@@ -122,16 +139,17 @@ impl System for ResourceSystem {
                 *settings,
                 mask_shader.describe_vertex(),
                 mask_shader.describe_fragment(),
-                true,
-                true,
-                false,
-                false,
-                surface.is_multisampling_supported(settings.msaa),
-                false,
-                false,
+                crate::render::resource::TilePipelineOptions {
+                    depth_stencil_enabled: true,
+                    update_stencil: true,
+                    debug_stencil: false,
+                    wireframe: false,
+                    multisampling: surface.is_multisampling_supported(settings.msaa),
+                    textured: false,
+                },
             )
             .describe_render_pipeline()
-            .initialize(device);
+            .initialize_with_prefix_layouts(device, &[projection_resources.bind_group_layout()]);
             MaskPipeline(pipeline)
         });
 
