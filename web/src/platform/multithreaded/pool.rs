@@ -16,7 +16,7 @@ extern "C" {
     fn new_worker() -> JsValue;
 }
 
-pub type PinnedFuture = std::pin::Pin<Box<(dyn std::future::Future<Output = ()> + 'static)>>;
+pub type PinnedFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
 
 type NewWorker = Box<dyn Fn() -> Result<Worker, WebError>>;
 type Execute = Box<dyn (FnOnce() -> PinnedFuture) + Send>;
@@ -116,7 +116,7 @@ impl WorkerPool {
     /// message is sent to it.
     fn worker(&self) -> Result<Worker, WebError> {
         let workers = self.state.workers.borrow();
-        let result = workers.choose(&mut thread_rng());
+        let result = workers.choose(&mut rand::rng());
 
         if result.is_none() {
             self.spawn()?;

@@ -1,10 +1,13 @@
 //! Queues [PhaseItems](crate::render::render_phase::PhaseItem) for rendering.
 use crate::{
     context::MapContext,
+    io::tile_sources::TileKind,
     render::{
         eventually::{Eventually, Eventually::Initialized},
         render_commands::DrawMasks,
-        render_phase::{DrawState, LayerItem, RenderPhase, TileMaskItem},
+        render_phase::{
+            DrawState, LayerItem, ProjectionBinding, RenderPhase, SortedRun, TileMaskItem,
+        },
         tile_view_pattern::WgpuTileViewPattern,
     },
     tcs::{
@@ -12,12 +15,27 @@ use crate::{
         tiles::Tile,
     },
     vector::{
-        render_commands::{DrawLineTiles, DrawVectorTiles},
+        render_commands::{
+            DrawCircleTiles, DrawExtrusionClear, DrawExtrusionColor, DrawExtrusionDepth,
+            DrawExtrusionPatternColor, DrawExtrusionTranslucentBack, DrawExtrusionTranslucentFront,
+            DrawLineTiles, DrawPatternTiles, DrawVectorTiles,
+        },
         VectorBufferPool,
     },
 };
 
-pub fn queue_system(MapContext { world, .. }: &mut MapContext) -> SystemResult {
+pub fn queue_system(
+    MapContext {
+        style,
+        view_state,
+        world,
+        renderer,
+        ..
+    }: &mut MapContext,
+) -> SystemResult {
+    if renderer.settings.buffer_pools.is_empty() {
+        return Ok(());
+    }
     let Some((
         Initialized(tile_view_pattern),
         Initialized(buffer_pool),
@@ -34,44 +52,257 @@ pub fn queue_system(MapContext { world, .. }: &mut MapContext) -> SystemResult {
     };
 
     let buffer_pool_index = buffer_pool.index();
+    let zoom = view_state.zoom().value();
+    let uses_globe = style
+        .projection
+        .as_ref()
+        .is_some_and(|specification| specification.projection_type.uses_globe_rendering(zoom));
 
+    let pattern_layers: std::collections::HashSet<&str> = style
+        .layers
+        .iter()
+        .filter(|layer| {
+            layer.paint.as_ref().is_some_and(|paint| {
+                super::pattern::pattern_name(paint, view_state.style_zoom().value()).is_some()
+                    || super::pattern::per_feature_pattern(paint).is_some()
+            })
+        })
+        .map(|layer| layer.id.as_str())
+        .collect();
+    let translucent_extrusion_layers: std::collections::HashSet<&str> = style
+        .layers
+        .iter()
+        .filter(|layer| {
+            matches!(
+                &layer.paint,
+                Some(crate::style::layer::LayerPaint::FillExtrusion(paint))
+                    if paint.fill_extrusion_translucent == Some(true)
+            )
+        })
+        .map(|layer| layer.id.as_str())
+        .collect();
+    let unclipped_3d_layers: std::collections::HashSet<&str> = style
+        .layers
+        .iter()
+        .filter(|layer| {
+            translucent_extrusion_layers.contains(layer.id.as_str())
+                || matches!(
+                    super::structures::kind(layer),
+                    Some(super::structures::StructureKind::ElevatedLine)
+                )
+        })
+        .map(|layer| layer.id.as_str())
+        .collect();
+    let mut active_vector_shapes: std::collections::HashSet<(i32, crate::coords::WorldTileCoords)> =
+        std::collections::HashSet::new();
+    for view_tile in tile_view_pattern.iter() {
+        view_tile.render_kind(TileKind::Vector, |shape| {
+            active_vector_shapes.insert((shape.wrap, shape.coords()));
+        });
+    }
+    // Every tile's depth is drawn before any tile's colour, so an extrusion that crosses tiles
+    // shows its nearest surface once instead of once per tile.
+    let mut extrusion_colors = Vec::new();
+    let mut extrusion_clears = Vec::new();
+    let mut translucent_fronts = Vec::new();
+    let mut queued_unclipped_3d: std::collections::HashSet<(
+        i32,
+        crate::coords::WorldTileCoords,
+        u32,
+    )> = std::collections::HashSet::new();
     for view_tile in tile_view_pattern.iter() {
         let coords = &view_tile.coords();
         tracing::trace!("Drawing tile at {coords}");
 
         // draw tile normal or the source e.g. parent or children
-        view_tile.render(|source_shape| {
-            // Draw masks for all source_shapes
+        view_tile.render_kind(TileKind::Vector, |source_shape| {
+            if uses_globe {
+                mask_phase.add(TileMaskItem {
+                    projection: ProjectionBinding::View,
+                    draw_function: Box::new(DrawState::<TileMaskItem, DrawMasks>::new()),
+                    source_shape: source_shape.clone(),
+                    generate_borders: true,
+                });
+            }
             mask_phase.add(TileMaskItem {
+                projection: ProjectionBinding::View,
                 draw_function: Box::new(DrawState::<TileMaskItem, DrawMasks>::new()),
                 source_shape: source_shape.clone(),
+                generate_borders: false,
             });
 
             if let Some(layer_entries) = buffer_pool_index.get_layers(source_shape.coords()) {
                 for layer_entry in layer_entries {
-                    // Choose fill vs line pipeline based on layer type
-                    let is_line = layer_entry.style_layer.type_ == "line";
+                    if !layer_entry
+                        .style_layer
+                        .is_visible_at(view_state.style_zoom().value())
+                    {
+                        continue;
+                    }
+                    if super::pattern::names_missing_image(
+                        layer_entry.style_layer.paint.as_ref(),
+                        style,
+                        view_state.style_zoom().value(),
+                    ) {
+                        continue;
+                    }
+                    if unclipped_3d_layers.contains(layer_entry.style_layer.id.as_str())
+                        && (has_active_ancestor(
+                            &active_vector_shapes,
+                            source_shape.wrap,
+                            source_shape.coords(),
+                        ) || !queued_unclipped_3d.insert((
+                            source_shape.wrap,
+                            source_shape.coords(),
+                            layer_entry.style_layer.index,
+                        )))
+                    {
+                        continue;
+                    }
                     let draw_function: Box<dyn crate::render::render_phase::Draw<LayerItem>> =
-                        if is_line {
-                            Box::new(DrawState::<LayerItem, DrawLineTiles>::new())
-                        } else {
-                            Box::new(DrawState::<LayerItem, DrawVectorTiles>::new())
+                        match layer_entry.style_layer.type_.as_str() {
+                            // The heatmap plugin draws these into a density target instead.
+                            "heatmap" => continue,
+                            "line" => Box::new(DrawState::<LayerItem, DrawLineTiles>::new()),
+                            "circle" => Box::new(DrawState::<LayerItem, DrawCircleTiles>::new()),
+                            "fill-extrusion"
+                                if translucent_extrusion_layers
+                                    .contains(layer_entry.style_layer.id.as_str()) =>
+                            {
+                                translucent_fronts.push(LayerItem {
+                                    projection: ProjectionBinding::View,
+                                    draw_function: Box::new(DrawState::<
+                                        LayerItem,
+                                        DrawExtrusionTranslucentFront,
+                                    >::new()),
+                                    index: layer_entry.style_layer.index,
+                                    generate_borders: false,
+                                    style_layer: layer_entry.style_layer.id.clone(),
+                                    tile: Tile {
+                                        coords: layer_entry.coords,
+                                    },
+                                    source_shape: source_shape.clone(),
+                                    run: None,
+                                });
+                                Box::new(DrawState::<LayerItem, DrawExtrusionTranslucentBack>::new())
+                            }
+                            "fill-extrusion" => {
+                                extrusion_clears.push(LayerItem {
+                                    projection: ProjectionBinding::View,
+                                    draw_function: Box::new(DrawState::<
+                                        LayerItem,
+                                        DrawExtrusionClear,
+                                    >::new(
+                                    )),
+                                    index: layer_entry.style_layer.index,
+                                    generate_borders: false,
+                                    style_layer: layer_entry.style_layer.id.clone(),
+                                    tile: Tile {
+                                        coords: layer_entry.coords,
+                                    },
+                                    source_shape: source_shape.clone(),
+                                    run: None,
+                                });
+                                let color: Box<dyn crate::render::render_phase::Draw<LayerItem>> =
+                                    if pattern_layers.contains(layer_entry.style_layer.id.as_str())
+                                    {
+                                        Box::new(
+                                            DrawState::<LayerItem, DrawExtrusionPatternColor>::new(
+                                            ),
+                                        )
+                                    } else {
+                                        Box::new(DrawState::<LayerItem, DrawExtrusionColor>::new())
+                                    };
+                                extrusion_colors.push(LayerItem {
+                                    projection: ProjectionBinding::View,
+                                    draw_function: color,
+                                    index: layer_entry.style_layer.index,
+                                    generate_borders: false,
+                                    style_layer: layer_entry.style_layer.id.clone(),
+                                    tile: Tile {
+                                        coords: layer_entry.coords,
+                                    },
+                                    source_shape: source_shape.clone(),
+                                    run: None,
+                                });
+                                Box::new(DrawState::<LayerItem, DrawExtrusionDepth>::new())
+                            }
+                            "fill"
+                                if pattern_layers.contains(layer_entry.style_layer.id.as_str()) =>
+                            {
+                                Box::new(DrawState::<LayerItem, DrawPatternTiles>::new())
+                            }
+                            _ => Box::new(DrawState::<LayerItem, DrawVectorTiles>::new()),
                         };
 
+                    // Features that draw in the order of a sort key, across tiles, draw a run at
+                    // a time.
+                    let runs = (layer_entry.style_layer.type_ == "circle")
+                        .then(|| {
+                            buffer_pool.sort_runs(layer_entry.coords, &layer_entry.style_layer.id)
+                        })
+                        .flatten();
+                    if let Some(runs) = runs.filter(|runs| !runs.is_empty()) {
+                        for (key, range) in runs {
+                            layer_item_phase.add(LayerItem {
+                                projection: ProjectionBinding::View,
+                                draw_function: Box::new(
+                                    DrawState::<LayerItem, DrawCircleTiles>::new(),
+                                ),
+                                index: layer_entry.style_layer.index,
+                                generate_borders: false,
+                                style_layer: layer_entry.style_layer.id.clone(),
+                                tile: Tile {
+                                    coords: layer_entry.coords,
+                                },
+                                source_shape: source_shape.clone(),
+                                run: Some(SortedRun {
+                                    key: *key,
+                                    range: range.clone(),
+                                }),
+                            });
+                        }
+                        continue;
+                    }
                     layer_item_phase.add(LayerItem {
+                        projection: ProjectionBinding::View,
                         draw_function,
                         index: layer_entry.style_layer.index,
-                        is_line,
+                        generate_borders: false,
                         style_layer: layer_entry.style_layer.id.clone(),
                         tile: Tile {
                             coords: layer_entry.coords,
                         },
                         source_shape: source_shape.clone(),
+                        run: None,
                     });
                 }
             }
         });
     }
 
+    for item in extrusion_colors
+        .into_iter()
+        .chain(extrusion_clears)
+        .chain(translucent_fronts)
+    {
+        layer_item_phase.add(item);
+    }
+
     Ok(())
+}
+
+fn has_active_ancestor(
+    active: &std::collections::HashSet<(i32, crate::coords::WorldTileCoords)>,
+    wrap: i32,
+    coords: crate::coords::WorldTileCoords,
+) -> bool {
+    let mut current = coords.get_parent();
+    while let Some(ancestor) = current {
+        if active.contains(&(wrap, ancestor)) {
+            return true;
+        }
+        current = ancestor.get_parent();
+    }
+    false
 }

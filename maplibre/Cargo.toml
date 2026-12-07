@@ -14,18 +14,21 @@ authors.workspace = true
 
 [features]
 # FIXME tcs: Remove raster from default
-default = ["raster"]
+default = ["raster", "mlt", "experimental"]
 web-webgl = ["wgpu/webgl"]
 # Enable tracing using tracy on desktop/mobile and the chrome profiler on web
 trace = ["tracing-subscriber", "tracing-tracy"]
 thread-safe-futures = []
 embed-static-tiles = ["maplibre-build-tools/sqlite"]
-headless = ["png"]
-raster = ["image"]
+headless = ["png", "raster"]
+raster = ["image", "moxcms"]
 geojson = []
+# Reads MapLibre Tile (MLT) vector tiles. Its encoder dependencies reach `getrandom` 0.1,
+# which can be disabled on targets where tokio/reqwest native IO is unavailable.
+mlt = ["dep:mlt-core"]
 
 
-[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos", target_os = "linux", target_os = "android", target_os = "windows"))'.dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 env_logger.workspace = true
@@ -34,11 +37,20 @@ http-cache-reqwest.workspace = true
 reqwest-middleware.workspace = true
 tracing-tracy = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["Request", "RequestInit", "Response", "Headers", "Window", "WorkerGlobalScope", "WorkerLocation"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 reqwest.workspace = true
 
 [dependencies]
+unicode-bidi = "0.3"
 async-trait.workspace = true
+futures.workspace = true
+flate2.workspace = true
 instant.workspace = true
 
 # Tracing
@@ -54,6 +66,8 @@ geo-types.workspace = true
 rstar.workspace = true
 geozero = { workspace = true, features = ["with-geojson"] }
 tile-grid.workspace = true
+mlt-core = { workspace = true, optional = true }
+unicode-normalization.workspace = true
 
 # Rendering
 wgpu.workspace = true
@@ -84,19 +98,40 @@ cint.workspace = true
 # Required by bevy renderer
 downcast-rs.workspace = true
 smallvec.workspace = true
+rustc-hash.workspace = true
 
 # Headless
 png = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+moxcms = { version = "0.9.1", optional = true }
 
 # Text/glyphs
-prost = "0.13.1"
+prost = "0.14.4"
 
-# Symbols
-bitflags = { workspace = true }
-widestring = "1.1.0"
-guillotiere = "0.6.2"
+[dev-dependencies]
+# Shaders stay WGSL; a native render node gets them through naga's own backends.
+naga = { workspace = true, features = ["msl-out", "spv-out"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+web-sys = { workspace = true, features = ["Window"] }
+
+[[test]]
+name = "headless_symbol_render"
+required-features = ["headless"]
+
+[[test]]
+name = "web_local_scheduler"
+required-features = ["headless"]
+
+[[test]]
+name = "web_sources"
+required-features = ["headless"]
+
+[[test]]
+name = "web_host_gpu_render"
+required-features = ["headless", "raster"]
 
 [build-dependencies]
 maplibre-build-tools = { path = "../maplibre-build-tools", version = "0.1.0" }
-prost-build = "0.13.1"
+prost-build = "0.14.4"

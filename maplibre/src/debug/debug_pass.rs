@@ -6,9 +6,8 @@ use crate::{
     debug::TileDebugItem,
     render::{
         eventually::Eventually::Initialized,
-        graph::{Node, NodeRunError, RenderContext, RenderGraphContext, SlotInfo},
+        graph::{Node, RenderContext},
         render_phase::RenderPhase,
-        resource::TrackedRenderPass,
         RenderResources,
     },
     tcs::world::World,
@@ -24,24 +23,13 @@ impl DebugPassNode {
 }
 
 impl Node for DebugPassNode {
-    fn input(&self) -> Vec<SlotInfo> {
-        vec![]
-    }
-
-    fn update(&mut self, _state: &mut RenderResources) {}
-
-    fn run(
-        &self,
-        _graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext,
-        resources: &RenderResources,
-        world: &World,
-    ) -> Result<(), NodeRunError> {
+    fn run(&self, render_context: &mut RenderContext, resources: &RenderResources, world: &World) {
         let Initialized(render_target) = &resources.render_target else {
-            return Ok(());
+            return;
         };
 
         let color_attachment = wgpu::RenderPassColorAttachment {
+            depth_slice: None,
             view: render_target.deref(),
             ops: wgpu::Operations {
                 // Draws on-top of previously rendered data
@@ -55,14 +43,14 @@ impl Node for DebugPassNode {
             render_context
                 .command_encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("debug_pass"),
                     color_attachments: &[Some(color_attachment)],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-
-        let mut tracked_pass = TrackedRenderPass::new(render_pass);
+        let mut render_pass = crate::render::tracked_pass::TrackedRenderPass::new(render_pass);
 
         if let Some(debug_items) = world.resources.get::<RenderPhase<TileDebugItem>>() {
             log::trace!(
@@ -70,10 +58,9 @@ impl Node for DebugPassNode {
                 debug_items.size()
             );
             for item in debug_items {
-                item.draw_function.draw(&mut tracked_pass, world, item);
+                item.draw_function.draw(&mut render_pass, world, item);
             }
         }
-
-        Ok(())
+        render_pass.finish(world);
     }
 }

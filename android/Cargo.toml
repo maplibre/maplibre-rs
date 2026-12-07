@@ -15,6 +15,7 @@ authors.workspace = true
 maplibre = { path = "../maplibre", features = ["thread-safe-futures"] }
 maplibre-winit = { path = "../maplibre-winit", version = "0.1.0" }
 env_logger.workspace = true
+tracing = { workspace = true, features = ["log"] }
 log.workspace = true
 android_logger.workspace = true
 jni.workspace = true
@@ -22,6 +23,9 @@ jni.workspace = true
 [lib]
 #name = "maplibre_android" Currently not supported: https://github.com/rust-windowing/android-ndk-rs/issues/136
 crate-type = ["rlib", "cdylib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_pendantic_os_check)'] }
 
 [package.metadata.android]
 apk_name = "maplibre-rs-demo"
