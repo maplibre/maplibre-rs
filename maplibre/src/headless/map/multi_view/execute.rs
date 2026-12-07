@@ -1,6 +1,6 @@
 //! Schedule execution across active and skipped [`ViewSlotId`]s for a [`MultiViewFrame`].
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use super::{
     covering::{build_multi_view_coverings, build_slot_view_state, record_slot_post_render},
@@ -11,7 +11,7 @@ use crate::{
     headless::map::HeadlessMap,
     render::{
         eye_covering::{
-            snapshot_lod_history, CurrentViewSlot, EyeInFrame, MultiViewExtractCovering,
+            snapshot_lod_history, CurrentViewSlot, DrapeView, EyeInFrame, MultiViewExtractCovering,
             SlotResidencyFloor,
         },
         frame_input::{FrameInput, ViewSource},
@@ -42,7 +42,7 @@ impl HeadlessMap {
             .get::<DisplayPixelRatio>()
             .map_or(1.0, |ratio| f64::from(ratio.0));
 
-        let mut seen_independent = HashSet::new();
+        let mut seen_independent = FxHashSet::default();
         let mut active = Vec::with_capacity(frame.slots.len());
         for entry in &frame.slots {
             let slot_size = self
@@ -98,6 +98,7 @@ impl HeadlessMap {
             .world
             .resources
             .insert(CurrentViewSlot(None));
+        self.map_context.world.resources.insert(DrapeView(None));
         self.map_context.world.resources.insert(EyeInFrame {
             index: 0,
             frame: frame_number,
@@ -157,6 +158,7 @@ impl HeadlessMap {
 
         let mut had_active = false;
         let mut dirty_across_slots = false;
+        let mut frame_stats = None;
         for (entry, slot_view) in active {
             had_active = true;
             self.map_context.view_state = slot_view.clone();
@@ -165,12 +167,26 @@ impl HeadlessMap {
                 .resources
                 .insert(CurrentViewSlot(Some(entry.slot)));
 
+            self.map_context
+                .world
+                .resources
+                .insert(DrapeView(Some(match entry.policy {
+                    CoveringPolicy::Independent => entry.slot,
+                    CoveringPolicy::StereoReuse(primary) => primary,
+                })));
             match entry.policy {
                 CoveringPolicy::Independent => {
                     self.map_context.world.resources.insert(EyeInFrame {
                         index: 0,
                         frame: frame_number,
                     });
+                    if let Some(prepared) = registry
+                        .slots
+                        .get_mut(&entry.slot)
+                        .and_then(|s| s.prepared_terrain.take())
+                    {
+                        self.map_context.world.resources.insert(prepared);
+                    }
                     if let Some(prev) = registry
                         .slots
                         .get(&entry.slot)
@@ -256,6 +272,10 @@ impl HeadlessMap {
                 res
             };
 
+            frame_stats = Some(crate::render::frame_signals::total_frame_stats(
+                &mut self.map_context.world,
+                frame_stats.as_ref(),
+            ));
             if let Err(source) = stage_result {
                 self.map_context.view_state = saved_view_state;
                 return Err(MultiViewError::SlotStage {

@@ -32,7 +32,7 @@ async-trait.workspace = true
 maplibre = { path = "../maplibre" }
 maplibre-winit = { path = "../maplibre-winit", version = "0.1.0" }
 
-getrandom = { version = "0.2.15", features = ["js"] }
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
 
 log.workspace = true
 rand.workspace = true
@@ -54,6 +54,8 @@ console_log.workspace = true
 tracing-wasm = { workspace = true, optional = true } # TODO: Low quality dependency (remove in a separate PR!)
 # For passing Inputs in AsyncProcedureCalls
 serde_json.workspace = true
+serde.workspace = true
+cgmath.workspace = true
 flatbuffers.workspace = true
 
 image.workspace = true # FIXME: Remove image, use browser capabilities

@@ -233,6 +233,13 @@ impl GlobeCameraState {
         lat_lon_to_unit_sphere(self.options.center) * scale
     }
 
+    /// Singularity-free unit-sphere focus direction (`||f|| = 1`) from the camera's `SO(3)`
+    /// view orientation: the forward view-axis intersection with the unit sphere when the gaze
+    /// meets the globe, or the closest point along the forward ray projected onto `S^2`.
+    pub fn focus_unit_sphere(&self) -> Vector3<f64> {
+        external::focus_unit_sphere(self.camera_position, &self.view, self.external_eye)
+    }
+
     /// Returns the geographic center used to orient the globe.
     pub fn center(&self) -> LatLon {
         self.options.center
@@ -291,7 +298,7 @@ impl GlobeCameraState {
 
     /// Returns text-size correction for a tile-local anchor under globe projection.
     pub fn pitched_text_correction(&self, _x: f64, y: f64, tile: TileCoords) -> f64 {
-        let tile_count = 2_f64.powi(i32::from(u8::from(tile.z)));
+        let tile_count = tile.z.grid_scale();
         let mercator_y = (f64::from(tile.y) + y / EXTENT) / tile_count;
         let (_, latitude) = mercator_to_angular_radians(0.0, mercator_y);
         self.circle_radius_correction() / latitude.cos()

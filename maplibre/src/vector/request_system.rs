@@ -1,6 +1,8 @@
 //! Requests tiles which are currently in view
 
-use std::{borrow::Cow, collections::HashSet, marker::PhantomData, rc::Rc};
+use std::{borrow::Cow, marker::PhantomData, rc::Rc};
+
+use rustc_hash::FxHashSet;
 
 use crate::{
     context::MapContext,
@@ -10,9 +12,7 @@ use crate::{
         frame_style::FrameStyle,
         tile_backpressure::vector_request_budget,
         tile_retry::{self, RequestKind},
-        tile_sources::{
-            clamp_to_max_zoom, outside_source_bounds, source_max_zoom, source_min_zoom, TileKind,
-        },
+        tile_sources::{outside_source_bounds, source_max_zoom, source_min_zoom, TileKind},
     },
     kernel::Kernel,
     render::{
@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod group_tile;
-mod rescale;
+pub mod rescale;
 mod worker;
 pub use worker::fetch_vector_apc;
 
@@ -71,7 +71,7 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
         let view_tiles_and_level = if let Some(multi) = &multi {
             Some((multi.vector_tiles.clone(), multi.max_view_level))
         } else {
-            view_region_for_projection(
+            let computed = view_region_for_projection(
                 style,
                 view_state,
                 world,
@@ -83,14 +83,31 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                     region.iter().collect::<Vec<_>>(),
                     u8::from(view_state.zoom().zoom_level(DEFAULT_TILE_SIZE)),
                 )
-            })
+            });
+            let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
+            let cache = world
+                .resources
+                .get_or_init_mut::<crate::render::eye_covering::FrameLooseCovering>();
+            if cache.host_frame != host_frame {
+                *cache = crate::render::eye_covering::FrameLooseCovering {
+                    host_frame,
+                    view_tiles: None,
+                    raster_tiles: None,
+                };
+            }
+            cache.view_tiles = Some(
+                computed
+                    .as_ref()
+                    .map_or_else(Vec::new, |(tiles, _)| tiles.clone()),
+            );
+            computed
         };
 
         // Tile arrivals, eviction and a settling eye can change the covering without motion.
         if let Some((view_tiles, level)) = view_tiles_and_level {
             let max_zoom = source_max_zoom(style, TileKind::Vector);
             let min_zoom = source_min_zoom(style, TileKind::Vector);
-            let mut requested = HashSet::new();
+            let mut requested = FxHashSet::default();
             let mut budget = vector_request_budget(world, style.terrain.is_some());
 
             let drapes = world
@@ -126,9 +143,13 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                 if min_zoom.is_some_and(|min_zoom| u8::from(coords.z) < min_zoom) {
                     continue;
                 }
-                let coords = clamp_to_max_zoom(coords, max_zoom);
-                if coords.build_quad_key().is_none()
-                    || outside_source_bounds(style, TileKind::Vector, coords)
+                let Some(target) =
+                    crate::coords::OverscaledTileId::for_source(coords, level, max_zoom, magnifies)
+                else {
+                    continue;
+                };
+                let coords = target.canonical;
+                if outside_source_bounds(style, TileKind::Vector, coords)
                     || !requested.insert(coords)
                 {
                     continue;
@@ -136,14 +157,16 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
 
                 // A source's last zoom is drawn magnified at the zooms past it, and what depends on
                 // that is laid out again when the magnification changes.
-                let overscaled_zoom = match max_zoom {
-                    Some(max_zoom) if magnifies && u8::from(coords.z) >= max_zoom => {
-                        level.max(u8::from(coords.z))
-                    }
-                    _ => 0,
-                };
+                let overscaled_zoom =
+                    if magnifies && max_zoom.is_some_and(|m| u8::from(coords.z) >= m) {
+                        target.overscaled_z
+                    } else {
+                        0
+                    };
                 let laid_out_for = (magnifies.then_some(overscaled_zoom), pixel_ratio);
-                if is_current(world, coords, laid_out_for) {
+                if tile_retry::backing_off(world, coords, RequestKind::Vector)
+                    || is_current(world, coords, laid_out_for)
+                {
                     continue;
                 }
                 // The rest wait for a later frame, once tiles in flight have landed.
@@ -159,11 +182,16 @@ impl<E: Environment, T: VectorTransferables> System for RequestSystem<E, T> {
                     &mut frame_style,
                     world,
                     (overscaled_zoom, pixel_ratio),
-                    only_sources,
+                    only_sources.clone(),
                     (vectors_disabled, symbols_disabled),
                 ) {
-                    tracing::warn!(%error, "tile request rejected; a later frame requests the tile again");
-                    crate::render::frame_signals::keep_animating(world);
+                    tracing::warn!(%error, "tile request rejected; it is requested again after a backoff");
+                    tile_retry::rejected(
+                        world,
+                        coords,
+                        RequestKind::Vector,
+                        only_sources.as_deref(),
+                    );
                 }
             }
             if let Some(multi) = &multi {
@@ -244,7 +272,7 @@ impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
     fn release_unwanted(
         &self,
         world: &mut crate::tcs::world::World,
-        wanted: &HashSet<crate::coords::WorldTileCoords>,
+        wanted: &FxHashSet<crate::coords::WorldTileCoords>,
     ) {
         for attempt in crate::sdf::provided::release_unwanted(world, wanted) {
             self.kernel.apc().cancel(attempt);
@@ -263,6 +291,7 @@ impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
         if world.tiles.spawn_mut(coords).is_none() {
             return Err(SystemError::InvalidTile { coords });
         }
+        let refetch = tile_retry::due(world, coords, RequestKind::Vector);
         let attempt = tile_retry::next_attempt(world);
         let issued_for = only_sources.clone();
         let worker_style = style.share(|style| {
@@ -275,6 +304,23 @@ impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
             }
             worker_style
         });
+        // What the worker is asked to build: its style's non-symbol layers, for the refreshed
+        // sources alone when the request is limited to them.
+        let requested: Vec<String> = worker_style
+            .layers
+            .iter()
+            .filter(|layer| {
+                layer.type_ != "symbol"
+                    && crate::style::mutation::from_vector_tiles(layer)
+                    && only_sources.as_ref().is_none_or(|sources| {
+                        layer
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| sources.contains(source))
+                    })
+            })
+            .map(|layer| layer.id.clone())
+            .collect();
         self.kernel
             .apc()
             .call(
@@ -285,6 +331,7 @@ impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
                     overscaled_zoom,
                     pixel_ratio,
                     only_sources,
+                    refetch,
                 },
                 fetch_vector_apc::<E::OffscreenKernelEnvironment, T, _>,
             )
@@ -293,7 +340,7 @@ impl<E: Environment, T: VectorTransferables> RequestSystem<E, T> {
                 coords,
                 source,
             })?;
-        super::content::begin(world, coords);
+        super::content::begin(world, coords, requested);
         if let Some(tile) = world
             .tiles
             .query_mut::<&mut VectorLayerBucketComponent>(coords)

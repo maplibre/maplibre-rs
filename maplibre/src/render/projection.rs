@@ -1,7 +1,7 @@
 //! GPU-facing projection data shared by tile shaders.
 
 use bytemuck_derive::{Pod, Zeroable};
-use cgmath::{Matrix4, Point2};
+use cgmath::{InnerSpace, Matrix4, Point2};
 use thiserror::Error;
 
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
         globe::{
             camera::{GlobeCameraError, GlobeCameraOptions, GlobeCameraState},
             covering_tiles::GlobeCoveringError,
+            unit_sphere_to_lat_lon,
         },
         mercator::MercatorCoveringError,
         renderer_data::{
@@ -230,29 +231,23 @@ pub(crate) fn fixed_symbol_scale(view: &ViewState) -> bool {
     view.has_external_view() || view.navigation_mode() == NavigationMode::FreeGlobe
 }
 
-/// Derives the view-wide projection uniform from style and camera state.
-pub fn projection_data_for_view(
-    style: &Style,
+pub(crate) fn flat_shader_projection(view_state: &ViewState) -> ShaderProjectionData {
+    ShaderProjectionData {
+        external_view: f32::from(view_state.has_external_view()),
+        center_clip_w: view_state.camera_to_center_distance() as f32,
+        globe_circle: [1.0, 0.0, f32::from(fixed_symbol_scale(view_state)), 0.0],
+        radius_meters: view_state.body().radius_meters as f32,
+        ..ShaderProjectionData::default()
+    }
+}
+
+pub(crate) fn globe_shader_projection(
     view_state: &ViewState,
+    transition: f32,
+    globe: &GlobeCameraState,
 ) -> Result<ShaderProjectionData, ProjectionStateError> {
-    let transition = style.projection.as_ref().map_or(0.0, |specification| {
-        specification
-            .projection_type
-            .globe_transition(view_state.zoom().value())
-    });
     let mercator_center_w = view_state.camera_to_center_distance() as f32;
     let radius_meters = view_state.body().radius_meters as f32;
-    if transition == 0.0 {
-        return Ok(ShaderProjectionData {
-            external_view: f32::from(view_state.has_external_view()),
-            center_clip_w: mercator_center_w,
-            globe_circle: [1.0, 0.0, f32::from(fixed_symbol_scale(view_state)), 0.0],
-            radius_meters,
-            ..ShaderProjectionData::default()
-        });
-    }
-
-    let globe = globe_camera_for_view(view_state)?;
     let globe_center_clip = globe.wgpu_view_projection() * globe.target().extend(1.0);
     let globe_center_w = globe_center_clip.w as f32;
     let globe_matrix = globe
@@ -288,10 +283,13 @@ pub fn projection_data_for_view(
         ..ShaderProjectionData::from_renderer_data(data)
     };
     // Below this zoom f32 rounding stays far under a pixel, and projecting from the global
-    // coordinates keeps every edge where GL JS, which does the same, draws it.
-    let references = (view_state.zoom().value() >= PRECISE_GLOBE_ZOOM)
-        .then(|| globe_center_references(&globe))
-        .flatten();
+    // coordinates keeps every edge where GL JS, which does the same, draws it. Host external
+    // eyes always project relative to the sub-camera point so polar and high-altitude 6-DoF
+    // views never drop out of f64 reference precision.
+    let references = (view_state.zoom().value() >= PRECISE_GLOBE_ZOOM
+        || view_state.has_external_view())
+    .then(|| globe_center_references(globe))
+    .flatten();
     Ok(match references {
         Some([center, clip, radial]) => ShaderProjectionData {
             globe_circle: [shader.globe_circle[0], 1.0, shader.globe_circle[2], 0.0],
@@ -304,6 +302,23 @@ pub fn projection_data_for_view(
     })
 }
 
+/// Derives the view-wide projection uniform from style and camera state.
+pub fn projection_data_for_view(
+    style: &Style,
+    view_state: &ViewState,
+) -> Result<ShaderProjectionData, ProjectionStateError> {
+    let transition = style.projection.as_ref().map_or(0.0, |specification| {
+        specification
+            .projection_type
+            .globe_transition(view_state.zoom().value())
+    });
+    if transition == 0.0 {
+        return Ok(flat_shader_projection(view_state));
+    }
+    let globe = globe_camera_for_view(view_state)?;
+    globe_shader_projection(view_state, transition, &globe)
+}
+
 /// The zoom from which the shaders project globe positions relative to the view's centre: a
 /// pixel is about 20 m there, and the metres global f32 coordinates round to start to show.
 const PRECISE_GLOBE_ZOOM: f64 = 12.0;
@@ -314,9 +329,26 @@ const PRECISE_GLOBE_ZOOM: f64 = 12.0;
 /// a close view of the globe draws as geometry that slides; relative to this centre they keep
 /// their separation.
 fn globe_center_references(globe: &GlobeCameraState) -> Option<[[f32; 4]; 3]> {
-    let center = globe.center().to_mercator();
+    let center_ll = if globe.is_external_eye() {
+        let mag = globe.camera_position().magnitude();
+        if mag > 1e-12 {
+            unit_sphere_to_lat_lon(globe.camera_position() / mag)
+        } else {
+            globe.center()
+        }
+    } else {
+        globe.center()
+    };
+    // Unclamped Web Mercator y keeps the reference right under polar cameras beyond 85.05°
+    // instead of 550 km away at the Mercator rim; clamping only 11 cm from ±90° keeps tan finite.
+    let lat_rad = center_ll
+        .latitude
+        .clamp(-89.999_999, 89.999_999)
+        .to_radians();
+    let x_unclamped = center_ll.longitude / 360.0 + 0.5;
+    let y_unclamped = (1.0 - lat_rad.tan().asinh() / std::f64::consts::PI) * 0.5;
     // The centre need only be near the view; one f32 can hold exactly is differenced exactly.
-    let (x_f32, y_f32) = (center.x as f32, center.y as f32);
+    let (x_f32, y_f32) = (x_unclamped as f32, y_unclamped as f32);
     let (x, y) = (f64::from(x_f32), f64::from(y_f32));
     let longitude = x * std::f64::consts::TAU + std::f64::consts::PI;
     let tangent_half_latitude = (std::f64::consts::PI - y * std::f64::consts::TAU).exp();

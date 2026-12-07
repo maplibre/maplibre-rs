@@ -179,7 +179,12 @@ fn later_extrusion_polygons_leave_both_poles_exact() {
             .with_extrusion(super::ExtrusionOptions {
                 height: None,
                 base: None,
+                base_datum: None,
+                height_datum: None,
+                part: None,
+                translucent: false,
                 clip_buffer: None,
+                overscale: 0,
             });
         assert_poles_survive_later_polygons(tessellator, multipolygon);
     }
@@ -247,6 +252,7 @@ mod circles {
                 stroke_width_default: 0.0,
                 blur: None,
                 stroke_opacity: None,
+                stroke_color: None,
                 zoom: 3.0,
                 grid: false,
             })
@@ -308,6 +314,7 @@ mod circles {
                 stroke_width_default: 0.0,
                 blur: None,
                 stroke_opacity: None,
+                stroke_color: None,
                 zoom: 3.0,
                 grid: true,
             });

@@ -6,11 +6,9 @@
 //! `Map2D` MFD) to share a single `World`, `VectorBufferPool`, `DrapeScratch`, `DrapeCache`,
 //! and compiled pipeline set without tile or drape thrashing.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 
 mod covering;
@@ -161,14 +159,19 @@ struct SlotState {
     depth_readout_texture: Eventually<Texture>,
     multisampling_texture: Eventually<Option<Texture>>,
     symbol_depth: Eventually<SymbolDepth>,
+    edge_cache: crate::terrain::queue_system::edges::EdgeCache,
     lod_history: FrameLodHistory,
     stereo_snapshot: Option<StereoSnapshot>,
-    last_retained_tiles: HashSet<WorldTileCoords>,
-    last_retained_drapes: HashSet<WorldTileCoords>,
-    last_wanted_vector: HashSet<WorldTileCoords>,
-    last_wanted_raster: HashSet<WorldTileCoords>,
-    last_wanted_dem: HashSet<WorldTileCoords>,
+    prepared_terrain: Option<crate::terrain::coverage::PreparedTerrainRegion>,
+    frame_loose_in_use: FxHashSet<WorldTileCoords>,
+    last_retained_tiles: FxHashSet<WorldTileCoords>,
+    last_retained_drapes: FxHashSet<WorldTileCoords>,
+    last_wanted_vector: FxHashSet<WorldTileCoords>,
+    last_wanted_raster: FxHashSet<WorldTileCoords>,
+    last_wanted_dem: FxHashSet<WorldTileCoords>,
     last_drawn_count: usize,
+    /// See [`HeadlessMap::set_view_slot_drape_priority`].
+    drape_priority: i32,
 }
 
 #[derive(Default)]
@@ -199,13 +202,19 @@ fn swap_slot_resources(slot: &mut SlotState, renderer: &mut Renderer, world: &mu
     if let Some(symbol_depth) = world.resources.get_mut::<Eventually<SymbolDepth>>() {
         std::mem::swap(&mut slot.symbol_depth, symbol_depth);
     }
+    std::mem::swap(
+        &mut slot.edge_cache,
+        world
+            .resources
+            .get_or_init_mut::<crate::terrain::queue_system::edges::EdgeCache>(),
+    );
 }
 
 impl HeadlessMap {
     /// Registers a new lightweight viewport slot owning its own `(width, height)` attachments,
     /// LOD history, and optional overlay / depth-probe state.
     pub fn register_view_slot(&mut self, config: ViewSlotConfig) -> ViewSlotId {
-        let surface = Surface::from_headless_size(
+        let surface = Surface::from_slot_size(
             &self.map_context.renderer.device,
             &self.map_context.renderer.adapter,
             config.size,
@@ -227,14 +236,18 @@ impl HeadlessMap {
                 depth_readout_texture: Eventually::Uninitialized,
                 multisampling_texture: Eventually::Uninitialized,
                 symbol_depth: Eventually::Uninitialized,
+                edge_cache: crate::terrain::queue_system::edges::EdgeCache::default(),
                 lod_history: FrameLodHistory::default(),
                 stereo_snapshot: None,
-                last_retained_tiles: HashSet::new(),
-                last_retained_drapes: HashSet::new(),
-                last_wanted_vector: HashSet::new(),
-                last_wanted_raster: HashSet::new(),
-                last_wanted_dem: HashSet::new(),
+                prepared_terrain: None,
+                frame_loose_in_use: FxHashSet::default(),
+                last_retained_tiles: FxHashSet::default(),
+                last_retained_drapes: FxHashSet::default(),
+                last_wanted_vector: FxHashSet::default(),
+                last_wanted_raster: FxHashSet::default(),
+                last_wanted_dem: FxHashSet::default(),
                 last_drawn_count: 0,
+                drape_priority: 0,
             },
         );
         id
@@ -251,6 +264,40 @@ impl HeadlessMap {
         Ok(())
     }
 
+    /// Ranks `slot` among the views for the terrain drape textures memory allows the map.
+    ///
+    /// Every view holds its own drapes, and the map's allowance of drape textures is granted
+    /// to the views at the start of each frame, by need, the highest priority first and slots
+    /// of equal priority in the order they were registered. The first view drapes its ground
+    /// at the detail it would have alone; each view after it has the textures that are left,
+    /// never fewer than a small floor, and covers its ground with fewer, coarser drapes when
+    /// they are short. Every slot starts at priority `0`, so the slot registered first is
+    /// served first until the host says otherwise.
+    pub fn set_view_slot_drape_priority(
+        &mut self,
+        slot: ViewSlotId,
+        priority: i32,
+    ) -> Result<(), MultiViewError> {
+        self.slot_mut(slot)?.drape_priority = priority;
+        Ok(())
+    }
+
+    /// How many terrain drapes `slot` showed in the last frame it drew before they were drawn
+    /// from all of their content; see [`Self::pending_drapes`]. Zero for a slot that has not
+    /// drawn, so a host waiting for a settled view draws it first.
+    pub fn view_slot_pending_drapes(&self, slot: ViewSlotId) -> Result<usize, MultiViewError> {
+        let registered = self
+            .map_context
+            .world
+            .resources
+            .get::<MultiViewRegistry>()
+            .is_some_and(|registry| registry.slots.contains_key(&slot));
+        if !registered {
+            return Err(MultiViewError::UnknownSlot { slot });
+        }
+        Ok(self.pending_drapes_of(Some(slot)))
+    }
+
     /// Enables or disables the 1× `Depth32Float` readout attachment for `slot`.
     pub fn set_view_slot_depth_readout(
         &mut self,
@@ -262,13 +309,46 @@ impl HeadlessMap {
         Ok(())
     }
 
-    /// Unregisters `slot` and releases its per-slot GPU attachments.
+    /// Shows or hides the navigation HUD ([`crate::hud::NavigationHudPlugin`]) in `slot`.
+    ///
+    /// The HUD belongs to the map's own view, whose camera its controls steer, so a slot
+    /// draws none until asked to. A slot that shows it lays it out for its own size; pointer
+    /// input is still hit-tested against the map's own viewport.
+    pub fn set_view_slot_navigation_hud(
+        &mut self,
+        slot: ViewSlotId,
+        shown: bool,
+    ) -> Result<(), MultiViewError> {
+        self.slot_mut(slot)?;
+        let resources = &mut self.map_context.world.resources;
+        resources
+            .get_or_init_mut::<crate::hud::HudViewSlots>()
+            .set(slot, shown);
+        Ok(())
+    }
+
+    /// Unregisters `slot` and releases its per-slot GPU attachments and terrain drapes.
     pub fn remove_view_slot(&mut self, slot: ViewSlotId) -> bool {
-        self.map_context
-            .world
-            .resources
+        let resources = &mut self.map_context.world.resources;
+        let removed = resources
             .get_mut::<MultiViewRegistry>()
-            .is_some_and(|registry| registry.slots.remove(&slot).is_some())
+            .is_some_and(|registry| registry.slots.remove(&slot).is_some());
+        if removed {
+            if let Some(pending) =
+                resources.get_mut::<crate::terrain::queue_system::PendingDrapes>()
+            {
+                pending.forget(Some(slot));
+            }
+            if let Some(hud) = resources.get_mut::<crate::hud::HudViewSlots>() {
+                hud.set(slot, false);
+            }
+            if let Some(Eventually::Initialized(terrain)) =
+                resources.get_mut::<Eventually<crate::terrain::resources::TerrainResources>>()
+            {
+                terrain.release_drapes_of(Some(slot));
+            }
+        }
+        removed
     }
 
 
@@ -336,6 +416,16 @@ impl HeadlessMap {
 }
 
 #[cfg(all(test))]
+mod frame_stats_tests;
+#[cfg(test)]
+mod hud_tests;
+#[cfg(all(test))]
+mod pending_drapes_tests;
+#[cfg(all(test))]
 mod shared_assets_tests;
 #[cfg(all(test))]
+mod streaming_tests;
+#[cfg(all(test))]
 mod tests;
+#[cfg(all(test))]
+mod view_independence_tests;

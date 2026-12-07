@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use bytemuck::Pod;
+pub use buffer::OverAlignedVertexBuffer;
 pub use circle::{CircleOptions, CIRCLE_QUAD_INDICES};
 use geozero::{error::GeozeroError, ColumnValue, FeatureProcessor, PropertyProcessor};
 use lyon::{
@@ -37,10 +37,14 @@ fn path_length(path: &Path) -> f32 {
         .sum()
 }
 
+mod buffer;
 mod circle;
+mod concave_join;
 mod geometry;
+mod line_elevation;
 mod line_origin;
 mod line_style;
+pub use line_elevation::LineElevationOptions;
 pub use line_style::{LineFeatureStyle, PackedLine};
 mod extrusion;
 mod outline;
@@ -48,7 +52,7 @@ mod sharp_corners;
 pub use sharp_corners::offset_for as sharp_corner_offset;
 mod sort_key;
 mod stroke_grid;
-pub use extrusion::ExtrusionOptions;
+pub use extrusion::{pack_extrusion_code, unpack_datum_pair, ExtrusionOptions};
 pub use sort_key::{sort_key_name, sort_key_of, SortKeys};
 
 const DEFAULT_TOLERANCE: f32 = 0.02;
@@ -64,91 +68,6 @@ pub struct VertexConstructor {}
 impl FillVertexConstructor<ShaderVertex> for VertexConstructor {
     fn new_vertex(&mut self, vertex: FillVertex) -> ShaderVertex {
         ShaderVertex::new(vertex.position().to_array(), [0.0, 0.0])
-    }
-}
-
-/// Geometry with a draw-index count separate from any GPU copy-alignment padding.
-/// Conversion from `VertexBuffers` pads indices and requires copy-aligned vertex bytes.
-#[derive(Clone)]
-pub struct OverAlignedVertexBuffer<V, I> {
-    /// Vertex and index storage, including any upload padding.
-    pub buffer: VertexBuffers<V, I>,
-    /// Number of leading indices to draw, excluding padding.
-    pub usable_indices: u32,
-}
-
-impl<V, I> OverAlignedVertexBuffer<V, I> {
-    /// Creates empty geometry with no drawable indices.
-    pub fn empty() -> Self {
-        Self {
-            buffer: VertexBuffers::with_capacity(0, 0),
-            usable_indices: 0,
-        }
-    }
-
-    /// Reconstructs buffers without adding padding or validating `usable_indices`.
-    /// Callers must supply copy-aligned storage and a draw count within the index buffer.
-    pub fn from_iters<IV, II>(vertices: IV, indices: II, usable_indices: u32) -> Self
-    where
-        IV: IntoIterator<Item = V>,
-        II: IntoIterator<Item = I>,
-        IV::IntoIter: ExactSizeIterator,
-        II::IntoIter: ExactSizeIterator,
-    {
-        let vertices = vertices.into_iter();
-        let indices = indices.into_iter();
-        let mut buffers = VertexBuffers::with_capacity(vertices.len(), indices.len());
-        buffers.vertices.extend(vertices);
-        buffers.indices.extend(indices);
-        Self {
-            buffer: buffers,
-            usable_indices,
-        }
-    }
-}
-
-impl<V: Pod, I: Pod> From<VertexBuffers<V, I>> for OverAlignedVertexBuffer<V, I> {
-    fn from(mut buffer: VertexBuffers<V, I>) -> Self {
-        let usable_indices = buffer.indices.len() as u32;
-        buffer.align_vertices();
-        buffer.align_indices();
-        Self {
-            buffer,
-            usable_indices,
-        }
-    }
-}
-
-trait Align<V: Pod, I: Pod> {
-    fn align_vertices(&mut self);
-    fn align_indices(&mut self);
-}
-
-impl<V: Pod, I: Pod> Align<V, I> for VertexBuffers<V, I> {
-    fn align_vertices(&mut self) {
-        let align = wgpu::COPY_BUFFER_ALIGNMENT;
-        let stride = std::mem::size_of::<V>() as wgpu::BufferAddress;
-        let unpadded_bytes = self.vertices.len() as wgpu::BufferAddress * stride;
-        let padding_bytes = (align - unpadded_bytes % align) % align;
-
-        if padding_bytes != 0 {
-            panic!(
-                "vertices are always aligned to wgpu::COPY_BUFFER_ALIGNMENT \
-                    because GpuVertexUniform is aligned"
-            )
-        }
-    }
-
-    fn align_indices(&mut self) {
-        let align = wgpu::COPY_BUFFER_ALIGNMENT;
-        let stride = std::mem::size_of::<I>() as wgpu::BufferAddress;
-        let unpadded_bytes = self.indices.len() as wgpu::BufferAddress * stride;
-        let padding_bytes = (align - unpadded_bytes % align) % align;
-        let overpad = padding_bytes.div_ceil(stride);
-
-        for _ in 0..overpad {
-            self.indices.push(I::zeroed());
-        }
     }
 }
 
@@ -213,6 +132,8 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     pub is_line_layer: bool,
     /// Set when a line's width or offset varies by feature; packed into each stroke vertex.
     pub line_feature_style: Option<LineFeatureStyle>,
+    /// Set when `line-elevation` lifts stroked paths to 3D altitudes in metres.
+    pub line_elevation: Option<LineElevationOptions>,
     /// Colour of a one-pixel outline drawn along the edges of each filled polygon.
     pub outline_property: Option<crate::style::layer::StyleProperty<csscolorparser::Color>>,
     /// The outline of the feature being processed, drawn after its fill.
@@ -222,6 +143,8 @@ pub struct ZeroTessellator<I: std::ops::Add + From<lyon::tessellation::VertexId>
     /// The sort key of each entry of `feature_indices`, set by `apply_sort_keys`.
     pub entry_sort_keys: Vec<f32>,
     current_index: usize,
+    fill_tessellator: FillTessellator,
+    stroke_tessellator: StrokeTessellator,
 }
 
 impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
@@ -239,6 +162,7 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             style_property: None,
             is_line_layer: false,
             line_feature_style: None,
+            line_elevation: None,
             line_gradient: false,
             stroke: Default::default(),
             join_property: None,
@@ -265,6 +189,8 @@ impl<I: std::ops::Add + From<lyon::tessellation::VertexId> + MaxIndex> Default
             outline: VertexBuffers::new(),
             sort_key: Default::default(),
             entry_sort_keys: Vec::new(),
+            fill_tessellator: FillTessellator::new(),
+            stroke_tessellator: StrokeTessellator::new(),
         }
     }
 }
@@ -315,6 +241,9 @@ where
 
     fn tessellate_strokes(&mut self) -> GeoResult<()> {
         let mut path = self.path_builder.replace(Path::builder()).build();
+        if self.line_elevation.is_some() {
+            path = line_elevation::clip_elevated_path(&path);
+        }
         if self.split_corners {
             path = sharp_corners::split(&path, self.sharp_corner_offset);
         }
@@ -334,7 +263,10 @@ where
                 }),
         };
 
-        StrokeTessellator::new()
+        let join = self.feature_join();
+        let vertex_start = self.buffer.vertices.len();
+        let stroke_index_start = self.buffer.indices.len();
+        self.stroke_tessellator
             .tessellate_path(
                 &path,
                 &StrokeOptions::tolerance(DEFAULT_TOLERANCE)
@@ -343,7 +275,7 @@ where
                         LineCap::Round => lyon::tessellation::LineCap::Round,
                         LineCap::Square => lyon::tessellation::LineCap::Square,
                     })
-                    .with_line_join(match self.feature_join() {
+                    .with_line_join(match join {
                         LineJoin::Miter => lyon::tessellation::LineJoin::Miter,
                         LineJoin::Bevel => lyon::tessellation::LineJoin::Bevel,
                         LineJoin::Round => lyon::tessellation::LineJoin::Round,
@@ -352,6 +284,25 @@ where
                 &mut BuffersBuilder::new(&mut self.buffer, constructor),
             )
             .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
+        let max_normal = match join {
+            // Lyon's `miter_limit_is_exceeded` compares `|normal|` against `2.0 * miter_limit`.
+            LineJoin::Miter => (self.stroke.miter_limit * 2.0).max(2.0),
+            LineJoin::Bevel | LineJoin::Round => 2.0,
+        };
+        concave_join::split_unclipped_concave_joins(
+            &mut self.buffer,
+            vertex_start,
+            stroke_index_start,
+            max_normal,
+        );
+        if let Some(options) = &self.line_elevation {
+            let (metres, datum) = options.evaluate(&self.feature_properties);
+            line_elevation::apply_elevation(
+                &mut self.buffer.vertices[vertex_start..],
+                metres,
+                datum,
+            );
+        }
         Ok(())
     }
 
@@ -381,23 +332,18 @@ where
         if let Some(buffer) = options.clip_buffer {
             path = extrusion::clipped(&path, buffer);
         }
-        let evaluate = |property: &Option<crate::style::layer::StyleProperty<f32>>| {
-            property
-                .as_ref()
-                .and_then(|property| property.evaluate_for(&self.feature_properties, self.zoom))
-                .unwrap_or(0.0)
-        };
-        let height = evaluate(&options.height);
-        let base = evaluate(&options.base).max(0.0);
+        let heights =
+            extrusion::ExtrusionHeights::for_feature(options, &self.feature_properties, self.zoom);
         let subdivision = crate::projection::globe::subdivision::FillSubdivisionOptions {
             granularity: self.subdivision_granularity,
             clip_x_to_tile: self.clip_x_to_tile,
             extend_to_north_pole: self.extend_to_north_pole,
             extend_to_south_pole: self.extend_to_south_pole,
         };
-        extrusion::extrude(
+        extrusion::extrude_with_tessellator(
+            &mut self.fill_tessellator,
             &path,
-            (base, height),
+            heights,
             &mut self.buffer,
             (
                 DEFAULT_TOLERANCE,
@@ -422,17 +368,26 @@ where
         let index_start = self.buffer.indices.len();
         let path = path_builder.build();
         if self.outline_property.is_some() {
-            StrokeTessellator::new()
+            let outline_vertex_start = self.outline.vertices.len();
+            let outline_index_start = self.outline.indices.len();
+            self.stroke_tessellator
                 .tessellate_path(
                     &path,
                     &StrokeOptions::tolerance(DEFAULT_TOLERANCE)
-                        .with_line_width(outline::OUTLINE_WIDTH),
+                        .with_line_width(outline::OUTLINE_WIDTH)
+                        .with_miter_limit(outline::OUTLINE_MITER_LIMIT),
                     &mut BuffersBuilder::new(&mut self.outline, VertexConstructor {}),
                 )
                 .map_err(|error| GeozeroError::Geometry(error.to_string()))?;
+            concave_join::split_unclipped_concave_joins(
+                &mut self.outline,
+                outline_vertex_start,
+                outline_index_start,
+                outline::MAX_OUTLINE_NORMAL,
+            );
         }
 
-        FillTessellator::new()
+        self.fill_tessellator
             .tessellate_path(
                 &path,
                 &FillOptions::tolerance(DEFAULT_TOLERANCE).with_fill_rule(FillRule::NonZero),
@@ -481,7 +436,7 @@ where
         }
         let mut color = if let Some(style) = &self.style_property {
             if let Some(c) = style.evaluate_for(&self.feature_properties, self.zoom) {
-                [c.r as f32, c.g as f32, c.b as f32, c.a as f32]
+                [c.r, c.g, c.b, c.a]
             } else {
                 tracing::debug!(
                     "Style evaluation failed for feature properties: {:?}, style: {:?}",
@@ -516,6 +471,7 @@ where
         if let Some(value) = pattern {
             color[0] = value;
         }
+        let color = self.circle_feature_color(color);
         for _ in 0..polygons.max(1) {
             self.feature_colors.push(color);
         }

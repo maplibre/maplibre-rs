@@ -17,9 +17,11 @@ use crate::style::{
     hillshade::{ColorReliefPaint, HillshadePaint},
 };
 
+mod datum;
 mod fill_outline;
 mod paint;
 mod serialization;
+pub use datum::{ElevationDatum, ExtrusionPart};
 pub use paint::{
     BackgroundPaint, FillExtrusionPaint, FillPaint, LinePaint, RasterPaint, RasterResampling,
     SymbolPaint, TranslateAnchor,
@@ -67,6 +69,9 @@ impl LayerPaint {
     pub fn opacity(&self) -> Option<StyleProperty<f32>> {
         match self {
             LayerPaint::Fill(paint) => paint.fill_opacity.clone(),
+            LayerPaint::FillExtrusion(paint) if paint.fill_extrusion_translucent == Some(true) => {
+                paint.fill_extrusion_opacity.clone()
+            }
             LayerPaint::Line(paint) => paint.line_opacity.clone(),
             LayerPaint::Circle(paint) => paint.circle_opacity.clone(),
             LayerPaint::ColorRelief(paint) => paint.color_relief_opacity.clone(),
@@ -96,7 +101,7 @@ impl LayerPaint {
             | Self::Heatmap(_) => return None,
         };
         match property.as_ref()? {
-            StyleProperty::Constant(color) => Some(color.clone().into()),
+            StyleProperty::Constant(color) => Some((*color).into()),
             _ => None,
         }
     }
@@ -153,10 +158,13 @@ impl StyleLayer {
 
     /// Returns whether the layer is drawn at a continuous zoom: it is not hidden and the zoom
     /// lies in its range, using the style-spec rule that `minzoom` is inclusive and `maxzoom`
-    /// exclusive.
+    /// exclusive. A `minzoom` of `0` (the lowest tile zoom) stays visible at negative globe zooms,
+    /// matching MapLibre GL JS (`this.minzoom && zoom < this.minzoom`).
     pub fn is_visible_at(&self, zoom: f64) -> bool {
         !self.is_hidden()
-            && self.minzoom.is_none_or(|minzoom| zoom >= minzoom)
+            && self
+                .minzoom
+                .is_none_or(|minzoom| minzoom <= 0.0 || zoom >= minzoom)
             && self.maxzoom.is_none_or(|maxzoom| zoom < maxzoom)
     }
 }

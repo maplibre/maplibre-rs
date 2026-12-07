@@ -28,7 +28,6 @@ use crate::{
         populate_world_system::PopulateWorldSystem,
         queue_system::queue_system,
         request_system::RequestSystem,
-        resource::BufferPool,
         resource_system::resource_system,
         tessellation::{IndexDataType, OverAlignedVertexBuffer},
     },
@@ -43,8 +42,12 @@ pub(crate) use process_vector::feature_properties;
 mod queue_system;
 pub mod render_commands;
 pub(crate) mod request_system;
-pub use request_system::depends_on_overscaling;
+pub use request_system::{
+    depends_on_overscaling,
+    rescale::{into_descendant as rescale_into_descendant, slice_descendant},
+};
 pub(crate) mod resource;
+pub use resource::{AllocationError, BackingBufferType, BufferPool, IndexEntry, RingIndex};
 mod resource_system;
 pub(crate) mod structures;
 pub(crate) mod transferables;
@@ -68,17 +71,24 @@ struct LinePipeline {
     flat: wgpu::RenderPipeline,
     /// At heights of its own, as a bridge deck or tunnel is, tested against the terrain depth.
     structure: wgpu::RenderPipeline,
+    /// Elevated 3D paths (`line-elevation`) clipped to `[0, 4096]`, depth-tested without 2D
+    /// ground stencil clipping so high-altitude rims project freely under pitch.
+    elevated: wgpu::RenderPipeline,
     /// On the terrain surface at its width in screen pixels, with a terrain tile bound third.
     terrain: wgpu::RenderPipeline,
 }
 
-/// The passes of extruded polygons: depth, colour once per pixel, and the stencil reset.
+/// The passes of extruded polygons: depth, colour once per pixel, stencil reset, and translucent shells.
 struct ExtrusionPipeline {
     depth: wgpu::RenderPipeline,
     color: wgpu::RenderPipeline,
     clear: wgpu::RenderPipeline,
     /// The colour pass with an image in place of the colour.
     pattern: wgpu::RenderPipeline,
+    /// Back-facing shell of a closed translucent 3D volume (`depth_write = false`).
+    translucent_back: wgpu::RenderPipeline,
+    /// Front-facing shell of a closed translucent 3D volume (`depth_write = false`).
+    translucent_front: wgpu::RenderPipeline,
 }
 
 struct CirclePipeline(wgpu::RenderPipeline);
@@ -122,6 +132,30 @@ impl HasTile for VectorTilesDone {
             .query::<&VectorLayerBucketComponent>(coords)
             .is_some_and(|buckets| buckets.done && !buckets.failed)
     }
+
+    fn nearest_ancestor_candidate(
+        &self,
+        coords: WorldTileCoords,
+        world: &World,
+    ) -> Option<WorldTileCoords> {
+        world
+            .tiles
+            .pyramid_of::<VectorLayerBucketComponent>()
+            .nearest_ancestor(coords)
+            .map(|(ancestor, _)| ancestor)
+    }
+
+    fn has_descendant_candidates(
+        &self,
+        coords: WorldTileCoords,
+        max_depth: usize,
+        world: &World,
+    ) -> bool {
+        world
+            .tiles
+            .pyramid_of::<VectorLayerBucketComponent>()
+            .has_descendants(coords, max_depth)
+    }
 }
 
 /// Whether a tile's geometry has reached the buffer pool, which the upload system fills in
@@ -146,11 +180,10 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
             if !pool.has_capacity() {
                 return true;
             }
-            let loaded = pool.get_loaded_style_layers_at(coords).unwrap_or_default();
             buckets.layers.iter().all(|layer| match layer {
                 VectorLayerBucket::AvailableLayer(bucket) => {
                     bucket.buffer.buffer.indices.is_empty()
-                        || loaded.contains(bucket.style_layer_id.as_str())
+                        || pool.has_layer(coords, &bucket.style_layer_id)
                 }
                 VectorLayerBucket::Missing(_) => true,
             })
@@ -162,15 +195,27 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
 /// Checks that a tile's vector geometry has reached the active GPU buffer pool.
 pub(crate) struct UploadedVectorGeometry {
     check_gpu: bool,
+    pub(crate) max_zoom: Option<u8>,
 }
 
 impl UploadedVectorGeometry {
     pub(crate) fn for_world(world: &World) -> Self {
-        let check_gpu = matches!(
-            world.resources.get::<Eventually<VectorBufferPool>>(),
-            Some(Eventually::Initialized(pool)) if pool.has_capacity()
-        );
-        Self { check_gpu }
+        let (check_gpu, pool_max) = match world.resources.get::<Eventually<VectorBufferPool>>() {
+            Some(Eventually::Initialized(pool)) if pool.has_capacity() => {
+                (true, pool.index().max_zoom())
+            }
+            _ => (false, None),
+        };
+        let tiles_max = world.tiles.pyramid().max_zoom();
+        let max_zoom = if check_gpu {
+            Some(pool_max.unwrap_or(0).max(tiles_max.unwrap_or(0)))
+        } else {
+            None
+        };
+        Self {
+            check_gpu,
+            max_zoom,
+        }
     }
 }
 

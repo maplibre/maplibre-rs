@@ -46,8 +46,10 @@ pub struct FrameStats {
     pub gpu: Option<Duration>,
     /// Bytes written to GPU buffers and textures.
     pub upload_bytes: u64,
-    /// Terrain drapes drawn again.
+    /// Terrain drapes a view shows that were drawn again.
     pub drape_redraws: u32,
+    /// Terrain drapes prepared ahead of the view, which no surface shows yet.
+    pub prefetch_drapes: u32,
     /// Draw calls recorded.
     pub draws: u32,
 }
@@ -56,6 +58,51 @@ impl FrameStats {
     /// The CPU time of all stages together.
     pub fn cpu(&self) -> Duration {
         self.stages.iter().map(|(_, spent)| *spent).sum()
+    }
+
+    /// Adds what the views drawn before this one in the same host frame cost, so a host that
+    /// draws several views in one call reads the cost of the call and not of its last view.
+    /// Draw calls are already counted across views, and the GPU time stays that of the
+    /// latest pass measured.
+    #[cfg(feature = "headless")]
+    fn add_earlier_views(&mut self, earlier: &FrameStats) {
+        for (stage, spent) in &earlier.stages {
+            match self.stages.iter_mut().find(|(name, _)| name == stage) {
+                Some((_, total)) => *total += *spent,
+                None => self.stages.push((stage.clone(), *spent)),
+            }
+        }
+        self.gpu = self.gpu.or(earlier.gpu);
+        self.upload_bytes = self.upload_bytes.saturating_add(earlier.upload_bytes);
+        self.drape_redraws = self.drape_redraws.saturating_add(earlier.drape_redraws);
+        self.prefetch_drapes = self.prefetch_drapes.saturating_add(earlier.prefetch_drapes);
+    }
+}
+
+/// Why a map asks for another frame, so a host that never sees it settle can tell what keeps
+/// it drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RedrawReasons {
+    /// The map never drew, or something changed or still animates since the last frame.
+    pub changed: bool,
+    /// A tile request is in flight, or a retry of one is due.
+    pub loading: bool,
+    /// Provided images a tile waits for are still being made.
+    pub awaiting_images: bool,
+    /// The camera differs from the one the last frame drew.
+    pub camera_moved: bool,
+    /// Worker results wait to be applied; only a host that owns the worker transport sees it.
+    pub worker_results: bool,
+}
+
+impl RedrawReasons {
+    /// Whether any reason asks for a frame.
+    pub fn any(&self) -> bool {
+        self.changed
+            || self.loading
+            || self.awaiting_images
+            || self.camera_moved
+            || self.worker_results
     }
 }
 
@@ -98,6 +145,17 @@ pub(crate) fn is_dirty(world: &World) -> bool {
         .is_some_and(|signals| signals.dirty)
 }
 
+/// Folds the cost of the views drawn earlier in a host frame of several views into the
+/// statistics of the view that just finished, and returns the frame's cost so far.
+#[cfg(feature = "headless")]
+pub(crate) fn total_frame_stats(world: &mut World, earlier: Option<&FrameStats>) -> FrameStats {
+    let last = &mut signals(world).last;
+    if let Some(earlier) = earlier {
+        last.add_earlier_views(earlier);
+    }
+    last.clone()
+}
+
 /// A resource finished loading; the map is dirty and the host is told.
 pub(crate) fn resource_ready(world: &mut World, ready: ResourceReady) {
     let signals = signals(world);
@@ -127,11 +185,14 @@ fn eye_index(world: &World) -> usize {
 
 /// Charges a stage's CPU time to the current frame.
 /// Counts terrain drapes drawn again this frame.
-pub(crate) fn count_drape_redraws(world: &mut World, redraws: usize) {
+pub(crate) fn count_drape_redraws(world: &mut World, redraws: usize, prefetched: usize) {
     let current = &mut signals(world).current;
     current.drape_redraws = current
         .drape_redraws
         .saturating_add(u32::try_from(redraws).unwrap_or(u32::MAX));
+    current.prefetch_drapes = current
+        .prefetch_drapes
+        .saturating_add(u32::try_from(prefetched).unwrap_or(u32::MAX));
 }
 
 /// Records the GPU time of the latest measured main pass, which reaches the CPU a frame or more
@@ -255,13 +316,33 @@ impl MapContext {
     /// Whether the map should draw another frame: something changed or still animates since
     /// the last one, tiles are still loading, or the camera moved.
     pub fn needs_redraw(&self) -> bool {
-        let loading = crate::io::tile_retry::needs_frame(&self.world)
-            || crate::sdf::provided::awaiting(&self.world);
+        self.redraw_reasons().any()
+    }
+
+    /// What [`Self::needs_redraw`] asks for a frame for.
+    pub fn redraw_reasons(&self) -> RedrawReasons {
+        let signals = self.world.resources.get::<FrameSignals>();
+        RedrawReasons {
+            changed: signals.is_none_or(|signals| signals.dirty),
+            loading: crate::io::tile_retry::needs_frame(&self.world),
+            awaiting_images: crate::sdf::provided::awaiting(&self.world),
+            camera_moved: signals.is_some_and(|signals| {
+                signals.cameras.get(eye_index(&self.world)) != Some(&camera(self))
+            }),
+            worker_results: false,
+        }
+    }
+
+    /// Whether the map has immediately actionable frame work: it has never drawn, something
+    /// changed or continues animating since the last frame, a retry backoff timer is due, or
+    /// the camera moved — excluding remote tile fetches that are merely in flight on the wire.
+    pub fn has_ready_work(&self) -> bool {
+        let retry_due = self.next_retry_delay() == Some(Duration::ZERO);
         let Some(signals) = self.world.resources.get::<FrameSignals>() else {
             return true;
         };
         signals.dirty
-            || loading
+            || retry_due
             || signals.cameras.get(eye_index(&self.world)) != Some(&camera(self))
     }
 

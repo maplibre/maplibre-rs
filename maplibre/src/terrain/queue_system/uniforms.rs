@@ -192,20 +192,51 @@ pub(super) fn tile_uniforms(
     })
 }
 
-/// The fog of the frame from the style's sky and the view, as GL JS `terrainUniformValues`.
-pub(super) fn terrain_fog(style: &Style, view_state: &ViewState) -> TerrainFog {
+/// The fog of the frame from the style's sky and the view, as GL JS `terrainUniformValues`,
+/// smoothly blended across the Mercator-to-globe transition and faded with altitude and
+/// `atmosphere-blend` on the globe.
+pub(crate) fn terrain_fog(style: &Style, view_state: &ViewState) -> TerrainFog {
+    use cgmath::InnerSpace;
+
     let Some(sky) = &style.sky else {
         return TerrainFog::default();
     };
+    let zoom = view_state.zoom().value();
     let colors = sky.colors_at(view_state.style_zoom().value());
     let (near, far) = view_state.fog_depth_range();
     let meters = view_state.eye_fog_meters_per_pixel().unwrap_or(1.0);
-    let (near, far) = (near * meters, far * meters);
-    let globe = style.projection.as_ref().is_some_and(|specification| {
-        specification
-            .projection_type
-            .uses_globe_rendering(view_state.zoom().value())
+    let (near, mut far) = (near * meters, far * meters);
+    let transition = style.projection.as_ref().map_or(0.0, |specification| {
+        specification.projection_type.globe_transition(zoom)
     });
+    let external_or_free = view_state.has_external_view()
+        || view_state.navigation_mode() == crate::render::view_state::NavigationMode::FreeGlobe;
+    let mut opacity = view_state.fog_opacity();
+    let globe = if external_or_free {
+        transition > 0.0
+    } else if transition > 0.0 {
+        let globe_fade = crate::render::projection::globe_camera_for_view(view_state)
+            .ok()
+            .map_or(0.0, |camera| {
+                let distance_radii = camera.camera_position().magnitude();
+                let radius_px = camera.globe_radius_pixels();
+                let horizon_dist_px =
+                    (distance_radii * distance_radii - 1.0).max(0.0).sqrt() * radius_px;
+                if horizon_dist_px > near {
+                    let t = f64::from(transition);
+                    far = far.min(far * (1.0 - t) + horizon_dist_px * t);
+                }
+                let atm_h = 100_000.0 / camera.body().radius_meters;
+                let alt = distance_radii - 1.0;
+                let u = ((alt - atm_h) / (9.0 * atm_h)).clamp(0.0, 1.0) as f32;
+                let inside_atmosphere = 1.0 - u * u * (3.0 - 2.0 * u);
+                inside_atmosphere * (1.0 - sky.atmosphere_blend_at_zoom(zoom))
+            });
+        opacity *= 1.0 - transition + transition * globe_fade;
+        opacity <= 0.0
+    } else {
+        false
+    };
     TerrainFog {
         fog_color: colors.fog,
         horizon_color: colors.horizon,
@@ -213,7 +244,7 @@ pub(super) fn terrain_fog(style: &Style, view_state: &ViewState) -> TerrainFog {
         far: far as f32,
         ground_blend: colors.fog_ground_blend,
         horizon_blend: colors.horizon_fog_blend,
-        opacity: view_state.fog_opacity(),
+        opacity,
         globe,
     }
 }
@@ -234,6 +265,7 @@ pub(super) struct SurfaceContext<'a> {
     view_state: &'a ViewState,
     dem: &'a DemSource,
     skirts: crate::terrain::TerrainSkirts,
+    poles: crate::terrain::PolarPoleElevations,
     lighting: crate::render::SceneLighting,
     paint_zoom: f64,
 }
@@ -246,6 +278,11 @@ pub(super) fn surface_context<'a>(
     dem: &'a DemSource,
 ) -> SurfaceContext<'a> {
     let skirts = world.resources.get::<crate::terrain::TerrainSkirts>();
+    let poles = world
+        .resources
+        .get::<crate::terrain::PolarPoleElevations>()
+        .copied()
+        .unwrap_or_default();
     let lighting = world
         .resources
         .get::<crate::render::SceneLighting>()
@@ -258,6 +295,7 @@ pub(super) fn surface_context<'a>(
         view_state,
         dem,
         skirts: skirts.copied().unwrap_or_default(),
+        poles,
         lighting,
         paint_zoom,
     }
@@ -274,6 +312,7 @@ pub(super) fn prepare_tiles(
         view_state,
         dem,
         skirts,
+        poles,
         lighting,
         paint_zoom,
     } = ctx;
@@ -313,7 +352,16 @@ pub(super) fn prepare_tiles(
         };
         let [north_cap, south_cap] =
             polar::cap_colors(spec.coords, drape_source, style, tiles, paint_zoom);
-        block.edge_index = [0, north_cap, south_cap, 0];
+        let z = u8::from(spec.coords.z);
+        let max_row = 1_i32.checked_shl(u32::from(z)).unwrap_or(1) - 1;
+        let pole_elev = if spec.coords.y == 0 {
+            poles.north_meters * dem.exaggeration
+        } else if spec.coords.y == max_row {
+            poles.south_meters * dem.exaggeration
+        } else {
+            0.0
+        };
+        block.edge_index = [0, north_cap, south_cap, pole_elev.to_bits()];
         surface_uniforms(
             &mut block,
             spec.coords,

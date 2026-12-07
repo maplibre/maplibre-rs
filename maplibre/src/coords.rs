@@ -3,7 +3,9 @@
 #![deny(missing_docs)]
 
 pub(crate) mod clip;
+mod overscaled;
 mod tile;
+mod view_region;
 use std::{
     f64::consts::PI,
     fmt,
@@ -14,15 +16,14 @@ use bytemuck_derive::{Pod, Zeroable};
 #[cfg(test)]
 use cgmath::Vector4;
 use cgmath::{AbsDiffEq, Matrix4, Point2, Point3, Vector3};
+pub use overscaled::{OverscaledChildren, OverscaledTileId};
 use serde::{Deserialize, Serialize};
 pub use tile::{AlignedWorldTileCoords, InnerCoords, TileCoords, WorldTileCoords};
+pub use view_region::ViewRegion;
 
 use crate::{
     style::source::TileAddressingScheme,
-    util::{
-        math::{div_floor, Aabb2},
-        SignificantlyDifferent,
-    },
+    util::{math::div_floor, SignificantlyDifferent},
 };
 
 /// Unsigned tile-local extent used when normalizing decoded geometry.
@@ -53,8 +54,8 @@ const fn create_zoom_bounds<const DIM: usize>() -> [u32; DIM] {
 }
 
 /// Ordered tile key containing its zoom level and the quadrant digit for each coordinate bit pair.
-#[derive(Ord, PartialOrd, Eq, PartialEq, Clone, Copy)]
-pub struct Quadkey([ZoomLevel; MAX_ZOOM]);
+#[derive(Ord, PartialOrd, Eq, PartialEq, Hash, Clone, Copy)]
+pub struct Quadkey(pub(crate) u128);
 
 impl Quadkey {
     /// Builds a key from quadrant digits, starting with the least-significant coordinate bits.
@@ -63,25 +64,37 @@ impl Quadkey {
     /// # Panics
     /// Panics when the slice contains [`MAX_ZOOM`] or more digits.
     pub fn new(quad_encoded: &[ZoomLevel]) -> Self {
-        let mut key = [ZoomLevel::default(); MAX_ZOOM];
-        key[0] = (quad_encoded.len() as u8).into();
+        assert!(
+            quad_encoded.len() < MAX_ZOOM,
+            "quadkey length {} exceeds MAX_ZOOM - 1",
+            quad_encoded.len()
+        );
+        let mut bits = u128::from(quad_encoded.len() as u8) << 120;
         for (i, part) in quad_encoded.iter().enumerate() {
-            key[i + 1] = *part;
+            bits |= u128::from(part.0 & 0b11) << (118 - 2 * i);
         }
-        Self(key)
+        Self(bits)
     }
 }
 
 impl fmt::Debug for Quadkey {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let key = self.0;
-        let ZoomLevel(level) = key[0];
-        let len = level as usize;
-        for part in &self.0[0..len] {
-            write!(f, "{part:?}")?;
+        let level = (self.0 >> 120) as u8;
+        if level > 0 {
+            write!(f, "{:?}", ZoomLevel(level))?;
+            for i in 0..(usize::from(level) - 1) {
+                let digit = ((self.0 >> (118 - 2 * i)) & 0b11) as u8;
+                write!(f, "{:?}", ZoomLevel(digit))?;
+            }
         }
         Ok(())
     }
+}
+
+/// Exact `2.0_f64.powi(i32::from(z))` via IEEE-754 binary64 exponent construction (`z` in `0..=255`).
+#[inline(always)]
+pub(crate) const fn exp2_u8(z: u8) -> f64 {
+    f64::from_bits((1023_u64 + (z as u64)) << 52)
 }
 
 /// Integer tile-grid level. Construction does not validate the bounds of a particular grid.
@@ -111,6 +124,11 @@ impl ZoomLevel {
     /// Whether this level consists of the single zoom-zero world tile.
     pub fn is_root(self) -> bool {
         self.0 == 0
+    }
+    /// Exact grid dimension `2.0^z` as `f64` without calling `libm::pow`.
+    #[inline(always)]
+    pub const fn grid_scale(self) -> f64 {
+        exp2_u8(self.0)
     }
 }
 
@@ -273,10 +291,12 @@ impl Zoom {
     /// Selects a tile level using `floor(zoom + log2(512 / tile_size))`.
     ///
     /// `tile_size` is the positive source tile width in pixels. A 256-pixel source selects one
-    /// level higher than a 512-pixel source. The result is not clamped to source min/max zoom.
+    /// level higher than a 512-pixel source. Clamped to `0..MAX_ZOOM`, not source min/max zoom.
     pub fn zoom_level(&self, tile_size: f64) -> ZoomLevel {
         // TODO: Also support round() instead of floor() here
-        let z = (self.0 + (TILE_SIZE / tile_size).ln() / 2.0_f64.ln()).floor() as u8;
+        let z = (self.0 + (TILE_SIZE / tile_size).log2())
+            .floor()
+            .clamp(0.0, (MAX_ZOOM - 1) as f64) as u8;
         ZoomLevel(z)
     }
 }
@@ -365,107 +385,6 @@ impl From<Point3<f64>> for WorldCoords {
             x: point.x,
             y: point.y,
         }
-    }
-}
-
-/// Defines a bounding box on a tiled map with a [`ZoomLevel`] and a padding.
-#[derive(Debug)]
-pub struct ViewRegion {
-    min_tile: WorldTileCoords,
-    max_tile: WorldTileCoords,
-    explicit_tiles: Option<Vec<WorldTileCoords>>,
-    /// At which zoom level does this region exist
-    zoom_level: ZoomLevel,
-    /// Padding around this view region
-    padding: i32,
-    /// The maximum amount of tiles this view region contains
-    max_n_tiles: usize,
-}
-
-impl ViewRegion {
-    /// Covers a world-pixel box at `zoom` with tiles at `z` and an integer tile padding.
-    /// `max_n_tiles` limits iteration, not the membership test in [`Self::is_in_view`].
-    pub fn new(
-        view_region: Aabb2<f64>,
-        padding: i32,
-        max_n_tiles: usize,
-        zoom: Zoom,
-        z: ZoomLevel,
-    ) -> Self {
-        let min_world: WorldCoords = WorldCoords::at_ground(view_region.min.x, view_region.min.y);
-        let min_world_tile: WorldTileCoords = min_world.into_world_tile(z, zoom);
-        let max_world: WorldCoords = WorldCoords::at_ground(view_region.max.x, view_region.max.y);
-        let max_world_tile: WorldTileCoords = max_world.into_world_tile(z, zoom);
-
-        Self {
-            min_tile: min_world_tile,
-            max_tile: max_world_tile,
-            explicit_tiles: None,
-            zoom_level: z,
-            max_n_tiles,
-            padding,
-        }
-    }
-
-    /// Creates a region from an explicit projection-aware tile selection.
-    pub fn from_tiles(
-        tiles: Vec<WorldTileCoords>,
-        zoom_level: ZoomLevel,
-        max_n_tiles: usize,
-    ) -> Self {
-        Self {
-            min_tile: WorldTileCoords::default(),
-            max_tile: WorldTileCoords::default(),
-            explicit_tiles: Some(tiles),
-            zoom_level,
-            max_n_tiles,
-            padding: 0,
-        }
-    }
-
-    /// Returns the grid level supplied when constructing this region.
-    pub fn zoom_level(&self) -> ZoomLevel {
-        self.zoom_level
-    }
-
-    /// Tests the padded bounds or explicit selection without applying the iteration limit.
-    pub fn is_in_view(&self, &world_coords: &WorldTileCoords) -> bool {
-        if let Some(tiles) = &self.explicit_tiles {
-            return tiles.contains(&world_coords);
-        }
-        world_coords.x <= self.max_tile.x + self.padding
-            && world_coords.y <= self.max_tile.y + self.padding
-            && world_coords.x >= self.min_tile.x - self.padding
-            && world_coords.y >= self.min_tile.y - self.padding
-            && world_coords.z == self.zoom_level
-    }
-
-    /// The tiles a view sees, with those seen in copies of the world as the tiles they repeat,
-    /// each once: up to the configured limit, in explicit selection order or column-major
-    /// grid order.
-    pub fn iter(&self) -> Box<dyn Iterator<Item = WorldTileCoords> + '_> {
-        let mut seen = std::collections::HashSet::new();
-        Box::new(
-            self.copies()
-                .map(|coords| coords.wrapped().map_or(coords, |(tile, _)| tile))
-                .filter(move |tile| seen.insert(*tile)),
-        )
-    }
-
-    /// The tiles of the view as drawn, a tile seen again in another copy of the world once more
-    /// at coordinates beyond the grid.
-    pub fn copies(&self) -> Box<dyn Iterator<Item = WorldTileCoords> + '_> {
-        if let Some(tiles) = &self.explicit_tiles {
-            return Box::new(tiles.iter().copied().take(self.max_n_tiles));
-        }
-        Box::new(
-            (self.min_tile.x - self.padding..self.max_tile.x + 1 + self.padding)
-                .flat_map(move |x| {
-                    (self.min_tile.y - self.padding..self.max_tile.y + 1 + self.padding)
-                        .map(move |y| (x, y, self.zoom_level).into())
-                })
-                .take(self.max_n_tiles),
-        )
     }
 }
 

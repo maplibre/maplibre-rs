@@ -296,25 +296,63 @@ pub fn background_color(layer: &crate::style::layer::StyleLayer, zoom: f64) -> [
 }
 
 /// The sky draw's values for the frame: colours at the zoom and the horizon line on screen,
-/// as GL JS `skyUniformValues` computes them.
+/// scaled to the physical frame height that `@builtin(position)` uses in the fragment shader.
 pub fn sky_metadata(
     sky: &crate::style::sky::SkySpecification,
     view_state: &ViewState,
     projection_transition: f32,
+    frame_height: f32,
 ) -> SkyLayerMetadata {
-    let colors = sky.colors_at(view_state.zoom().value());
-    let height = view_state.height();
+    let zoom = view_state.zoom().value();
+    let colors = sky.colors_at(zoom);
+    let logical_height = view_state.height();
+    let scale = if logical_height > 0.0 && frame_height > 0.0 {
+        f64::from(frame_height) / logical_height
+    } else {
+        1.0
+    };
+    let height = logical_height * scale;
+    let mut horizon = view_state.horizon_line();
+    horizon.point.x *= scale;
+    horizon.point.y *= scale;
+    let sky_blend = if view_state.opaque_environment() {
+        0.0
+    } else {
+        projection_transition
+    };
+    let (inverse_projection, up_and_horizon) = if sky_blend > 0.0 {
+        crate::render::projection::globe_camera_for_view(view_state)
+            .ok()
+            .and_then(|camera| {
+                let mut inv: [[f32; 4]; 4] = camera.inverse_projection().cast::<f32>()?.into();
+                let globe_pos = camera.globe_center_in_view().cast::<f32>()?;
+                inv[2] = [
+                    camera.camera_to_center_distance() as f32,
+                    scale as f32,
+                    camera.globe_radius_pixels() as f32,
+                    sky.atmosphere_blend_at_zoom(zoom),
+                ];
+                Some((inv, [globe_pos.x, globe_pos.y, globe_pos.z, 0.0]))
+            })
+            .unwrap_or_else(|| {
+                (
+                    cgmath::Matrix4::from_scale(1.0).into(),
+                    [0.0, 0.0, 1.0, 0.0],
+                )
+            })
+    } else {
+        (
+            cgmath::Matrix4::from_scale(1.0).into(),
+            [0.0, 0.0, 1.0, 0.0],
+        )
+    };
     SkyLayerMetadata {
         sky_color: colors.sky,
         horizon_color: colors.horizon,
-        horizon: view_state.horizon_line().to_shader(),
+        horizon: horizon.to_shader(),
         blend: [
             (f64::from(colors.sky_horizon_blend) * height / 2.0) as f32,
-            if view_state.opaque_environment() {
-                0.0
-            } else {
-                projection_transition
-            },
+            sky_blend,
             height as f32,
             if view_state.has_external_view() {
                 1.0e-8
@@ -322,8 +360,8 @@ pub fn sky_metadata(
                 0.0
             },
         ],
-        inverse_projection: cgmath::Matrix4::from_scale(1.0).into(),
-        up_and_horizon: [0.0, 0.0, 1.0, 0.0],
+        inverse_projection,
+        up_and_horizon,
     }
 }
 

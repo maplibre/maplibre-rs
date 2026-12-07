@@ -4,6 +4,7 @@ struct VertexOutput {
     @location(2) mercator_y: f32,
     @location(3) zoom: f32,
     @location(4) transition: f32,
+    @location(5) polar_cap: f32,
     @builtin(position) position: vec4<f32>,
 };
 
@@ -35,10 +36,10 @@ const IGOR: u32 = 2u;
 const MULTIDIRECTIONAL: u32 = 3u;
 const BASIC: u32 = 4u;
 
-// The texture carries one texel of neighbour samples on every side, so `texel` runs from -1 to
-// the tile size inclusive and the tile's own first texel sits at index 1.
+// The unified DEM texture carries two texels of neighbour samples on every side, so `texel`
+// runs from -1 to the tile size inclusive and the tile's own first texel sits at index 2.
 fn elevation_at(texel: vec2<i32>, dim: vec2<i32>) -> f32 {
-    let clamped = clamp(texel, vec2<i32>(-1, -1), dim) + vec2<i32>(1, 1);
+    let clamped = clamp(texel, vec2<i32>(-1, -1), dim) + vec2<i32>(2, 2);
     let data = textureLoad(t_dem, clamped, 0) * 255.0;
     return dot(vec4<f32>(data.rgb, -1.0), hillshade.unpack);
 }
@@ -159,7 +160,7 @@ fn main(in: VertexOutput) -> @location(0) vec4<f32> {
     if in.horizon_distance < 0.0 {
         discard;
     }
-    let dim = vec2<i32>(textureDimensions(t_dem)) - vec2<i32>(2, 2);
+    let dim = vec2<i32>(textureDimensions(t_dem)) - vec2<i32>(4, 4);
     let uv = in.tex_coords.xy / in.tex_coords.z;
     let zoom = in.zoom;
     // Where a texel spans more than a pixel the slope is blended between the four nearest, as GL
@@ -187,21 +188,30 @@ fn main(in: VertexOutput) -> @location(0) vec4<f32> {
     let latitude = atan(sinh(PI * (1.0 - 2.0 * in.mercator_y)));
     deriv = deriv / mix(cos(latitude), 1.0, in.transition);
 
+    var shaded: vec4<f32>;
     switch hillshade.method {
         case BASIC: {
-            return basic_hillshade(deriv);
+            shaded = basic_hillshade(deriv);
         }
         case COMBINED: {
-            return combined_hillshade(deriv);
+            shaded = combined_hillshade(deriv);
         }
         case IGOR: {
-            return igor_hillshade(deriv);
+            shaded = igor_hillshade(deriv);
         }
         case MULTIDIRECTIONAL: {
-            return multidirectional_hillshade(deriv);
+            shaded = multidirectional_hillshade(deriv);
         }
         default: {
-            return standard_hillshade(deriv);
+            shaded = standard_hillshade(deriv);
         }
     }
+    let cap_t = clamp(abs(in.polar_cap), 0.0, 1.0);
+    if in.transition > 0.0 && cap_t > 0.0 {
+        let cap_rem = 1.0 - cap_t;
+        let radial_t = 1.0 - cap_rem * cap_rem;
+        let cap_fade = 1.0 - smoothstep(0.0, 0.10, radial_t) * in.transition;
+        shaded = shaded * cap_fade;
+    }
+    return shaded;
 }

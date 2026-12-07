@@ -52,6 +52,8 @@ pub mod debug;
 pub mod geojson;
 pub mod heatmap;
 pub mod hillshade;
+pub mod hud;
+pub mod navigation;
 pub mod raster;
 pub mod vector;
 

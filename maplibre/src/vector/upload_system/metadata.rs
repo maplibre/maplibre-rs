@@ -48,16 +48,18 @@ pub(super) fn metadata_for_layer(
                 .and_then(|property| property.evaluate_at_zoom(f64::from(zoom)))
                 .unwrap_or(0.0)
         };
+        let flags = u8::from(paint.line_gradient.is_some())
+            | (u8::from(paint.line_elevation.is_some()) << 1);
         layer_metadata.circle_params = [
             value(&paint.line_offset),
             value(&paint.line_gap_width).max(0.0),
             value(&paint.line_blur).max(0.0),
-            f32::from(paint.line_gradient.is_some()),
+            f32::from(flags),
         ];
     }
     if let Some(LayerPaint::Circle(paint)) = &style_layer.paint {
         let zoom = f64::from(zoom);
-        layer_metadata.stroke_color = paint.stroke_color_rgba();
+        layer_metadata.stroke_color = paint.stroke_color_at(zoom);
         // Fill opacity is already folded into each feature's colour alpha.
         layer_metadata.circle_params =
             [1.0, paint.stroke_opacity_at(zoom), paint.blur_at(zoom), 0.0];
@@ -70,17 +72,38 @@ pub(super) fn metadata_for_layer(
     }
 
     if let Some(LayerPaint::FillExtrusion(paint)) = &style_layer.paint {
-        let opacity = paint
-            .fill_extrusion_opacity
-            .as_ref()
-            .and_then(|opacity| opacity.evaluate_at_zoom(f64::from(zoom)))
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+        let zoom = f64::from(zoom);
+        // Translucent volumes fold `fill-extrusion-opacity` into each feature's colour alpha.
+        let opacity = if paint.fill_extrusion_translucent == Some(true) {
+            1.0
+        } else {
+            paint
+                .fill_extrusion_opacity
+                .as_ref()
+                .and_then(|opacity| opacity.evaluate_at_zoom(zoom))
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0)
+        };
         let gradient = paint.fill_extrusion_vertical_gradient.unwrap_or(true);
+        let height_blend = paint
+            .fill_extrusion_height
+            .as_ref()
+            .and_then(|height| height.zoom_interpolation_factor(zoom))
+            .map_or(0.0, |factor| 1.0 + factor);
+        let base_blend = paint
+            .fill_extrusion_base
+            .as_ref()
+            .and_then(|base| base.zoom_interpolation_factor(zoom))
+            .map_or(0.0, |factor| 1.0 + factor);
         layer_metadata.stroke_color = [light.color[0], light.color[1], light.color[2], 1.0];
-        layer_metadata.circle_params = [opacity, f32::from(gradient), light.intensity, 0.0];
-        layer_metadata.circle_flags =
-            [light.position[0], light.position[1], light.position[2], 0.0];
+        layer_metadata.circle_params =
+            [opacity, f32::from(gradient), light.intensity, height_blend];
+        layer_metadata.circle_flags = [
+            light.position[0],
+            light.position[1],
+            light.position[2],
+            base_blend,
+        ];
     }
 
     layer_metadata

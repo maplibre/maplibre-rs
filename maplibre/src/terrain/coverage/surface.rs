@@ -152,6 +152,109 @@ impl TerrainCoverageIndex {
             stitched_to_neighbors: edges.is_some(),
         })
     }
+
+    /// Evaluates `(bilinear_msl_m, cell_max_msl_m)` in unexaggerated metres at normalized
+    /// `[0, 1]` tile coordinates `(u, v)` on `tile`'s `128 × 128` terrain grid without
+    /// allocating or stitching the remaining `16,637` vertices.
+    #[cfg(feature = "headless")]
+    pub(crate) fn sample_stitched_patch_cell_msl(
+        &self,
+        tiles: &Tiles,
+        tile: WorldTileCoords,
+        (u, v): (f64, f64),
+        fallback_dem: Option<(u8, u8, f32)>,
+    ) -> Option<(f64, f64)> {
+        let (minzoom, maxzoom, exaggeration) = if self.exaggeration > 0.0 {
+            (self.minzoom, self.maxzoom, self.exaggeration)
+        } else {
+            let (minz, maxz, exag) = fallback_dem?;
+            (minz, maxz, f64::from(exag))
+        };
+        let source = self
+            .rendered
+            .get(&tile)
+            .copied()
+            .flatten()
+            .or_else(|| self.loaded_dem_for(tile))
+            .or_else(|| {
+                let mut cur = dem_tile_coords(tile, minzoom, maxzoom)?;
+                loop {
+                    if matches!(
+                        tiles.query::<&DemTileComponent>(cur),
+                        Some(DemTileComponent::Loaded(_))
+                    ) {
+                        return Some(cur);
+                    }
+                    cur = cur.get_parent()?;
+                }
+            })?;
+        let Some(DemTileComponent::Loaded(loaded)) = tiles.query::<&DemTileComponent>(source)
+        else {
+            return None;
+        };
+        let dem = &loaded.tile;
+        let scale = 2_f64.powi(i32::from(u8::from(tile.z)));
+        let dem_scale = 2_f64.powi(i32::from(u8::from(source.z)));
+        let raw = |p: [f64; 2]| {
+            dem.elevation_at_tile_coords(
+                ((f64::from(tile.x) + p[0] / EXTENT) / scale * dem_scale - f64::from(source.x))
+                    * EXTENT,
+                ((f64::from(tile.y) + p[1] / EXTENT) / scale * dem_scale - f64::from(source.y))
+                    * EXTENT,
+            )
+        };
+        let max_idx = crate::terrain::mesh::TERRAIN_MESH_SIZE;
+        let side = max_idx as usize + 1;
+        let step = EXTENT / f64::from(max_idx);
+        let edges = self.edges.get(&tile);
+        let vertex_exag_f32 = |col: u32, row: u32| -> f32 {
+            let c = col as usize;
+            let r = row as usize;
+            let x = c as f64 * step;
+            let y = r as f64 * step;
+            let unscaled = match edges {
+                Some(edge_heights) if r < 2 || r + 2 >= side || c < 2 || c + 2 >= side => {
+                    edge_heights.height([x, y], &raw)
+                }
+                _ => raw([x, y]),
+            };
+            (unscaled * exaggeration) as f32
+        };
+
+        let gx = (u.clamp(0.0, 1.0) * f64::from(max_idx)) as f32;
+        let gy = (v.clamp(0.0, 1.0) * f64::from(max_idx)) as f32;
+        let x0 = (gx.floor().max(0.0) as u32).min(max_idx);
+        let y0 = (gy.floor().max(0.0) as u32).min(max_idx);
+        let x1 = x0.saturating_add(1).min(max_idx);
+        let y1 = y0.saturating_add(1).min(max_idx);
+        let tx = (gx - (x0 as f32)).clamp(0.0, 1.0);
+        let ty = (gy - (y0 as f32)).clamp(0.0, 1.0);
+
+        let h00 = vertex_exag_f32(x0, y0);
+        let h10 = if x1 == x0 {
+            h00
+        } else {
+            vertex_exag_f32(x1, y0)
+        };
+        let h01 = if y1 == y0 {
+            h00
+        } else {
+            vertex_exag_f32(x0, y1)
+        };
+        let h11 = if x1 == x0 {
+            h01
+        } else if y1 == y0 {
+            h10
+        } else {
+            vertex_exag_f32(x1, y1)
+        };
+        let exag = f64::from((exaggeration as f32).abs().max(1e-6));
+        let top = h00 + (h10 - h00) * tx;
+        let bot = h01 + (h11 - h01) * tx;
+        let bil_msl = f64::from(top + (bot - top) * ty) / exag;
+        let cell_max_msl = f64::from(h00.max(h10).max(h01).max(h11)) / exag;
+        Some((bil_msl, cell_max_msl))
+    }
 }
 impl EdgeHeights {
     pub(crate) fn height(&self, p: [f64; 2], raw: &impl Fn([f64; 2]) -> f64) -> f64 {

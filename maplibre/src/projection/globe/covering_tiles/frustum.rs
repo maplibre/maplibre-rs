@@ -1,9 +1,6 @@
 use cgmath::{InnerSpace, Vector3, Vector4};
 
-use super::{
-    super::{camera::GlobeCameraState, covering::GlobeTileBoundingVolume},
-    classify_points, Intersection,
-};
+use super::{super::camera::GlobeCameraState, classify_points, Intersection};
 
 const CLIP_CORNERS: [[f64; 4]; 8] = [
     [-1.0, 1.0, -1.0, 1.0],
@@ -35,6 +32,10 @@ pub(crate) enum FarPlane {
     /// still shows. The horizon test of each tile's own elevations culls what that ground
     /// does not lift.
     HighestGround,
+    /// As far beyond the sea-level horizon as elevated 3D layers (`headroom_meters` above
+    /// `highest_ground_meters`, e.g. tall extruded volumes) can rise into view,
+    /// keeping upward-pitched and over-the-horizon 3D frustums non-degenerate.
+    ElevatedMeters(u32),
 }
 
 pub(crate) struct GlobeFrustum {
@@ -77,17 +78,43 @@ impl GlobeFrustum {
                     .unit_radius_at(camera.body().highest_ground_meters);
                 (highest * highest - 1.0).sqrt()
             }
+            FarPlane::ElevatedMeters(headroom_meters) => {
+                let highest = camera.body().unit_radius_at(
+                    camera.body().highest_ground_meters + f64::from(headroom_meters),
+                );
+                (highest * highest - 1.0).sqrt()
+            }
         };
         adjust_far_plane(&mut points, camera.clipping_plane(), beyond_horizon);
         let planes = std::array::from_fn(|index| plane_from_points(points, index));
         Self { points, planes }
     }
 
-    pub(crate) fn intersects(&self, bounds: &GlobeTileBoundingVolume) -> Intersection {
+    pub(crate) fn intersects_cap(
+        &self,
+        cap: &super::super::covering::TileSphericalCap,
+        min_radius: f64,
+        max_radius: f64,
+    ) -> Intersection {
         let mut result = Intersection::Full;
         for plane in self.planes {
-            let classification =
-                classify_points(&bounds.points, |point| plane.dot(point.extend(1.0)));
+            match cap.shell_intersects_plane(plane, min_radius, max_radius) {
+                Intersection::None => return Intersection::None,
+                Intersection::Partial => result = Intersection::Partial,
+                Intersection::Full => {}
+            }
+        }
+        result
+    }
+
+    pub(crate) fn intersects_volume(
+        &self,
+        points: &[Vector3<f64>],
+        planes: &[Vector4<f64>; 6],
+    ) -> Intersection {
+        let mut result = Intersection::Full;
+        for plane in self.planes {
+            let classification = classify_points(points, |point| plane.dot(point.extend(1.0)));
             if classification == Intersection::None {
                 return Intersection::None;
             }
@@ -98,7 +125,7 @@ impl GlobeFrustum {
         if result == Intersection::Full {
             return result;
         }
-        for plane in bounds.planes {
+        for plane in *planes {
             if classify_points(&self.points, |point| plane.dot(point.extend(1.0)))
                 == Intersection::None
             {

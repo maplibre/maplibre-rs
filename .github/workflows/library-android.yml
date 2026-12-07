@@ -8,7 +8,7 @@ jobs:
     name: Build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
         uses: ./.github/actions/setup
         with:
@@ -18,7 +18,7 @@ jobs:
         uses: ./.github/actions/install-system-dependencies
       - name: Build
         shell: bash
-        run: just build-android
+        run: export JAVA_HOME="$JAVA_HOME_17_X64" && just build-android
         # TODO: Additional clippy checks for different targets
       - name: Check x86_64
         shell: bash

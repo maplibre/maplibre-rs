@@ -10,14 +10,16 @@
 //! as GL JS sizes it from the viewport; a wide request would otherwise keep every tile a
 //! flight passes resident.
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashSet, hash::BuildHasher};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     context::MapContext,
     coords::WorldTileCoords,
     io::{
         tile_backpressure::is_settled,
-        tile_sources::{clamp_to_max_zoom, source_max_zoom, TileKind},
+        tile_sources::{source_max_zoom, TileKind},
     },
     raster::resource::RasterResources,
     render::{
@@ -29,18 +31,23 @@ use crate::{
         view_state::{ViewState, ViewStatePadding},
     },
     style::Style,
-    tcs::{
-        system::{heap::live_bytes, timings::FrameTimings, SystemResult},
-        world::World,
-    },
-    terrain::{dem_tile_coords, resources::TerrainResources, source::dem_source},
+    tcs::{system::SystemResult, world::World},
+    terrain::resources::TerrainResources,
     vector::VectorBufferPool,
 };
+
+mod ancestors;
+mod summary;
+
+pub(crate) use ancestors::finish_tiles_in_use;
 
 /// Out-of-view tiles kept per tile in use, as GL JS `MAX_TILE_CACHE_ZOOM_LEVELS`.
 const CACHE_TILES_PER_VIEW_TILE: usize = 5;
 /// Smallest cache, so a tiny viewport still keeps some history for panning back.
 const MIN_CACHE_TILES: usize = 64;
+/// Hard ceiling on out-of-view cached tiles so wide oblique/globe coverings cannot accumulate
+/// hundreds of multi-megabyte raster/DEM tiles along a corridor.
+const MAX_CACHE_TILES: usize = 256;
 /// Tessellated geometry the out-of-view cache may hold. The tile count is GL JS's, sized for
 /// a flat viewport of a few dozen tiles; an eye on terrain draws hundreds, and a planet tile
 /// at low zoom weighs tens of megabytes, so the cache is bounded in bytes as well.
@@ -59,7 +66,7 @@ pub(crate) struct CacheBudget {
 /// Last frame each tile was needed by the view pattern.
 #[derive(Default)]
 pub struct TileRetention {
-    last_used: HashMap<WorldTileCoords, u64>,
+    last_used: FxHashMap<WorldTileCoords, u64>,
     frame: u64,
 }
 
@@ -84,148 +91,49 @@ pub fn retention_system(
         .resources
         .get::<crate::render::eye_covering::SlotResidencyFloor>()
         .cloned();
-    let drawn = drawn_tiles(world)
+    let multi_active = world
+        .resources
+        .get::<crate::render::eye_covering::MultiViewExtractCovering>()
+        .is_some_and(|m| m.active);
+    let drawn_set = drawn_tiles(world);
+    let drawn = drawn_set
         .len()
         .max(floor.as_ref().map_or(0, |floor| floor.drawn_count));
-    let mut in_use = tiles_in_use(world, style, view_state);
-    if let Some(floor) = &floor {
-        in_use.extend(floor.retained_tiles.iter().copied());
-        in_use.extend(floor.retained_drapes.iter().copied());
-    }
+    let mut in_use = if multi_active {
+        let mut combined = drawn_set;
+        if let Some(floor) = &floor {
+            combined.extend(floor.retained_tiles.iter().copied());
+            combined.extend(floor.retained_drapes.iter().copied());
+        }
+        finish_tiles_in_use(world, style, combined)
+    } else {
+        let mut single = tiles_in_use(world, style, view_state);
+        if let Some(floor) = &floor {
+            single.extend(floor.retained_tiles.iter().copied());
+            single.extend(floor.retained_drapes.iter().copied());
+        }
+        single
+    };
+    let _ = &mut in_use;
     drop_cancelled(world, &in_use);
     let evicted = evict_stale_tiles(world, &in_use, drawn);
     if !evicted.is_empty() {
         tracing::debug!(count = evicted.len(), "evicted tiles that left the view");
         drop_gpu_data(world, &evicted);
     }
+    reclaim_pool_pages(world);
     if view_state.has_external_view() {
-        summarize_residency(world, drawn, in_use.len(), view_state.eye_settled());
+        summary::summarize_residency(world, drawn, in_use.len(), view_state.eye_settled());
         #[cfg(not(target_arch = "wasm32"))]
-        summarize_gpu_objects(world, renderer);
-        summarize_timings(world);
+        summary::summarize_gpu_objects(world, renderer);
+        summary::summarize_timings(world);
     }
     Ok(())
 }
 
-/// Once a second, how many GPU objects the frame keeps alive, for a host whose footprint
-/// climbs while nothing loads: the kind whose count climbs with it is the one leaking.
-#[cfg(not(target_arch = "wasm32"))]
-fn summarize_gpu_objects(world: &World, renderer: &crate::render::Renderer) {
-    let frame = world
-        .resources
-        .get::<TileRetention>()
-        .map_or(0, |retention| retention.frame);
-    if !frame.is_multiple_of(SUMMARY_EVERY_FRAMES) {
-        return;
-    }
-    let Some(report) = renderer.instance.generate_report() else {
-        return;
-    };
-    let hub = report.hub_report();
-    tracing::info!(
-        buffers = hub.buffers.num_allocated,
-        textures = hub.textures.num_allocated,
-        textures_live = hub.textures.num_kept_from_user,
-        texture_views = hub.texture_views.num_allocated,
-        views_live = hub.texture_views.num_kept_from_user,
-        bind_groups = hub.bind_groups.num_allocated,
-        samplers = hub.samplers.num_allocated,
-        command_buffers = hub.command_buffers.num_allocated,
-        pipelines = hub.render_pipelines.num_allocated,
-        "gpu objects"
-    );
-}
-
-/// Once a second, the costliest systems and stages of the frame, for a host that cannot
-/// attach a profiler.
-fn summarize_timings(world: &mut World) {
-    let frame = world
-        .resources
-        .get::<TileRetention>()
-        .map_or(0, |retention| retention.frame);
-    if !frame.is_multiple_of(SUMMARY_EVERY_FRAMES) {
-        return;
-    }
-    let timings = world.resources.get_or_init_mut::<FrameTimings>();
-    let growers: Vec<String> = timings
-        .top_growth(6)
-        .iter()
-        .filter(|(_, kb)| *kb > 0.5)
-        .map(|(name, kb)| format!("{name}={kb:.1}"))
-        .collect();
-    let top = timings.take_top(8);
-    let costliest: Vec<String> = top
-        .iter()
-        .map(|(name, ms)| format!("{name}={ms:.2}"))
-        .collect();
-    tracing::info!(ms_per_frame = %costliest.join(" "), "frame time by system");
-    if !growers.is_empty() {
-        tracing::info!(
-            kb_per_frame = %growers.join(" "),
-            rust_heap_mb = live_bytes() >> 20,
-            "heap growth by system"
-        );
-    }
-}
-
-fn summarize_residency(world: &World, drawn: usize, in_use: usize, settled: bool) {
-    let frame = world
-        .resources
-        .get::<TileRetention>()
-        .map_or(0, |retention| retention.frame);
-    if !frame.is_multiple_of(SUMMARY_EVERY_FRAMES) {
-        return;
-    }
-    let tiles = world.tiles.tiles.len();
-    let bytes: usize = world
-        .tiles
-        .tiles
-        .values()
-        .map(|tile| tile_bytes(&world.tiles, tile.coords))
-        .sum();
-    let index_bytes = world.tiles.geometry_index.approximate_bytes();
-    let pool_revision = match world.resources.get::<Eventually<VectorBufferPool>>() {
-        Some(Initialized(pool)) => pool.revision(),
-        _ => 0,
-    };
-    let (drapes, free_drapes, drape_bytes, dem_textures, dem_bytes) =
-        match world.resources.get::<Eventually<TerrainResources>>() {
-            Some(Initialized(terrain)) => {
-                let (held, free) = terrain.drape_counts();
-                let (drape_bytes, dem_bytes) = terrain.texture_bytes();
-                (
-                    held,
-                    free,
-                    drape_bytes,
-                    terrain.dem_texture_count(),
-                    dem_bytes,
-                )
-            }
-            _ => (0, 0, 0, 0, 0),
-        };
-    tracing::info!(
-        tiles,
-        pending = crate::io::tile_backpressure::tiles_in_flight(world),
-        settled,
-        geometry_mb = bytes >> 20,
-        index_mb = index_bytes >> 20,
-        pool_revision,
-        drawn,
-        in_use,
-        drapes,
-        free_drapes,
-        drape_mb = drape_bytes >> 20,
-        dem_textures,
-        dem_mb = dem_bytes >> 20,
-        finest_dem_zoom = finest_dem_zoom(world),
-        symbol_revision = symbol_revision(world),
-        "resident tiles"
-    );
-}
-
 /// The tiles the frame draws from, with the tiles whose shapes stand in for them.
-pub(crate) fn drawn_tiles(world: &World) -> HashSet<WorldTileCoords> {
-    let mut drawn = HashSet::new();
+pub(crate) fn drawn_tiles(world: &World) -> FxHashSet<WorldTileCoords> {
+    let mut drawn = FxHashSet::default();
     if let Some(Initialized(pattern)) = world.resources.get::<Eventually<WgpuTileViewPattern>>() {
         for view_tile in pattern.iter() {
             drawn.insert(view_tile.coords());
@@ -243,34 +151,82 @@ pub(crate) fn drawn_tiles(world: &World) -> HashSet<WorldTileCoords> {
     drawn
 }
 
+/// Builds the retained tile set from already-computed `Loose` view and raster coverings.
+#[cfg(feature = "headless")]
+pub(crate) fn tiles_in_use_from_loose(
+    world: &World,
+    style: &Style,
+    loose_view: impl IntoIterator<Item = WorldTileCoords>,
+    loose_raster: impl IntoIterator<Item = WorldTileCoords>,
+) -> FxHashSet<WorldTileCoords> {
+    let mut in_use = drawn_tiles(world);
+    let max_zoom = source_max_zoom(style, TileKind::Vector);
+    for coords in loose_view {
+        retain_loose_vector_tile(&mut in_use, coords, max_zoom);
+    }
+    in_use.extend(loose_raster);
+    finish_tiles_in_use(world, style, in_use)
+}
+
+fn retain_loose_vector_tile(
+    in_use: &mut FxHashSet<WorldTileCoords>,
+    coords: WorldTileCoords,
+    max_zoom: Option<u8>,
+) {
+    if let Some((canonical, _)) = coords.wrapped() {
+        in_use.insert(canonical);
+    } else {
+        in_use.insert(coords);
+    }
+    if let Some(target) =
+        crate::coords::OverscaledTileId::for_source(coords, u8::from(coords.z), max_zoom, false)
+    {
+        in_use.insert(target.canonical);
+    }
+}
+
 /// Every tile the current frame draws from or requests, with the DEM tiles and ancestors
 /// terrain reads.
 pub(crate) fn tiles_in_use(
     world: &World,
     style: &Style,
     view_state: &ViewState,
-) -> HashSet<WorldTileCoords> {
+) -> FxHashSet<WorldTileCoords> {
     let mut in_use = drawn_tiles(world);
-    match view_region_for_projection(
-        style,
-        view_state,
-        world,
-        view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
-        ViewStatePadding::Loose,
-    ) {
-        Ok(Some(requested)) => {
-            // The request systems fetch the ancestor at the source's maximum zoom in place of
-            // a finer tile, so that is the tile to keep.
-            let max_zoom = source_max_zoom(style, TileKind::Vector);
-            for coords in requested.iter() {
-                in_use.insert(coords);
-                in_use.insert(clamp_to_max_zoom(coords, max_zoom));
-            }
+    let host_frame = crate::render::frame_signals::host_frame_in_progress(world);
+    let loose_cache = world
+        .resources
+        .get::<crate::render::eye_covering::FrameLooseCovering>()
+        .filter(|cache| cache.host_frame == host_frame);
+
+    let max_zoom = source_max_zoom(style, TileKind::Vector);
+    if let Some(cached_view) = loose_cache.and_then(|c| c.view_tiles.as_ref()) {
+        for &coords in cached_view {
+            retain_loose_vector_tile(&mut in_use, coords, max_zoom);
         }
-        Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "cannot select the requested tiles to keep"),
+    } else {
+        match view_region_for_projection(
+            style,
+            view_state,
+            world,
+            view_state.zoom().zoom_level(DEFAULT_TILE_SIZE),
+            ViewStatePadding::Loose,
+        ) {
+            Ok(Some(requested)) => {
+                // The request systems fetch the ancestor at the source's maximum zoom in place of
+                // a finer tile, so that is the tile to keep.
+                for coords in requested.iter() {
+                    retain_loose_vector_tile(&mut in_use, coords, max_zoom);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "cannot select the requested tiles to keep"),
+        }
     }
-    if let Ok(regions) = crate::render::projection::raster_source_regions(
+
+    if let Some(cached_raster) = loose_cache.and_then(|c| c.raster_tiles.as_ref()) {
+        in_use.extend(cached_raster.iter().copied());
+    } else if let Ok(regions) = crate::render::projection::raster_source_regions(
         style,
         view_state,
         world,
@@ -280,42 +236,14 @@ pub(crate) fn tiles_in_use(
             in_use.extend(tiles);
         }
     }
-    if let Some(requests) = world
-        .resources
-        .get::<crate::terrain::request_system::DrapeRequests>()
-    {
-        in_use.extend(requests.0.iter().copied());
-    }
-    if let Some(prefetch) = world
-        .resources
-        .get::<crate::terrain::request_system::DrapePrefetchRequests>()
-    {
-        in_use.extend(prefetch.0.iter().copied());
-    }
-    if let Some(dem) = dem_source(style) {
-        let view: Vec<WorldTileCoords> = in_use.iter().copied().collect();
-        for coords in view {
-            let Some(mut dem_coords) = dem_tile_coords(coords, dem.minzoom, dem.maxzoom) else {
-                continue;
-            };
-            // The coverage index falls back through every ancestor while finer tiles load.
-            loop {
-                in_use.insert(dem_coords);
-                match dem_coords.get_parent() {
-                    Some(parent) if u8::from(parent.z) >= dem.minzoom => dem_coords = parent,
-                    _ => break,
-                }
-            }
-        }
-    }
-    in_use
+    finish_tiles_in_use(world, style, in_use)
 }
 
 /// Removes the least recently used settled tiles beyond the cache budget and returns them;
 /// the tile budget follows `view_tiles`, the tiles the frame draws.
-pub(crate) fn evict_stale_tiles(
+pub(crate) fn evict_stale_tiles<S: BuildHasher>(
     world: &mut World,
-    in_use: &HashSet<WorldTileCoords>,
+    in_use: &HashSet<WorldTileCoords, S>,
     view_tiles: usize,
 ) -> Vec<WorldTileCoords> {
     if world.resources.get::<RetainLoadedTiles>().is_some() {
@@ -329,26 +257,29 @@ pub(crate) fn evict_stale_tiles(
         );
     }
     // A host nearly out of memory keeps nothing beyond what the frame draws from.
-    let critical = world
+    let pressure = world
         .resources
         .get::<MemoryBudget>()
-        .is_some_and(|budget| budget.pressure() == MemoryPressure::Critical);
-    let budget = if critical {
-        CacheBudget { tiles: 0, bytes: 0 }
-    } else {
-        CacheBudget {
-            tiles: (view_tiles * CACHE_TILES_PER_VIEW_TILE).max(MIN_CACHE_TILES),
+        .map_or(MemoryPressure::Comfortable, MemoryBudget::pressure);
+    let budget = match pressure {
+        MemoryPressure::Critical => CacheBudget { tiles: 0, bytes: 0 },
+        MemoryPressure::Low => CacheBudget {
+            tiles: MIN_CACHE_TILES,
+            bytes: CACHE_BYTES / 2,
+        },
+        MemoryPressure::Comfortable => CacheBudget {
+            tiles: (view_tiles * CACHE_TILES_PER_VIEW_TILE).clamp(MIN_CACHE_TILES, MAX_CACHE_TILES),
             bytes: CACHE_BYTES,
-        }
+        },
     };
     evict_beyond(world, in_use, budget)
 }
 
 /// Removes the least recently used settled tiles until the rest fit `budget`, in tiles and
 /// in bytes of geometry, and returns them.
-pub(crate) fn evict_beyond(
+pub(crate) fn evict_beyond<S: BuildHasher>(
     world: &mut World,
-    in_use: &HashSet<WorldTileCoords>,
+    in_use: &HashSet<WorldTileCoords, S>,
     budget: CacheBudget,
 ) -> Vec<WorldTileCoords> {
     let World { resources, tiles } = world;
@@ -395,7 +326,7 @@ pub(crate) fn evict_beyond(
 }
 
 /// Drops the tiles whose requests no one wants any more, freeing their slots for tiles in view.
-fn drop_cancelled(world: &mut World, in_use: &HashSet<WorldTileCoords>) {
+fn drop_cancelled<S: BuildHasher>(world: &mut World, in_use: &HashSet<WorldTileCoords, S>) {
     let cancelled = crate::io::tile_retry::cancel_unwanted(world, in_use);
     if cancelled.is_empty() {
         return;
@@ -438,35 +369,30 @@ fn drop_gpu_data(world: &mut World, evicted: &[WorldTileCoords]) {
             terrain.drop_dem(*coords);
         }
     }
+    if let Some(pool) = world.resources.get_mut::<crate::terrain::GpuDemPool>() {
+        for coords in evicted {
+            pool.drop_coords(*coords);
+        }
+    }
+}
+
+fn reclaim_pool_pages(world: &mut World) {
+    let keep_spare = usize::from(
+        !world
+            .resources
+            .get::<MemoryBudget>()
+            .is_some_and(MemoryBudget::is_tight),
+    );
+    if let Some(Initialized(pool)) = world.resources.get_mut::<Eventually<VectorBufferPool>>() {
+        pool.reclaim_empty_pages(keep_spare);
+    }
+    if let Some(Initialized(pool)) = world
+        .resources
+        .get_mut::<Eventually<crate::sdf::SymbolBufferPool>>()
+    {
+        pool.reclaim_empty_pages(keep_spare);
+    }
 }
 
 #[cfg(test)]
 mod tests;
-
-fn finest_dem_zoom(world: &World) -> u8 {
-    world
-        .tiles
-        .tiles
-        .values()
-        .filter_map(|tile| {
-            matches!(
-                world
-                    .tiles
-                    .query::<&crate::terrain::DemTileComponent>(tile.coords),
-                Some(crate::terrain::DemTileComponent::Loaded(_))
-            )
-            .then_some(u8::from(tile.coords.z))
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-fn symbol_revision(world: &World) -> u64 {
-    match world
-        .resources
-        .get::<Eventually<crate::sdf::SymbolBufferPool>>()
-    {
-        Some(Initialized(pool)) => pool.revision(),
-        _ => 0,
-    }
-}

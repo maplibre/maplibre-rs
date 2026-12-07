@@ -25,10 +25,18 @@ use crate::{
 
 const VIEW_REGION_PADDING: i32 = 1;
 const MAX_N_TILES: usize = 512;
-/// Pitch beyond which the Mercator plane has no usable horizon.
-const MAX_MERCATOR_HORIZON_ANGLE: Rad<f64> = Rad(89.25 * consts::PI / 180.0);
-/// Keeps some scene below the camera renderable when terrain dips under it.
-const MIN_RENDER_DISTANCE_BELOW_CAMERA_METERS: f64 = 100.0;
+
+/// Authoritative source of camera pose and frustum geometry for [`ViewState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraAuthority {
+    /// Standard MapLibre orbit camera constrained to the Web Mercator world (`center`, `zoom`,
+    /// `bearing`, `pitch`, `roll`).
+    ConstrainedMap,
+    /// Unconstrained 6-DoF / polar-capable globe pose ([`GlobePose`]).
+    FreeGlobe,
+    /// Host-supplied external eye and frustum ([`ExternalView`]), e.g. XR or multi-view.
+    ExternalEye,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Tile padding around the Mercator view's projected ground bounds.
@@ -144,6 +152,11 @@ impl ViewState {
         self.body = body;
     }
 
+    /// Lowest visible terrain elevation, which extends the far plane below sea level.
+    pub fn min_elevation(&self) -> f64 {
+        self.min_elevation
+    }
+
     /// Sets the lowest visible terrain elevation, which extends the far plane below sea level.
     pub fn set_min_elevation(&mut self, meters: f64) {
         if meters.is_finite() {
@@ -207,102 +220,16 @@ impl ViewState {
             })
     }
 
-    /// Distance in pixels from the screen center to the Mercator horizon, positive above the
-    /// center, as GL JS `getMercatorHorizon`.
-    pub fn mercator_horizon(&self) -> f64 {
-        let pitch = self.camera.get_pitch().0.abs();
-        self.camera_to_center_distance()
-            * ((consts::FRAC_PI_2 - pitch).tan() * 0.85)
-                .min((MAX_MERCATOR_HORIZON_ANGLE.0 - pitch).tan())
-    }
-
-    /// Distances in pixels the fog depth spans: from the camera's distance to sea level, where
-    /// the map center sits, to the far plane, as the GL JS fog matrix takes them. An external
-    /// eye's fog is fixed by its height instead.
-    pub fn fog_depth_range(&self) -> (f64, f64) {
-        if let Some(range) = self.eye_fog_depth_range() {
-            return range;
-        }
-        let distance = self.camera_to_center_distance();
-        let limited_pitch = self
-            .camera
-            .get_pitch()
-            .0
-            .abs()
-            .min(MAX_MERCATOR_HORIZON_ANGLE.0);
-        let camera_to_sea_level = (distance / 2.0)
-            .max(distance + self.center.elevation * self.pixels_per_meter() / limited_pitch.cos());
-        let (_, far_z) = self.depth_range(self.center_offset());
-        (camera_to_sea_level, far_z)
-    }
-
-    /// How much of the fog shows: GL JS fades it in as the horizon comes into view between 60
-    /// and 70 degrees of pitch, while an external eye's wide frame has the horizon in view at
-    /// almost any pitch, so its fog is always on.
-    pub fn fog_opacity(&self) -> f32 {
+    /// Returns which camera representation currently governs the view's pose and frustum.
+    #[inline]
+    pub fn camera_authority(&self) -> CameraAuthority {
         if self.external_eye.is_some() {
-            return 1.0;
+            CameraAuthority::ExternalEye
+        } else if self.free_globe.is_some() {
+            CameraAuthority::FreeGlobe
+        } else {
+            CameraAuthority::ConstrainedMap
         }
-        crate::style::sky::SkySpecification::fog_blend_opacity(
-            self.camera.get_pitch().0.to_degrees(),
-        )
-    }
-
-    /// Near and far clip distances in pixels, following GL JS `_calculateNearFarZIfNeeded`.
-    ///
-    /// The far plane reaches the top of the screen on the lowest visible plane, capped at the
-    /// Mercator horizon so a pitched camera never asks for an infinite range.
-    pub fn depth_range(&self, center_offset: Point2<f64>) -> (f64, f64) {
-        let distance = self.camera_to_center_distance();
-        let pixels_per_meter = self.pixels_per_meter();
-        let pitch = self.camera.get_pitch().0.abs();
-        let limited_pitch = pitch.min(MAX_MERCATOR_HORIZON_ANGLE.0);
-        let camera_to_sea_level = (distance / 2.0)
-            .max(distance + self.center.elevation * pixels_per_meter / limited_pitch.cos());
-        let camera_altitude = pitch.cos() * distance / pixels_per_meter + self.center.elevation;
-        let min_elevation = self
-            .center
-            .elevation
-            .min(self.min_elevation)
-            .min(camera_altitude - MIN_RENDER_DISTANCE_BELOW_CAMERA_METERS);
-        let lowest_plane = if min_elevation < 0.0 {
-            camera_to_sea_level - min_elevation * pixels_per_meter / limited_pitch.cos()
-        } else {
-            camera_to_sea_level
-        };
-
-        let ground_angle = consts::FRAC_PI_2 + pitch;
-        // A rolled view reaches further along the screen diagonal than the vertical field of
-        // view alone, so the far plane widens the field of view with the roll as GL JS does.
-        let roll = self.camera.get_roll().0;
-        let rolled_fov = self.perspective.fovy().0
-            * (roll.cos().abs() * self.height + roll.sin().abs() * self.width)
-            / self.height;
-        let fov_above_center = rolled_fov * (0.5 + center_offset.y / self.height);
-        let surface_distance = |fov: f64| {
-            fov.sin() * lowest_plane
-                / (consts::PI - ground_angle - fov)
-                    .clamp(0.01, consts::PI - 0.01)
-                    .sin()
-        };
-        let top_half_surface_distance = surface_distance(fov_above_center);
-
-        let horizon = distance
-            * ((consts::FRAC_PI_2 - pitch).tan() * 0.85)
-                .min((MAX_MERCATOR_HORIZON_ANGLE.0 - pitch).tan());
-        let horizon_angle = (horizon / distance).atan();
-        let min_fov_center_to_horizon = consts::FRAC_PI_2 - MAX_MERCATOR_HORIZON_ANGLE.0;
-        let fov_center_to_horizon = if horizon_angle > min_fov_center_to_horizon {
-            2.0 * horizon_angle * (0.5 + center_offset.y / (horizon * 2.0))
-        } else {
-            min_fov_center_to_horizon
-        };
-        let top_half_horizon_distance = surface_distance(fov_center_to_horizon);
-
-        let top_half = top_half_surface_distance.min(top_half_horizon_distance);
-        let far_z = ((consts::FRAC_PI_2 - limited_pitch).cos() * top_half + lowest_plane) * 1.01;
-        let near_z = self.height / 50.0;
-        (near_z, far_z)
     }
 
     /// Orbit distance in pixels derived from the viewport height and vertical field of view.
@@ -459,6 +386,7 @@ impl ViewState {
 }
 
 mod center;
+mod depth;
 mod external;
 mod flight;
 mod horizon;

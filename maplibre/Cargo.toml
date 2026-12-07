@@ -41,7 +41,7 @@ tracing-tracy = { workspace = true, optional = true }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Request", "RequestInit", "Response", "Headers", "Window", "WorkerGlobalScope"] }
+web-sys = { workspace = true, features = ["Request", "RequestInit", "Response", "Headers", "Window", "WorkerGlobalScope", "WorkerLocation"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 reqwest.workspace = true
@@ -98,14 +98,15 @@ cint.workspace = true
 # Required by bevy renderer
 downcast-rs.workspace = true
 smallvec.workspace = true
+rustc-hash.workspace = true
 
 # Headless
 png = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
-moxcms = { version = "0.8", optional = true }
+moxcms = { version = "0.9.1", optional = true }
 
 # Text/glyphs
-prost = "0.13.1"
+prost = "0.14.4"
 
 [dev-dependencies]
 # Shaders stay WGSL; a native render node gets them through naga's own backends.
@@ -133,4 +134,4 @@ required-features = ["headless", "raster"]
 
 [build-dependencies]
 maplibre-build-tools = { path = "../maplibre-build-tools", version = "0.1.0" }
-prost-build = "0.13.1"
+prost-build = "0.14.4"
