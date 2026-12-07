@@ -38,6 +38,7 @@ mod queue_system;
 mod render_commands;
 mod resource_system;
 mod textures;
+pub(crate) mod translation;
 mod upload_system;
 pub mod visibility;
 
@@ -112,6 +113,8 @@ pub struct SymbolFeatureData {
     pub properties: crate::style::expression::FeatureProperties,
     /// Evaluated symbol-sort-key; smaller keys have collision priority.
     pub sort_key: f32,
+    /// The kind of the source feature's geometry, which a query reports and filters by.
+    pub geometry_type: crate::style::filter::GeometryType,
 }
 
 /// The line a label follows, and where its glyphs sit along the text.
@@ -144,6 +147,19 @@ pub struct Feature {
     pub str: String,
     /// The line the label follows, when its glyphs are placed along one.
     pub line: Option<LineLabel>,
+    /// Shifts of the text, in layout pixels, that the other anchors of `text-variable-anchor`
+    /// would give it relative to the laid-out one; empty for a label with a single anchor.
+    pub anchor_shifts: Vec<[f32; 2]>,
+    /// Index range of the glyphs of each justification when the text justifies differently
+    /// for its variable anchors; empty when it has one layout.
+    pub text_sets: Vec<std::ops::Range<usize>>,
+    /// The entry of `text_sets` each variable anchor shows.
+    pub anchor_sets: Vec<u8>,
+    /// Index ranges of glyphs that a `format` section colours, with the colour.
+    pub text_colors: Vec<(std::ops::Range<usize>, [f32; 4])>,
+    /// Whether the label is the other way of writing the one before it, which shows only when
+    /// that one finds no place.
+    pub fallback: bool,
 }
 
 /// Coordinates measured on the canonical tile grid.

@@ -4,6 +4,7 @@
 mod background;
 mod circle;
 mod fill;
+mod fill_extrusion;
 mod heatmap;
 mod line;
 mod symbol;
@@ -14,11 +15,13 @@ mod tile_mask;
 mod vertex;
 
 pub use background::{
-    AtmosphereLayerMetadata, AtmosphereShader, BackgroundLayerMetadata, BackgroundShader,
-    GlobeBackgroundShader, SkyLayerMetadata, SkyShader,
+    AtmosphereLayerMetadata, AtmosphereShader, BackgroundLayerMetadata, BackgroundPatternShader,
+    BackgroundShader, GlobeBackgroundPatternShader, GlobeBackgroundShader, SkyLayerMetadata,
+    SkyShader,
 };
 pub use circle::CircleShader;
-pub use fill::FillShader;
+pub use fill::{FillPatternShader, FillShader};
+pub use fill_extrusion::{ExtrusionPass, FillExtrusionShader};
 pub use heatmap::{HeatmapCompositeShader, HeatmapDensityShader, DENSITY_FORMAT};
 pub use line::LineShader;
 pub use symbol::SymbolShader;
@@ -71,3 +74,6 @@ fn attribute(
         shader_location,
     }
 }
+
+#[cfg(test)]
+mod tests;

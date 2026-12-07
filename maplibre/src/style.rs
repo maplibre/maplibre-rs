@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub use cint::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod arabic_shaping;
 pub mod circle;
 pub mod expression;
 pub mod filter;
@@ -14,11 +15,15 @@ pub mod heatmap;
 pub mod hillshade;
 pub mod layer;
 pub mod light;
+pub mod line_gradient;
+pub mod line_stroke;
+mod opaque_pass;
 pub mod property;
 pub mod sky;
 pub mod source;
 pub mod symbol;
 pub mod terrain;
+pub mod translation;
 pub mod validation;
 
 use crate::{
@@ -60,6 +65,10 @@ pub struct Style {
     pub pitch: Option<f64>,
     /// Roll of the view about its axis in degrees, as the GL JS `roll` map option.
     pub roll: Option<f64>,
+    /// Full vertical field of view in degrees, as the GL JS `verticalFieldOfView` map option;
+    /// omission keeps the renderer's default of about 36.87 degrees.
+    #[serde(default, rename = "vertical-field-of-view")]
+    pub vertical_field_of_view: Option<f64>,
     /// Map projection and its parameters; omission uses the renderer's default projection.
     #[serde(default)]
     pub projection: Option<ProjectionSpecification>,
@@ -87,11 +96,40 @@ pub struct Style {
     #[doc(hidden)]
     #[serde(skip)]
     pub state_templates: HashMap<String, state::StateTemplate>,
+    /// The light as declared, kept while the light in use has global state substituted.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub light_template: Option<light::LightSpecification>,
+    /// Images a host added by name, which `icon-image` can use next to the sprite's own.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub images: HashMap<String, StyleImage>,
+}
+
+/// An RGBA image a host added to the style, as GL JS `addImage` takes it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StyleImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Straight-alpha RGBA bytes, `width * height * 4` of them.
+    pub data: Vec<u8>,
+    /// Image pixels per layout pixel; 1 unless the image is drawn smaller than it is.
+    #[serde(default = "one")]
+    pub pixel_ratio: f32,
+    /// Whether the alpha channel is a signed distance field that `icon-color` tints.
+    #[serde(default)]
+    pub sdf: bool,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 mod default_style;
 mod layer_order;
 pub mod mutation;
+pub mod pattern_key;
 pub mod state;
 
 #[cfg(test)]

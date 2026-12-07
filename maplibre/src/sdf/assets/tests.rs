@@ -52,6 +52,7 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
             )]
             .into(),
             sort_key: 3.5,
+            geometry_type: crate::style::filter::GeometryType::Polygon,
         },
         parts: [
             Some(crate::sdf::placement_geometry::SymbolBounds {
@@ -69,6 +70,11 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
         ),
         indices: 6..30,
         text_anchor: crate::euclid::Point2D::new(123., 456.),
+        anchor_shifts: Vec::new(),
+        text_sets: Vec::new(),
+        anchor_sets: Vec::new(),
+        text_colors: Vec::new(),
+        fallback: false,
         str: "Zürich".into(),
         line: Some(crate::sdf::LineLabel {
             polyline: [[0.0, 0.0], [500.0, 0.0]].into(),
@@ -87,6 +93,7 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
     assert_eq!(decoded.data.id, feature.data.id);
     assert_eq!(decoded.data.properties, feature.data.properties);
     assert_eq!(decoded.data.sort_key, feature.data.sort_key);
+    assert_eq!(decoded.data.geometry_type, feature.data.geometry_type);
     let line = decoded.line.expect("the line the label follows");
     assert_eq!(&*line.polyline, &[[0.0, 0.0], [500.0, 0.0]]);
     assert_eq!(line.anchor_distance, 250.0);
@@ -95,5 +102,24 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
     assert_eq!(
         decoded.parts[0].as_ref().expect("bounds").bounds,
         [-12.0, -8.0, 34.0, 16.0]
+    );
+}
+
+#[test]
+fn the_default_sprite_has_no_prefix_and_others_take_their_id() {
+    let style: crate::style::Style = serde_json::from_value(serde_json::json!({
+        "version": 8, "sources": {}, "layers": [],
+        "sprite": [
+            {"id": "default", "url": "https://a.test/one"},
+            {"id": "night", "url": "https://a.test/two"}
+        ]
+    }))
+    .expect("style parses");
+    assert_eq!(
+        super::load::sprite_sources(&style),
+        [
+            (String::new(), "https://a.test/one".to_string()),
+            ("night:".to_string(), "https://a.test/two".to_string())
+        ]
     );
 }

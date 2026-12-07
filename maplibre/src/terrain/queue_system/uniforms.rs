@@ -131,7 +131,7 @@ pub(super) fn tile_uniforms(
                 .dem_texture(Some(dem_coords))
                 .size
                 .width
-                .saturating_sub(2))
+                .saturating_sub(4))
             .max(1) as f32,
         ),
         None => (Matrix4::identity(), [0.0; 4], 1.0),
@@ -212,15 +212,21 @@ pub(super) fn prepare_tiles(
     style: &Style,
     view_state: &ViewState,
     terrain: &TerrainResources,
-    dem: &DemSource,
+    (dem, skirts): (&DemSource, crate::terrain::TerrainSkirts),
 ) -> PreparedTerrain {
     let (specs, drape_sources) = targets;
     let zoom = view_state.zoom();
     let gpu_view_projection = view_state.gpu_view_projection();
     let fog = terrain_fog(style, view_state);
-    let skirt_length = view_state.body().circumference_meters()
-        / 2_f64.powf(zoom.value().max(0.0))
-        / super::SKIRT_DIVISOR;
+    let skirt_length = match skirts {
+        crate::terrain::TerrainSkirts::Auto => {
+            view_state.body().circumference_meters()
+                / 2_f64.powf(zoom.value().max(0.0))
+                / super::SKIRT_DIVISOR
+        }
+        // A skirt of no length folds onto the tile edge and covers no pixel.
+        crate::terrain::TerrainSkirts::None => 0.0,
+    };
     let mut uniforms = Vec::with_capacity(specs.len());
     let mut sources = Vec::with_capacity(specs.len());
     for (spec, drape_source) in specs.iter().zip(drape_sources) {
@@ -247,6 +253,47 @@ pub(super) fn prepare_tiles(
         sources.push((dem_coords, spec.coords, drape_source));
     }
     PreparedTerrain { uniforms, sources }
+}
+
+/// Adds a draw of each surface tile for every copy of the world that shows it, shifted over by
+/// the copy's whole worlds. Returns the draws' sources and the coordinates, beyond the grid for a
+/// copy, each is placed at.
+pub(super) fn with_world_copies(
+    uniforms: &mut Vec<TerrainTileUniforms>,
+    sources: Vec<TileSources>,
+    copies: Option<&std::collections::HashMap<WorldTileCoords, Vec<i32>>>,
+    view: &ViewState,
+) -> (Vec<TileSources>, Vec<WorldTileCoords>) {
+    let mut placed: Vec<WorldTileCoords> = sources.iter().map(|(_, coords, _)| *coords).collect();
+    let mut all = sources;
+    let Some(copies) = copies else {
+        return (all, placed);
+    };
+    let projection = view.gpu_view_projection();
+    let zoom = view.zoom();
+    for index in 0..all.len() {
+        let coords = all[index].1;
+        let Some(wraps) = copies.get(&coords) else {
+            continue;
+        };
+        let bounds = crate::coords::ZOOM_BOUNDS[usize::from(u8::from(coords.z))] as i32;
+        for wrap in wraps {
+            let shifted = WorldTileCoords {
+                x: coords.x + wrap * bounds,
+                ..coords
+            };
+            let mut block = uniforms[index];
+            block.transform = projection
+                .to_model_view_projection(shifted.transform_for_zoom(zoom))
+                .downcast()
+                .into();
+            block.tile_mercator_coords[0] += *wrap as f32;
+            uniforms.push(block);
+            all.push(all[index]);
+            placed.push(shifted);
+        }
+    }
+    (all, placed)
 }
 
 fn surface_uniforms(

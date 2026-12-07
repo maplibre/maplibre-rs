@@ -2,13 +2,18 @@
 
 use crate::{
     context::MapContext,
-    raster::{render_commands::DrawRasterTiles, resource::RasterResources},
+    raster::{
+        cross_fade::RasterCrossFade, paint::RasterUniforms, render_commands::DrawRasterTiles,
+        resource::RasterResources,
+    },
     render::{
         eventually::{Eventually, Eventually::Initialized},
         render_commands::DrawMasks,
         render_phase::{DrawState, LayerItem, ProjectionBinding, RenderPhase, TileMaskItem},
         tile_view_pattern::WgpuTileViewPattern,
+        Renderer,
     },
+    style::layer::{LayerPaint, RasterPaint},
     tcs::{
         system::{SystemError, SystemResult},
         tiles::Tile,
@@ -20,17 +25,46 @@ pub fn queue_system(
         style,
         view_state,
         world,
+        renderer: Renderer { device, queue, .. },
         ..
     }: &mut MapContext,
 ) -> SystemResult {
+    let departing_opacity: std::collections::HashMap<String, f32> = world
+        .resources
+        .get::<RasterCrossFade>()
+        .map(|fade| {
+            style
+                .layers
+                .iter()
+                .filter_map(|layer| {
+                    let departing = fade.departing(layer.source.as_deref())?;
+                    Some((layer.id.clone(), departing.opacity))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let Some((Initialized(tile_view_pattern), Initialized(raster_resources))) =
-        world.resources.query::<(
-            &Eventually<WgpuTileViewPattern>,
-            &Eventually<RasterResources>,
+        world.resources.query_mut::<(
+            &mut Eventually<WgpuTileViewPattern>,
+            &mut Eventually<RasterResources>,
         )>()
     else {
         return Err(SystemError::Dependencies);
     };
+    for layer in style.layers.iter().filter(|layer| layer.type_ == "raster") {
+        let mut uniforms = match &layer.paint {
+            Some(LayerPaint::Raster(paint)) => {
+                RasterUniforms::from_paint(paint, view_state.zoom().value())
+            }
+            _ => RasterUniforms::from_paint(&RasterPaint::default(), 0.0),
+        };
+        uniforms.align = crate::raster::paint::pixel_alignment(view_state);
+        raster_resources.write_layer_paint(device, queue, &layer.id, &uniforms);
+        if let Some(opacity) = departing_opacity.get(&layer.id) {
+            uniforms.opacity *= opacity;
+            raster_resources.write_departing_paint(device, queue, &layer.id, &uniforms);
+        }
+    }
 
     let mut items = Vec::new();
     let uses_globe = style.projection.as_ref().is_some_and(|specification| {
@@ -100,6 +134,10 @@ fn source_draws(
         source_shape: source_shape.clone(),
         generate_borders: false,
     });
+    if source_shape.is_drawn_within_another() {
+        // It draws inside the mask of the tile it is drawn over.
+        masks.clear();
+    }
     let mut layers = Vec::with_capacity(if uses_globe { 2 } else { 1 });
     if uses_globe {
         layers.push(LayerItem {
@@ -112,6 +150,7 @@ fn source_draws(
                 coords: source_shape.coords(),
             },
             source_shape: source_shape.clone(),
+            run: None,
         });
     }
     layers.push(LayerItem {
@@ -124,6 +163,7 @@ fn source_draws(
             coords: source_shape.coords(),
         },
         source_shape: source_shape.clone(),
+        run: None,
     });
     (layers, masks)
 }

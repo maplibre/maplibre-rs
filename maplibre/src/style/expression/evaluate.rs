@@ -6,6 +6,9 @@ use thiserror::Error;
 
 use super::{
     ast::{Expression, FeatureProperty, Global},
+    collation::{is_supported_script, Collation},
+    geometry::{Geometry, GEOMETRY_PROPERTY},
+    number_format,
     value::{Type, Value},
 };
 
@@ -21,6 +24,8 @@ pub struct EvaluationContext<'a> {
     pub elevation: f64,
     /// Density of a heatmap at the colour being looked up, for `heatmap-density`.
     pub heatmap_density: f64,
+    /// How far along its line the colour being looked up lies, for `line-progress`.
+    pub line_progress: f64,
     /// Properties of the feature; none when the expression is not evaluated for a feature.
     pub properties: Option<&'a FeatureProperties>,
     /// Geometry kind of the feature, as `geometry-type` reports it.
@@ -29,6 +34,21 @@ pub struct EvaluationContext<'a> {
     pub id: Option<&'a Value>,
     /// Map-level state read by `global-state`; the map keeps none, so it is normally absent.
     pub global_state: Option<&'a FeatureProperties>,
+    /// The images a layout can draw, which `image` expressions are checked against; absent when
+    /// every image is assumed to exist.
+    pub available_images: Option<&'a dyn ImageSet>,
+}
+
+/// A set of image names.
+pub trait ImageSet: std::fmt::Debug {
+    /// Whether an image of that name exists.
+    fn contains_image(&self, name: &str) -> bool;
+}
+
+impl<V: std::fmt::Debug> ImageSet for HashMap<String, V> {
+    fn contains_image(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
 }
 
 impl<'a> EvaluationContext<'a> {
@@ -48,6 +68,12 @@ impl<'a> EvaluationContext<'a> {
             ..Self::default()
         }
     }
+}
+
+/// The geometry a feature carries in its properties, when it carries one.
+fn feature_geometry(context: &EvaluationContext<'_>) -> Option<Geometry> {
+    let text = context.properties?.get(GEOMETRY_PROPERTY)?.as_str()?;
+    Geometry::from_geojson(&serde_json::from_str(text).ok()?)
 }
 
 /// Why an expression could not produce a value.
@@ -122,6 +148,7 @@ impl Expression {
             Self::Global(Global::Zoom) => Ok(Value::Number(context.zoom)),
             Self::Global(Global::Elevation) => Ok(Value::Number(context.elevation)),
             Self::Global(Global::HeatmapDensity) => Ok(Value::Number(context.heatmap_density)),
+            Self::Global(Global::LineProgress) => Ok(Value::Number(context.line_progress)),
             Self::GlobalState(key) => Ok(context
                 .global_state
                 .and_then(|state| state.get(key))
@@ -209,12 +236,77 @@ impl Expression {
                 left,
                 right,
                 untyped,
-            } => compare(
-                *operator,
-                left.evaluate(context)?,
-                right.evaluate(context)?,
-                *untyped,
-            ),
+                collator,
+            } => {
+                let collation = match collator {
+                    Some(collator) => match collator.evaluate(context)? {
+                        Value::Collator(collation) => Some(collation),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                compare(
+                    *operator,
+                    left.evaluate(context)?,
+                    right.evaluate(context)?,
+                    *untyped,
+                    collation.as_ref(),
+                )
+            }
+            Self::Collator {
+                case_sensitive,
+                diacritic_sensitive,
+                locale,
+            } => Ok(Value::Collator(Collation {
+                case_sensitive: case_sensitive.evaluate(context)?.truthy(),
+                diacritic_sensitive: diacritic_sensitive.evaluate(context)?.truthy(),
+                locale: match locale {
+                    Some(locale) => locale.evaluate(context)?.as_str().map(str::to_owned),
+                    None => None,
+                },
+            })),
+            Self::Within(area) => Ok(Value::Bool(
+                feature_geometry(context).is_some_and(|geometry| geometry.is_within(area)),
+            )),
+            Self::Distance(other) => Ok(Value::Number(
+                feature_geometry(context)
+                    .and_then(|geometry| geometry.distance_to(other))
+                    .unwrap_or(-1.0),
+            )),
+            Self::NumberFormat { input, options } => {
+                let number = expect_number(input.evaluate(context)?)?;
+                let read = |name: &str| -> Result<Option<Value>> {
+                    options
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, option)| option.evaluate(context))
+                        .transpose()
+                };
+                let digits = |value: Option<Value>| {
+                    value
+                        .and_then(|value| value.as_number())
+                        .map(|digits| digits.clamp(0.0, 20.0) as usize)
+                };
+                let currency =
+                    read("currency")?.and_then(|value| value.as_str().map(str::to_owned));
+                let min = digits(read("min-fraction-digits")?);
+                let max = digits(read("max-fraction-digits")?);
+                Ok(Value::String(number_format::format(
+                    number,
+                    currency.as_deref(),
+                    min,
+                    max,
+                )))
+            }
+            Self::ResolvedLocale(collator) => Ok(match collator.evaluate(context)? {
+                Value::Collator(collation) => Value::String(collation.resolved_locale().to_owned()),
+                _ => Value::Null,
+            }),
+            Self::IsSupportedScript(text) => Ok(Value::Bool(
+                text.evaluate(context)?
+                    .as_str()
+                    .is_none_or(is_supported_script),
+            )),
             Self::All(operands) => {
                 for operand in operands {
                     if !expect_bool(operand.evaluate(context)?)? {
@@ -315,6 +407,14 @@ impl Expression {
                     }
                 }
                 Ok(Value::Null)
+            }
+            Self::Image(name) => {
+                let name = name.evaluate(context)?;
+                let available = match (&name, context.available_images) {
+                    (Value::String(name), Some(images)) => images.contains_image(name),
+                    _ => true,
+                };
+                Ok(if available { name } else { Value::Null })
             }
             Self::Coerce { coercion, operands } => coerce(*coercion, operands, context),
             Self::ToRgba(operand) => {

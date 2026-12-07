@@ -7,9 +7,12 @@
 //! crate's `tests` directory pins them.
 
 mod ast;
+mod collation;
 mod evaluate;
+mod geometry;
 mod interpolation;
 mod legacy;
+mod number_format;
 mod parse;
 mod value;
 
@@ -17,13 +20,17 @@ pub use ast::{
     Arithmetic, Coercion, Comparison, Expression, FeatureProperty, Global, MathFunction,
     StringFunction,
 };
-pub use evaluate::{EvaluationContext, EvaluationError, FeatureProperties};
+pub use evaluate::{EvaluationContext, EvaluationError, FeatureProperties, ImageSet};
+pub use geometry::{Geometry, GEOMETRY_PROPERTY};
 pub use interpolation::{interpolate_number, ColorSpace, Interpolation};
 pub use legacy::{
     convert_filter, convert_function, convert_token_string, is_expression_filter,
     LegacyPropertySpec, PropertyKind,
 };
-pub use parse::{is_expression, ParseError};
+pub use parse::{
+    is_expression, ParseError, FEATURE_STATE_PREFIX, FIELD as FORMAT_FIELD, FORMATTED_START,
+    IMAGE_PLACEHOLDER as FORMAT_IMAGE, SECTION as FORMAT_SECTION,
+};
 use parse::{Annotation, Parser};
 pub use value::{js_number, Color, Type, Value};
 

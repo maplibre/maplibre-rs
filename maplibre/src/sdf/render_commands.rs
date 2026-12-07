@@ -3,7 +3,6 @@ use crate::{
         eventually::{Eventually, Eventually::Initialized},
         projection::ProjectionGpuResources,
         render_phase::{PhaseItem, RenderCommand, RenderCommandResult, TranslucentItem},
-        INDEX_FORMAT,
     },
     sdf::{textures::SymbolTextures, SymbolBufferPool, SymbolPipeline},
     tcs::world::World,
@@ -14,7 +13,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetSymbolPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(symbol_pipeline), Initialized(projection_resources))) =
             world.resources.query::<(
@@ -43,7 +42,7 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
     fn render<'w>(
         world: &'w World,
         item: &TranslucentItem,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(symbol_buffer_pool), covering, Initialized(pipeline))) =
             world.resources.query::<(
@@ -90,16 +89,11 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
 
         pass.set_stencil_reference(reference);
 
-        pass.set_index_buffer(
-            symbol_buffer_pool.indices().slice(index_range),
-            INDEX_FORMAT,
-        );
-        pass.set_vertex_buffer(
-            0,
-            symbol_buffer_pool
-                .vertices()
-                .slice(entry.vertices_buffer_range()),
-        );
+        let whole = world
+            .resources
+            .get::<crate::render::tracked_pass::DrawCapabilities>()
+            .is_some_and(|capabilities| capabilities.base_vertex);
+        let (first, base_vertex) = symbol_buffer_pool.bind_layer(pass, entry, (3, whole));
         pass.set_vertex_buffer(1, covering.buffer.slice(tile_view_pattern_buffer));
         pass.set_vertex_buffer(
             2,
@@ -107,31 +101,32 @@ impl RenderCommand<TranslucentItem> for DrawSymbol {
                 .metadata()
                 .slice(entry.layer_metadata_buffer_range()),
         );
-        pass.set_vertex_buffer(
-            3,
-            symbol_buffer_pool
-                .feature_metadata()
-                .slice(entry.feature_metadata_buffer_range()),
+        draw_indices(
+            pass,
+            pipeline,
+            (
+                first..first + entry.indices_range().len() as u32,
+                base_vertex,
+            ),
+            binding.separate_halo,
         );
-
-        draw_indices(pass, pipeline, entry.indices_range(), binding.separate_halo);
         RenderCommandResult::Success
     }
 }
 
 fn draw_indices<'w>(
-    pass: &mut wgpu::RenderPass<'w>,
+    pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     pipeline: &'w SymbolPipeline,
-    indices: std::ops::Range<u32>,
+    (indices, base_vertex): (std::ops::Range<u32>, i32),
     separate_halo: bool,
 ) {
     if separate_halo {
         // All halos must precede fills so an adjacent glyph cannot cover a finished stroke.
         pass.set_pipeline(&pipeline.halo);
-        pass.draw_indexed(indices.clone(), 0, 0..1);
+        pass.draw_indexed(indices.clone(), base_vertex, 0..1);
         pass.set_pipeline(&pipeline.fill);
     }
-    pass.draw_indexed(indices, 0, 0..1);
+    pass.draw_indexed(indices, base_vertex, 0..1);
 }
 
 pub type DrawSymbols = (SetSymbolPipeline, DrawSymbol);

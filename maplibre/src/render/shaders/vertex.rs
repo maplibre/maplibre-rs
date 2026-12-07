@@ -14,8 +14,16 @@ pub struct ShaderVertex {
     pub normal: Vec2f32,
     /// Distance along a stroked path, in tile units.
     pub distance: f32,
-    /// Height above the body datum for spatial lines; a negative sentinel keeps cartographic draping.
+    /// Height above the body datum for spatial lines; a float below -1e20 keeps cartographic
+    /// draping and then carries a stroke's side, gap width and blur.
     pub elevation: f32,
+    /// Distance along the ring of an extruded wall, in tile units; a stroke packs its
+    /// per-feature width and offset here instead. Zero elsewhere.
+    pub edge_distance: f32,
+    /// For a vertex of a subdivided circle or heatmap kernel, one plus the packed position of
+    /// its corner on an eight-by-eight grid; zero where the shader decodes the corner from the
+    /// vertex index.
+    pub corner_code: f32,
 }
 
 impl ShaderVertex {
@@ -26,6 +34,8 @@ impl ShaderVertex {
             normal,
             distance: 0.0,
             elevation: -1e30,
+            edge_distance: 0.0,
+            corner_code: 0.0,
         }
     }
 }
@@ -55,6 +65,12 @@ pub struct SDFShaderFeatureMetadata {
     /// Where a glyph placed along a line sits: the offset of its centre from the vertex anchor
     /// in tile units, its direction in radians, and 1 when the glyph has such a pose.
     pub pose: [f32; 4],
+    /// Fill colour of the symbol's text or icon, straight alpha, evaluated for its feature.
+    pub color: [f32; 4],
+    /// Halo colour of the text or icon.
+    pub halo: [f32; 4],
+    /// Size, halo width, halo blur and opacity of the text or icon.
+    pub params: [f32; 4],
 }
 
 /// Per-layer instance record shared across tile pipelines.

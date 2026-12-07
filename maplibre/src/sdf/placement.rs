@@ -79,8 +79,33 @@ pub(super) fn screen_boxes(
     projection: &ShaderProjectionData,
     uniforms: &SymbolUniforms,
 ) -> Option<[Option<[f64; 4]>; 2]> {
+    screen_boxes_shifted(
+        layer, feature, elevation, view, projection, uniforms, [0.0; 2],
+    )
+}
+
+/// [`screen_boxes`] with the text moved by `text_shift` layout pixels along its own axes before
+/// it is projected, so that a label lying on the map is foreshortened like the rest of it.
+pub(super) fn screen_boxes_shifted(
+    layer: &SymbolLayerData,
+    feature: &Feature,
+    elevation: f32,
+    view: &ViewState,
+    projection: &ShaderProjectionData,
+    uniforms: &SymbolUniforms,
+    text_shift: [f32; 2],
+) -> Option<[Option<[f64; 4]>; 2]> {
     let mut result: [Option<[f64; 4]>; 2] = [None, None];
-    for part in feature.parts.into_iter().flatten() {
+    for mut part in feature.parts.into_iter().flatten() {
+        if part.text {
+            let [x, y] = text_shift.map(f64::from);
+            part.bounds = [
+                part.bounds[0] + x,
+                part.bounds[1] + y,
+                part.bounds[2] + x,
+                part.bounds[3] + y,
+            ];
+        }
         let placement = Placement {
             coords: layer.coords,
             anchor: [
@@ -92,7 +117,19 @@ pub(super) fn screen_boxes(
             projection,
             uniforms,
         };
-        let bounds = placement.bounds(&part)?;
+        let mut bounds = placement.bounds(&part)?;
+        // A translation in viewport axes moves the box on the screen.
+        let shift = if part.text {
+            [uniforms.translate[0], uniforms.translate[1]]
+        } else {
+            [uniforms.translate[2], uniforms.translate[3]]
+        };
+        bounds = [
+            bounds[0] + f64::from(shift[0]),
+            bounds[1] + f64::from(shift[1]),
+            bounds[2] + f64::from(shift[0]),
+            bounds[3] + f64::from(shift[1]),
+        ];
         let padding = f64::from(if part.text {
             uniforms.placement[0]
         } else {
@@ -112,6 +149,39 @@ pub(super) fn screen_boxes(
         }));
     }
     Some(result)
+}
+
+/// The factor the text's pixel offsets grow by at the anchor: a viewport-aligned label nearer
+/// the camera than the view center is drawn larger, and its anchor shift with it.
+pub(super) fn text_perspective_scale(
+    layer: &SymbolLayerData,
+    feature: &Feature,
+    elevation: f32,
+    view: &ViewState,
+    projection: &ShaderProjectionData,
+    uniforms: &SymbolUniforms,
+) -> f64 {
+    let alignment = uniforms.text_layout;
+    if view.has_external_view() {
+        return 1.0;
+    }
+    let height = f64::from(elevation) * f64::from(alignment[3]);
+    let anchor = [
+        f64::from(feature.text_anchor.x),
+        f64::from(feature.text_anchor.y),
+    ];
+    let Some(clip) =
+        project(layer.coords, anchor, height, view, projection).filter(|clip| clip.w > 0.0)
+    else {
+        return 1.0;
+    };
+    let center = f64::from(projection.center_clip_w);
+    let ratio = if alignment[0] > 0.5 {
+        clip.w / center
+    } else {
+        center / clip.w
+    };
+    (0.5 + 0.5 * ratio).clamp(0.0, 4.0)
 }
 
 /// Where the glyphs of a line label go this frame.
@@ -254,6 +324,58 @@ pub(super) fn line_glyph_boxes(
         .collect()
 }
 
+/// The screen angle of a text's own axis, which a variable anchor's shift turns with.
+pub(super) fn text_rotation(
+    layer: &SymbolLayerData,
+    feature: &Feature,
+    elevation: f32,
+    view: &ViewState,
+    projection: &ShaderProjectionData,
+    uniforms: &SymbolUniforms,
+) -> f64 {
+    let alignment = uniforms.text_layout;
+    let Some(part) = feature.parts.into_iter().flatten().find(|part| part.text) else {
+        return 0.0;
+    };
+    let placement = Placement {
+        coords: layer.coords,
+        anchor: [
+            f64::from(feature.text_anchor.x),
+            f64::from(feature.text_anchor.y),
+        ],
+        elevation: f64::from(elevation),
+        view,
+        projection,
+        uniforms,
+    };
+    let height = f64::from(elevation) * f64::from(alignment[3]) + part.height;
+    let Some(clip) = project(layer.coords, placement.anchor, height, view, projection) else {
+        return 0.0;
+    };
+    let rotation = if alignment[0] > 0.5 {
+        // A map-plane shift lands turned by the screen direction of the text's own axis.
+        let angle = f64::from(alignment[2]) + part.angle;
+        project(
+            layer.coords,
+            [
+                placement.anchor[0] + angle.cos() * 16.0,
+                placement.anchor[1] + angle.sin() * 16.0,
+            ],
+            height,
+            view,
+            projection,
+        )
+        .map(|tangent| {
+            let dx = (tangent.x / tangent.w - clip.x / clip.w) * view.width();
+            let dy = -(tangent.y / tangent.w - clip.y / clip.w) * view.height();
+            dy.atan2(dx)
+        })
+    } else {
+        placement.angle(&part, alignment, height, clip)
+    };
+    rotation.unwrap_or(0.0)
+}
+
 struct Placement<'a> {
     coords: WorldTileCoords,
     anchor: [f64; 2],
@@ -287,12 +409,23 @@ impl Placement<'_> {
             f64::from(self.projection.center_clip_w) / clip.w
         };
         let scale = (0.5 + 0.5 * ratio).clamp(0.0, 4.0) * f64::from(size);
-        let angle = self.angle(part, alignment, height, clip)?;
+        // GL JS bounds an icon by its box before any rotation along a line or with the map; the
+        // icon's own `icon-rotate` is already in the bounds.
+        let angle = if part.text {
+            self.angle(part, alignment, height, clip)?
+        } else {
+            0.0
+        };
+        // A viewport-aligned box grows with the perspective, padding included, as GL JS scales it.
         let padding = f64::from(if part.text {
             self.uniforms.placement[0]
         } else {
             self.uniforms.placement[1]
-        });
+        }) * if alignment[0] > 0.5 {
+            1.0
+        } else {
+            (0.5 + 0.5 * ratio).clamp(0.0, 4.0)
+        };
         let mut result = [
             f64::INFINITY,
             f64::INFINITY,

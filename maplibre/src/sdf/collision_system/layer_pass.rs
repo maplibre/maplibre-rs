@@ -6,14 +6,18 @@ use crate::{
     render::shaders::SDFShaderFeatureMetadata,
     sdf::{
         collision_grid::CollisionGrid,
-        line_glyphs::GlyphPose,
         paint::SymbolUniforms,
         placement::{
-            line_glyph_boxes, line_glyph_poses, screen_boxes, symbol_elevation, LinePoses,
+            line_glyph_boxes, line_glyph_poses, screen_boxes, symbol_elevation,
+            text_perspective_scale, text_rotation, LinePoses,
         },
         query::{PlacedSymbol, PlacedSymbols},
     },
 };
+
+mod anchors;
+mod metadata;
+use metadata::write_feature_metadata;
 
 type OrderedFeature<'a> = (usize, usize, &'a crate::sdf::Feature, bool);
 
@@ -42,12 +46,11 @@ fn ordered_features<'a>(
             )
         })
         .collect();
-    features.sort_by(|(pa, _, a, av), (pb, _, b, bv)| {
+    features.sort_by(|(pa, _, a, _), (pb, _, b, _)| {
         a.data
             .sort_key
             .total_cmp(&b.data.sort_key)
             .then_with(|| pa.cmp(pb))
-            .then_with(|| bv.cmp(av))
     });
     features
 }
@@ -64,9 +67,16 @@ struct LayerFrame<'a> {
 
 /// The GPU-visible outcome of placing one feature.
 struct FeaturePlacement {
+    /// Where the text sits relative to its laid-out anchor, in layout pixels, when a later
+    /// `text-variable-anchor` was the first to fit.
+    text_shift: [f32; 2],
+    /// The `text-variable-anchor` entry the text took.
+    anchor: usize,
     opacity: [f32; 2],
     ground: f32,
     line: Option<LinePoses>,
+    /// Whether the label found a place this frame, which its fade may not show yet.
+    placed: bool,
 }
 
 /// Places the features of one style layer across every visible tile together, in ascending
@@ -95,22 +105,54 @@ pub(super) fn place_layer(
         zoom_limits,
     };
     for (position, feature_index, feature, was_visible) in ordered_features(layers, history) {
+        // A second way of writing a label is placed with the first, and only when that finds
+        // no place.
+        if feature.fallback {
+            continue;
+        }
         let layer = layers[position];
-        let outcome = frame.place_feature(
-            (layer, feature, feature_index, was_visible),
-            (&mut *boxes, &mut *placed, &mut *history),
-        );
-        write_feature_metadata(
-            layer,
-            feature,
-            outcome.opacity,
-            outcome.ground,
-            match &outcome.line {
-                Some(LinePoses::Poses(poses)) => Some(poses.as_slice()),
-                _ => None,
-            },
-            &mut metadata[position],
-        );
+        let mut next = Some((feature_index, feature, was_visible, false));
+        while let Some((index, feature, was_visible, suppressed)) = next.take() {
+            let frame = LayerFrame {
+                uniforms: frame.uniforms.with_feature_sizes(
+                    paint,
+                    &feature.data.properties,
+                    view_state.style_zoom().value(),
+                ),
+                ..frame
+            };
+            let outcome = frame.place_feature(
+                (layer, feature, index, was_visible, suppressed),
+                (&mut *boxes, &mut *placed, &mut *history),
+            );
+            write_feature_metadata(
+                layer,
+                feature,
+                (outcome.opacity, outcome.text_shift, outcome.anchor),
+                outcome.ground,
+                match &outcome.line {
+                    Some(LinePoses::Poses(poses)) => Some(poses.as_slice()),
+                    _ => None,
+                },
+                (
+                    paint,
+                    view_state.style_zoom().value(),
+                    &mut metadata[position],
+                ),
+            );
+            next = layer
+                .features
+                .get(index + 1)
+                .filter(|other| other.fallback)
+                .map(|other| {
+                    (
+                        index + 1,
+                        other,
+                        history.was_visible(layer, other),
+                        suppressed || outcome.placed,
+                    )
+                });
+        }
     }
     metadata
 }
@@ -123,12 +165,15 @@ impl LayerFrame<'_> {
         [self.zoom_limits[0] - margin, self.zoom_limits[1] + margin]
     }
 
+    /// The rectangles with the text moved to the first anchor of `text-variable-anchor` that
+    /// fits, and that move in layout pixels; the first anchor when none does.
     fn place_feature(
         &self,
-        (layer, feature, feature_index, was_visible): (
+        (layer, feature, feature_index, was_visible, suppressed): (
             &crate::sdf::SymbolLayerData,
             &crate::sdf::Feature,
             usize,
+            bool,
             bool,
         ),
         (boxes, placed, history): (
@@ -158,7 +203,8 @@ impl LayerFrame<'_> {
                 &self.uniforms,
             )
         });
-        let shown = relevance > 0.0
+        let shown = !suppressed
+            && relevance > 0.0
             && !matches!(line, Some(LinePoses::DoesNotFit))
             && !crate::sdf::placement::buried_in_terrain(self.world, layer, feature, ground)
             && local_zoom_visible(
@@ -179,13 +225,38 @@ impl LayerFrame<'_> {
             ([None, None], Vec::new())
         };
         let rules = rules::PlacementRules::new(self.paint, &feature.data.properties, zoom);
-        let visible = rules.place_along_line(
-            rectangles,
-            &glyph_boxes,
-            boxes,
-            [view_state.width(), view_state.height()],
+        let viewport = [view_state.width(), view_state.height()];
+        let (rectangles, text_shift, anchor) = self.first_fitting_anchor(
+            (
+                layer,
+                feature,
+                ground,
+                history.previous_anchor(layer, feature),
+            ),
+            (rectangles, &glyph_boxes),
+            (&rules, &*boxes, viewport),
+            (
+                text_perspective_scale(
+                    layer,
+                    feature,
+                    ground,
+                    view_state,
+                    projection,
+                    &self.uniforms,
+                ),
+                text_rotation(
+                    layer,
+                    feature,
+                    ground,
+                    view_state,
+                    projection,
+                    &self.uniforms,
+                ),
+            ),
         );
+        let visible = rules.place_along_line(rectangles, &glyph_boxes, boxes, viewport);
         let opacity = history.opacity(layer, feature, visible);
+        history.remember_anchor(layer, feature, visible[0].then_some(anchor));
         if visible.iter().any(|v| *v) && opacity.iter().any(|v| *v > 0.0) {
             placed.0.push(PlacedSymbol {
                 coords: layer.coords,
@@ -196,6 +267,9 @@ impl LayerFrame<'_> {
             });
         }
         FeaturePlacement {
+            placed: visible.iter().any(|v| *v),
+            text_shift,
+            anchor,
             opacity: opacity.map(|value| value * relevance),
             ground,
             line,
@@ -235,73 +309,6 @@ fn label_boxes(
     }
     (rectangles, glyphs)
 }
-
-fn write_feature_metadata(
-    layer: &crate::sdf::SymbolLayerData,
-    feature: &crate::sdf::Feature,
-    opacity: [f32; 2],
-    ground: f32,
-    poses: Option<&[GlyphPose]>,
-    metadata: &mut [SDFShaderFeatureMetadata],
-) {
-    for index in feature.indices.clone() {
-        let kind = layer
-            .buffer
-            .buffer
-            .indices
-            .get(index)
-            .and_then(|index| layer.buffer.buffer.vertices.get(*index as usize))
-            .map_or(0, |vertex| usize::from(vertex.a_data[2] != 0));
-        if let Some(vertex) = layer
-            .buffer
-            .buffer
-            .indices
-            .get(index)
-            .and_then(|index| metadata.get_mut(*index as usize))
-        {
-            *vertex = SDFShaderFeatureMetadata {
-                opacity: opacity[kind],
-                elevation: ground,
-                pose: [0.0; 4],
-            };
-        }
-    }
-    if let (Some(line), Some(poses)) = (&feature.line, poses) {
-        write_glyph_poses(layer, line, poses, metadata);
-    }
-}
-
-/// Puts each glyph's six indices' vertices at its pose along the line.
-fn write_glyph_poses(
-    layer: &crate::sdf::SymbolLayerData,
-    line: &crate::sdf::LineLabel,
-    poses: &[GlyphPose],
-    metadata: &mut [SDFShaderFeatureMetadata],
-) {
-    let buffer = &layer.buffer.buffer;
-    for (glyph, pose) in poses.iter().enumerate() {
-        let first = line.first_glyph_index + glyph * 6;
-        for index in first..first + 6 {
-            let Some(vertex_index) = buffer.indices.get(index).map(|index| *index as usize) else {
-                continue;
-            };
-            let (Some(vertex), Some(entry)) = (
-                buffer.vertices.get(vertex_index),
-                metadata.get_mut(vertex_index),
-            ) else {
-                continue;
-            };
-            // The vertex anchor is the label anchor rounded to whole tile units.
-            entry.pose = [
-                pose.point[0] - vertex.a_pos_offset[0] as f32,
-                pose.point[1] - vertex.a_pos_offset[1] as f32,
-                pose.angle,
-                1.0,
-            ];
-        }
-    }
-}
-
 fn local_zoom_visible(
     coords: WorldTileCoords,
     feature: &crate::sdf::Feature,
@@ -341,11 +348,11 @@ pub(super) fn empty_metadata(layer: &crate::sdf::SymbolLayerData) -> Vec<SDFShad
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::panic)]
-    use super::*;
+    use super::{metadata::write_glyph_poses, *};
     use crate::{
         coords::ZoomLevel,
         render::shaders::ShaderSymbolVertex,
-        sdf::{Feature, LineLabel},
+        sdf::{line_glyphs::GlyphPose, Feature, LineLabel},
         vector::tessellation::OverAlignedVertexBuffer,
     };
 

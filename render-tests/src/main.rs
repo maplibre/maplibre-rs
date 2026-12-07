@@ -23,12 +23,21 @@ use std::{
 use maplibre::platform::run_multithreaded;
 use serde_json::Value;
 
+mod camera_options;
 mod comparison;
+mod image_sources;
+mod operations;
 mod paths;
+mod pattern_images;
+mod queries;
 mod render_case;
 mod report;
 mod source_loading;
 mod source_tiles;
+mod symbol_assets;
+mod tilesets;
+mod transitions;
+mod vector_feature_state;
 
 use paths::{collect_tests, workspace_templates_dir, workspace_tests_dir};
 use render_case::run_test_inner;
@@ -46,6 +55,26 @@ struct TestMeta {
     max_diff: f64,
     /// Largest pitch the fixture may request, as GL JS passes `maxPitch` to the map.
     max_pitch: Option<f64>,
+    /// Physical pixels per logical pixel; the reference image is that many times larger.
+    pixel_ratio: f64,
+    /// Whether the padding edges and padded center are drawn over the frame.
+    show_padding: bool,
+    /// Whether each layer counts its draws instead of shading, as `showOverdrawInspector` asks.
+    show_overdraw: bool,
+    /// The test metadata of a query fixture, which carries `queryGeometry`.
+    query: Option<serde_json::Map<String, Value>>,
+    /// Whether terrain tiles hang skirts, from `terrainSkirtLength`.
+    terrain_skirts: maplibre::terrain::TerrainSkirts,
+    /// Camera padding left by the fixture's operations.
+    padding: camera_options::Padding,
+    /// Elevation the fixture pins the camera's center at.
+    center_elevation: Option<f64>,
+    /// Sources whose tiles stop loading, with the zoom the camera was at when they were paused.
+    paused_tiles: std::collections::HashMap<String, f64>,
+    /// The zoom the last `setZoom` left, and when.
+    zoom_change: Option<operations::ZoomChange>,
+    /// Milliseconds the fixture waits in all.
+    waited: f64,
 }
 
 impl Default for TestMeta {
@@ -56,6 +85,16 @@ impl Default for TestMeta {
             comparison_background: None,
             max_diff: 0.02,
             max_pitch: None,
+            pixel_ratio: 1.0,
+            show_padding: false,
+            show_overdraw: false,
+            terrain_skirts: maplibre::terrain::TerrainSkirts::Auto,
+            query: None,
+            padding: camera_options::Padding::default(),
+            center_elevation: None,
+            paused_tiles: std::collections::HashMap::new(),
+            zoom_change: None,
+            waited: 0.0,
         }
     }
 }
@@ -83,8 +122,39 @@ fn parse_test_meta(style_value: &Value) -> TestMeta {
                 ]),
                 _ => None,
             }),
-        max_diff: test.get("max-diff").and_then(Value::as_f64).unwrap_or(0.02),
+        // A fixture that allows more difference than the default says so as `allowed`.
+        max_diff: test
+            .get("max-diff")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| {
+                test.get("allowed")
+                    .and_then(Value::as_f64)
+                    .map_or(0.02, |allowed| allowed.max(0.02))
+            }),
         max_pitch: test.get("maxPitch").and_then(Value::as_f64),
+        pixel_ratio: test
+            .get("pixelRatio")
+            .and_then(Value::as_f64)
+            .filter(|ratio| *ratio > 0.0)
+            .unwrap_or(1.0),
+        show_padding: test
+            .get("showPadding")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        show_overdraw: test
+            .get("showOverdrawInspector")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        query: test.contains_key("queryGeometry").then(|| test.clone()),
+        terrain_skirts: match test.get("terrainSkirtLength").and_then(Value::as_str) {
+            Some("none") => maplibre::terrain::TerrainSkirts::None,
+            _ => maplibre::terrain::TerrainSkirts::Auto,
+        },
+        padding: camera_options::Padding::default(),
+        center_elevation: None,
+        paused_tiles: std::collections::HashMap::new(),
+        zoom_change: None,
+        waited: 0.0,
     }
 }
 

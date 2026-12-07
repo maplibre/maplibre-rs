@@ -4,9 +4,10 @@ use std::{cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc, time::Durati
 
 use image::RgbaImage;
 
+use crate::vector::transferables::LayerIndexed;
 use crate::{
     context::MapContext,
-    coords::{LatLon, WorldCoords, WorldTileCoords, Zoom, TILE_SIZE},
+    coords::{LatLon, WorldCoords, WorldTileCoords, Zoom},
     headless::environment::HeadlessEnvironment,
     io::{
         apc::{Context, IntoMessage, Message, SendError},
@@ -41,13 +42,15 @@ pub use error::HeadlessMapOperationError;
 mod processed;
 mod raster;
 pub mod reference;
+mod style;
 mod symbols;
 #[cfg(test)]
 mod terrain_coverage;
 mod xr;
 
 pub use processed::{
-    process_geojson_layers, process_tile_layers, ProcessedLayers, SymbolLayer, VectorLayer,
+    process_geojson_layers, process_geojson_layers_with_atlas, process_tile_layers,
+    process_tile_layers_with_atlas, ProcessedLayers, SymbolLayer, VectorLayer,
 };
 pub use xr::XrFrameError;
 
@@ -187,7 +190,18 @@ impl HeadlessMap {
         }
         let context = &mut self.map_context;
         let tiles = &mut context.world.tiles;
-        let ProcessedLayers { vector, symbols } = layers;
+        let ProcessedLayers {
+            vector,
+            symbols,
+            indexes,
+        } = layers;
+        for index in indexes {
+            tiles.geometry_index.index_tile(
+                &index.coords(),
+                index.source(),
+                (*index).to_tile_index(),
+            );
+        }
 
         let mut layers_by_tile = BTreeMap::new();
         for layer in vector {
@@ -202,6 +216,7 @@ impl HeadlessMap {
                         buffer: layer.buffer,
                         feature_indices: layer.feature_indices,
                         feature_colors: layer.feature_colors,
+                        feature_sort_keys: layer.feature_sort_keys,
                     },
                 ));
         }
@@ -214,6 +229,7 @@ impl HeadlessMap {
                     done: true,
                     failed: false,
                     layers,
+                    overscaled_zoom: 0,
                 });
         }
 
@@ -223,6 +239,24 @@ impl HeadlessMap {
                 .entry(layer.coords())
                 .or_insert_with(Vec::new)
                 .push((*layer).to_bucket());
+        }
+        // A tile whose only layers are symbols is still a delivered tile, as when a worker
+        // reports it finished, or its labels would never be covered.
+        for coords in symbols_by_tile.keys() {
+            if tiles
+                .query::<&VectorLayerBucketComponent>(*coords)
+                .is_none()
+            {
+                tiles
+                    .spawn_mut(*coords)
+                    .ok_or(HeadlessMapOperationError::InvalidTile { coords: *coords })?
+                    .insert(VectorLayerBucketComponent {
+                        done: true,
+                        failed: false,
+                        layers: Vec::new(),
+                        overscaled_zoom: 0,
+                    });
+            }
         }
         for (coords, layers) in symbols_by_tile {
             tiles
@@ -268,6 +302,16 @@ impl HeadlessMap {
             .world
             .resources
             .get_or_init_mut::<FrameInput>()
+    }
+
+    /// Fill, line and symbol features under a point or box, topmost first, as GL JS
+    /// `queryRenderedFeatures` returns them.
+    pub fn query_rendered_features(
+        &self,
+        geometry: crate::sdf::query::QueryGeometry,
+        options: &crate::sdf::query::QueryOptions,
+    ) -> Result<Vec<crate::query::QueriedFeature>, crate::sdf::query::QueryError> {
+        self.map_context.query_rendered_features(geometry, options)
     }
 
     /// Symbols accepted by placement under a point or box, narrowed by layers and a filter.
@@ -347,6 +391,49 @@ impl HeadlessMap {
             .get_or_init_mut::<crate::render::memory_budget::MemoryBudgetTracker>()
             .update(available_bytes);
         resources.insert(budget);
+    }
+
+    /// Draws at `ratio` physical pixels per logical pixel: the view measures its viewport, and
+    /// so its layout units, in logical pixels while the frame keeps its physical size.
+    pub fn set_pixel_ratio(&mut self, ratio: f64) {
+        let context = &mut self.map_context;
+        let physical = context.renderer.state().surface().size();
+        context.view_state.resize(physical.to_logical(ratio));
+    }
+
+    /// Pads the viewport, which moves the apparent center the camera looks through.
+    pub fn set_padding(&mut self, padding: crate::render::camera::EdgeInsets) {
+        self.map_context.view_state.set_edge_insets(padding);
+    }
+
+    /// Puts the camera's center at `meters` above sea level and holds it there, so terrain under
+    /// the center does not move it.
+    pub fn pin_center_elevation(&mut self, meters: f64) {
+        let view_state = &mut self.map_context.view_state;
+        view_state.set_center_elevation(meters);
+        view_state.freeze_center_elevation();
+    }
+
+    /// What the render passes recorded since the last call: draws, and the state changes they
+    /// recorded or skipped as already bound.
+    pub fn take_render_stats(&self) -> crate::render::tracked_pass::PassStats {
+        self.map_context
+            .world
+            .resources
+            .get::<crate::render::tracked_pass::RenderStats>()
+            .map(crate::render::tracked_pass::RenderStats::take)
+            .unwrap_or_default()
+    }
+
+    /// Fades out raster tiles a camera change left behind, drawing them over the tiles that
+    /// replace them as GL JS does during `raster-fade-duration`.
+    pub fn set_raster_cross_fade(&mut self, fade: crate::raster::cross_fade::RasterCrossFade) {
+        self.map_context.world.resources.insert(fade);
+    }
+
+    /// Whether terrain tiles hang skirts below their edges, as GL JS `terrainSkirtLength`.
+    pub fn set_terrain_skirts(&mut self, skirts: crate::terrain::TerrainSkirts) {
+        self.map_context.world.resources.insert(skirts);
     }
 
     /// Raises the pitch limit and re-applies the style's pitch, which the default limit clamps.
@@ -481,17 +568,38 @@ impl HeadlessMap {
 }
 
 fn initial_view_state(window_size: crate::window::PhysicalSize, style: &Style) -> ViewState {
-    let zoom = Zoom::new(style.zoom.unwrap_or_default());
-    let center = style.center.map_or_else(
-        || WorldCoords::from((TILE_SIZE / 2.0, TILE_SIZE / 2.0)),
-        |center| WorldCoords::from_lat_lon(LatLon::new(center[1], center[0]), zoom),
-    );
+    // The flat world may not be smaller than the viewport is tall, as GL JS constrains the zoom;
+    // a globe may be seen whole.
+    let globe = style
+        .projection
+        .as_ref()
+        .is_some_and(|specification| specification.projection_type.uses_globe_rendering(0.0));
+    let lowest_zoom = if globe {
+        f64::NEG_INFINITY
+    } else {
+        (f64::from(window_size.height()) / crate::coords::TILE_SIZE).log2()
+    };
+    let zoom = Zoom::new(style.zoom.unwrap_or_default().max(lowest_zoom));
+    let center = style.center.unwrap_or_default();
+    let mut center = WorldCoords::from_lat_lon(LatLon::new(center[1], center[0]), zoom);
+    if !globe {
+        // The view may not show past the poles of a flat world, as GL JS constrains the centre.
+        let world = crate::coords::TILE_SIZE * 2_f64.powf(zoom.value());
+        let half = f64::from(window_size.height()) / 2.0;
+        if world > 2.0 * half {
+            center.y = center.y.clamp(half, world - half);
+        }
+    }
     let mut view_state = ViewState::new(
         window_size,
         center,
         zoom,
         cgmath::Deg(style.pitch.unwrap_or_default()),
-        cgmath::Rad(0.6435011087932844),
+        style
+            .vertical_field_of_view
+            .map_or(cgmath::Rad(0.6435011087932844), |degrees| {
+                cgmath::Rad::from(cgmath::Deg(degrees))
+            }),
     );
     view_state
         .camera_mut()

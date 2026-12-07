@@ -5,6 +5,9 @@ struct VertexOutput {
     @location(2) size: f32,
     @location(3) opacity: f32,
     @location(4) horizon_distance: f32,
+    @location(5) @interpolate(flat) fill: vec4<f32>,
+    @location(6) @interpolate(flat) halo: vec4<f32>,
+    @location(7) @interpolate(flat) metrics: vec4<f32>,
     @builtin(position) position: vec4<f32>,
 };
 @group(1) @binding(0) var atlas: texture_2d<f32>;
@@ -16,14 +19,14 @@ fn shade(in: VertexOutput, mode: u32) -> vec4<f32> {
     // Euclidean coverage keeps diagonal strokes as crisp as horizontal strokes.
     let derivative = max(0.84 * length(vec2<f32>(dpdx(distance), dpdy(distance))), 0.015);
     var color: vec4<f32>;
-    if in.kind == 1u {
+    if in.kind == 1u || in.kind == 3u {
         if mode == 1u { discard; }
-        color = vec4<f32>(sample.rgb * sample.a, sample.a);
+        color = vec4<f32>(sample.rgb, sample.a);
     } else {
         let is_text = in.kind == 0u;
-        let fill = select(symbol.icon_color, symbol.text_color, is_text);
-        let halo = select(symbol.icon_halo_color, symbol.halo_color, is_text);
-        let metrics = select(symbol.icon, symbol.text, is_text);
+        let fill = in.fill;
+        let halo = in.halo;
+        let metrics = in.metrics;
         let scale = max(select(in.size, in.size / 24.0, is_text), 0.01);
         let fill_coverage = smoothstep(0.75 - derivative, 0.75 + derivative, distance);
         let fill_alpha = fill_coverage * fill.a;
@@ -31,14 +34,18 @@ fn shade(in: VertexOutput, mode: u32) -> vec4<f32> {
         let edge = 0.75 - width / (8.0 * scale);
         let softness = derivative + metrics.z / (8.0 * scale);
         let halo_alpha = select(0.0, smoothstep(edge-softness, edge+softness, distance) * halo.a, width > 0.0);
+        // The halo is a ring around the glyph: its inside stays clear even where the fill is
+        // transparent.
+        let halo_gamma = (metrics.z * 1.19 / 8.0 + 0.105) / scale;
+        let hole = smoothstep(0.75, 0.75 + 2.0 * halo_gamma, distance);
+        let ring = min(halo_alpha, 1.0 - hole);
         if mode == 1u {
-            let ring = halo_alpha * (1.0 - fill_coverage);
             color = vec4<f32>(halo.rgb * ring, ring);
         } else if mode == 2u {
             color = vec4<f32>(fill.rgb * fill_alpha, fill_alpha);
         } else {
-            color = vec4<f32>(fill.rgb * fill_alpha + halo.rgb * halo_alpha * (1.0-fill_alpha),
-                fill_alpha + halo_alpha * (1.0-fill_alpha));
+            color = vec4<f32>(fill.rgb * fill_alpha + halo.rgb * ring * (1.0 - fill_alpha),
+                fill_alpha + ring * (1.0 - fill_alpha));
         }
     }
     color *= in.opacity;

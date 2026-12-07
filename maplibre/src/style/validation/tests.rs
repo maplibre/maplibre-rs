@@ -11,7 +11,7 @@ fn unsupported_filters_are_reported_per_layer() {
             "sources": {},
             "layers": [
                 {"id": "ok", "type": "line", "filter": ["==", ["get", "level"], "low"]},
-                {"id": "bad", "type": "line", "filter": ["within", {"type": "Polygon", "coordinates": []}]}
+                {"id": "bad", "type": "line", "filter": ["within", 5]}
             ]
         }"#,
     )
@@ -44,14 +44,14 @@ fn style_with_layer(layer: serde_json::Value) -> Style {
 fn ignored_paint_and_layout_properties_are_reported() {
     let style = style_with_layer(serde_json::json!({
         "id": "roads", "type": "line",
-        "paint": {"line-color": "red", "line-gradient": "blue"},
-        "layout": {"line-cap": "round"}
+        "paint": {"line-color": "red", "line-translate-anchor-x": 2},
+        "layout": {"line-round-limit": 1.5}
     }));
     let errors = style
         .validate()
         .expect_err("ignored properties must be reported");
     assert_eq!(errors.len(), 2, "{errors:?}");
-    for path in ["paint.line-gradient", "layout.line-cap"] {
+    for path in ["paint.line-translate-anchor-x", "layout.line-round-limit"] {
         assert!(
             errors.iter().any(|error| {
                 let text = error.to_string();
@@ -80,10 +80,10 @@ fn raster_adjustments_and_unknown_layer_types_are_reported() {
     for (kind, paint, path) in [
         (
             "raster",
-            serde_json::json!({"raster-opacity": 0.5}),
-            "paint.raster-opacity",
+            serde_json::json!({"raster-fade-duration": 300}),
+            "paint.raster-fade-duration",
         ),
-        ("fill-extrusion", serde_json::json!({}), "fill-extrusion"),
+        ("model", serde_json::json!({}), "model"),
     ] {
         let style = style_with_layer(serde_json::json!({
             "id": "unsupported", "type": kind, "paint": paint
@@ -102,7 +102,7 @@ fn raster_adjustments_and_unknown_layer_types_are_reported() {
 fn malformed_paint_does_not_discard_the_whole_paint_silently() {
     let result = serde_json::from_value::<Style>(serde_json::json!({
         "version": 8, "sources": {}, "layers": [{
-            "id": "roads", "type": "line", "paint": {"line-translate": "invalid"}
+            "id": "roads", "type": "line", "paint": {"line-translate-anchor": "invalid"}
         }]
     }));
     let error = result
@@ -153,7 +153,7 @@ fn validation_observes_programmatic_property_changes() {
 fn expression_diagnostics_follow_the_renderers_evaluation_context() {
     let style = style_with_layer(serde_json::json!({
         "id": "roads", "type": "line", "paint": {
-            "line-width": ["get", "width"],
+            "line-dasharray": ["get", "width"],
             "line-color": ["get", "color"],
             "line-opacity": ["coalesce", ["global-state", "opacity"], 1]
         }
@@ -164,7 +164,7 @@ fn expression_diagnostics_follow_the_renderers_evaluation_context() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors
         .iter()
-        .any(|error| error.to_string().contains("paint.line-width")));
+        .any(|error| error.to_string().contains("paint.line-dasharray")));
     assert!(
         !errors
             .iter()
@@ -202,10 +202,7 @@ fn symbol_values_that_are_not_evaluated_are_reported() {
         "layout": {"text-field": "label", "text-transform": ["get", "case"]}
     }));
     let errors = style.validate().expect_err("unsupported symbol values");
-    assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors
-        .iter()
-        .any(|error| error.to_string().contains("paint.text-color")));
+    assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors
         .iter()
         .any(|error| error.to_string().contains("layout.text-transform")));
@@ -272,7 +269,7 @@ fn heatmap_properties_validate_by_their_evaluation_context() {
         "id": "heat", "type": "heatmap", "source": "points",
         "paint": {
             "heatmap-weight": ["get", "mag"],
-            "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 0, 2, 10, 30],
+            "heatmap-radius": ["*", ["get", "size"], 2],
             "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"], 0, "#00f", 1, "#f00"]
         }
     }));
@@ -281,19 +278,31 @@ fn heatmap_properties_validate_by_their_evaluation_context() {
         "id": "heat", "type": "heatmap", "source": "points",
         "paint": {
             "heatmap-opacity": ["heatmap-density"],
-            "heatmap-radius": ["get", "size"],
+            "heatmap-intensity": ["get", "size"],
             "heatmap-color": ["get", "colour"]
         }
     }));
     let errors = rejected
         .validate()
         .expect_err("misplaced inputs are reported");
-    for property in ["heatmap-opacity", "heatmap-radius"] {
+    for property in ["heatmap-opacity", "heatmap-intensity"] {
         assert!(
             errors
                 .iter()
                 .any(|error| error.to_string().contains(property)),
             "{property}: {errors:?}"
         );
+    }
+}
+
+#[test]
+fn fill_antialias_only_toggles_an_outline_the_renderer_does_not_draw() {
+    for value in [true, false] {
+        let style = style_with_layer(serde_json::json!({
+            "id": "land", "type": "fill", "paint": {"fill-color": "#eee", "fill-antialias": value}
+        }));
+        style
+            .validate()
+            .expect("fill-antialias does not change the fill");
     }
 }

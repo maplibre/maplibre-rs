@@ -94,7 +94,8 @@ async fn style_assets_fetch_unicode_ranges_and_sprite_queries_without_hidden_lay
     let icon = &atlas.icons["marker"];
     assert_eq!(icon.metrics[3], 2.0);
     let offset = ((icon.rect[1] * atlas.size[0] + icon.rect[0]) * 4) as usize;
-    assert_eq!(&atlas.pixels[offset..offset + 4], &[0, 255, 0, 191]);
+    // Colour icons are stored premultiplied by their alpha.
+    assert_eq!(&atlas.pixels[offset..offset + 4], &[0, 191, 0, 191]);
 }
 
 #[derive(Clone, Copy)]
@@ -241,4 +242,31 @@ async fn a_transient_glyph_failure_is_returned_so_the_tile_can_retry() {
         .await
         .expect("retry");
     assert!(atlas.glyphs["Font A"].contains_key(&65));
+}
+
+#[test]
+fn an_image_added_to_the_style_is_packed_with_its_ratio_and_kind() {
+    let mut builder = AtlasBuilder::new();
+    let image = crate::style::StyleImage {
+        width: 4,
+        height: 2,
+        data: vec![255; 4 * 2 * 4],
+        pixel_ratio: 2.0,
+        sdf: true,
+    };
+    pack_style_image(&mut builder, "added", &image);
+    // Bytes that do not match the size are left out rather than read past.
+    pack_style_image(
+        &mut builder,
+        "short",
+        &crate::style::StyleImage {
+            data: vec![0; 3],
+            ..image.clone()
+        },
+    );
+    let atlas = builder.finish();
+    let entry = atlas.icons.get("added").expect("the added image");
+    assert_eq!((entry.rect[2], entry.rect[3]), (4, 2));
+    assert_eq!((entry.metrics[3], entry.kind), (2.0, 2));
+    assert!(!atlas.icons.contains_key("short"));
 }

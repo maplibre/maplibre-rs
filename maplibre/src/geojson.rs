@@ -19,13 +19,17 @@ use crate::{
         layer::{LayerPaint, StyleLayer},
     },
     vector::{
-        tessellation::{CircleOptions, IndexDataType, ZeroTessellator},
+        tessellation::{CircleOptions, ExtrusionOptions, IndexDataType, ZeroTessellator},
         transferables::{
             LayerMissing, LayerTessellated, SymbolLayerTessellated, TileTessellated,
             VectorTransferables,
         },
     },
 };
+
+mod cluster;
+mod geometry_property;
+pub(crate) use geometry_property::reads_geometry;
 
 /// Failure reported while preparing or delivering GeoJSON tile geometry.
 #[derive(Error, Debug)]
@@ -199,6 +203,27 @@ pub struct GeoJsonTileRequest {
     pub source_name: String,
     /// Projection controlling tessellation density and antimeridian policy.
     pub projection: ProjectionType,
+    /// Glyphs and sprites for the layers' symbols; the bundled Latin fallback when absent.
+    pub atlas: Option<std::sync::Arc<crate::sdf::assets::SymbolAtlas>>,
+    /// The zoom the tile is drawn at when that is past the source's last zoom, so its geometry
+    /// is magnified; zero when the tile is drawn at its own zoom.
+    pub overscaled_zoom: u8,
+    /// Pixels of a 512-pixel tile that the geometry extends past the tile's edge, when the source
+    /// sets it; without it the polygons of an extrusion are not clipped to the tile.
+    pub buffer: Option<u32>,
+}
+
+impl GeoJsonTileRequest {
+    /// The zoom style expressions are evaluated at.
+    fn style_zoom(&self) -> f64 {
+        f64::from(self.overscaled_zoom.max(u8::from(self.coords.z)))
+    }
+
+    /// How many times the tile is magnified past its source's last zoom.
+    fn overscaling(&self) -> f64 {
+        let own = u8::from(self.coords.z);
+        2_f64.powi(i32::from(self.overscaled_zoom.saturating_sub(own)))
+    }
 }
 
 /// Whether one GeoJSON feature passes a layer filter.
@@ -270,6 +295,11 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
 ) -> Result<(), ProcessGeoJsonError> {
     let coords = request.coords;
     let unfiltered = geojson_value.to_string();
+    let with_geometry = request
+        .layers
+        .iter()
+        .any(geometry_property::reads_geometry)
+        .then(|| geometry_property::with_geometry_property(geojson_value));
 
     for style_layer in &request.layers {
         let matches_source = style_layer
@@ -285,10 +315,17 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
             continue;
         };
 
+        let (source_value, unfiltered) = match &with_geometry {
+            Some(annotated) if geometry_property::reads_geometry(style_layer) => {
+                (annotated, annotated.to_string())
+            }
+            _ => (geojson_value, unfiltered.clone()),
+        };
         let json_str = match &style_layer.filter {
             Some(filter) => match Filter::parse(filter) {
-                Ok(filter) => filter_geojson(geojson_value, &filter, f64::from(u8::from(coords.z)))
-                    .to_string(),
+                Ok(filter) => {
+                    filter_geojson(source_value, &filter, f64::from(u8::from(coords.z))).to_string()
+                }
                 Err(error) => {
                     tracing::error!(
                         layer = %style_layer.id,
@@ -301,16 +338,18 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                     continue;
                 }
             },
-            None => unfiltered.clone(),
+            None => unfiltered,
         };
 
         match paint {
             LayerPaint::Fill(_)
+            | LayerPaint::FillExtrusion(_)
             | LayerPaint::Line(_)
             | LayerPaint::Background(_)
             | LayerPaint::Circle(_)
             | LayerPaint::Heatmap(_) => {
                 let zoom = u8::from(coords.z);
+                let style_zoom = request.style_zoom();
                 let granularity = match paint {
                     LayerPaint::Fill(_) => granularity_for_zoom(128, 2, zoom),
                     LayerPaint::Line(_) => granularity_for_zoom(512, 0, zoom),
@@ -318,10 +357,47 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                 };
                 let use_globe_geometry = request.projection.uses_globe_rendering(f64::from(zoom));
                 let mut tessellator = match paint {
-                    LayerPaint::Circle(circle) => ZeroTessellator::<IndexDataType>::default()
-                        .with_circles(CircleOptions::for_paint(circle, f64::from(zoom))),
+                    LayerPaint::Circle(circle) => {
+                        ZeroTessellator::<IndexDataType>::default().with_circles(CircleOptions {
+                            // A circle lying on the map follows the globe's curve.
+                            grid: use_globe_geometry
+                                && circle.circle_pitch_alignment
+                                    == crate::style::circle::CirclePitchAlignment::Map,
+                            ..CircleOptions::for_paint(circle, style_zoom)
+                        })
+                    }
                     LayerPaint::Heatmap(heatmap) => ZeroTessellator::<IndexDataType>::default()
-                        .with_circles(CircleOptions::for_heatmap(heatmap, f64::from(zoom))),
+                        .with_circles(CircleOptions {
+                            grid: use_globe_geometry,
+                            ..CircleOptions::for_heatmap(heatmap, style_zoom)
+                        }),
+                    LayerPaint::FillExtrusion(extrusion) => {
+                        let tessellator = ZeroTessellator::<IndexDataType>::default()
+                            .with_extrusion(ExtrusionOptions {
+                                // Clipping decides where a pattern's walls start; a plain extrusion
+                                // keeps the copies that other tiles draw of it.
+                                clip_buffer: request
+                                    .buffer
+                                    .filter(|_| extrusion.fill_extrusion_pattern.is_some())
+                                    .map(|buffer| {
+                                        buffer as f32 * crate::coords::EXTENT as f32 / 512.0
+                                    }),
+                                ..ExtrusionOptions::for_paint(extrusion)
+                            });
+                        if use_globe_geometry {
+                            // Roofs and the edges of walls follow the sphere as fills and lines do.
+                            let last_tile =
+                                i64::from(crate::coords::ZOOM_BOUNDS[usize::from(zoom)]) - 1;
+                            tessellator.with_globe_subdivision(
+                                granularity_for_zoom(128, 2, zoom),
+                                zoom == 0,
+                                coords.y == 0,
+                                i64::from(coords.y) == last_tile,
+                            )
+                        } else {
+                            tessellator
+                        }
+                    }
                     _ if use_globe_geometry => {
                         let last_tile =
                             i64::from(crate::coords::ZOOM_BOUNDS[usize::from(zoom)]) - 1;
@@ -334,13 +410,46 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                     }
                     _ => ZeroTessellator::<IndexDataType>::default(),
                 }
-                .with_feature_opacity(paint.opacity(), f64::from(zoom));
+                .with_feature_opacity(paint.opacity(), style_zoom);
+                tessellator.sort_key = crate::vector::tessellation::SortKeys::by(
+                    crate::vector::tessellation::sort_key_of(style_layer),
+                );
                 match paint {
-                    LayerPaint::Fill(p) => tessellator.style_property = p.fill_color.clone(),
+                    LayerPaint::Fill(p) if p.fill_pattern.is_some() => {
+                        tessellator.fallback_color = [1.0; 4];
+                        tessellator.pattern_property =
+                            crate::vector::pattern::per_feature_pattern(paint);
+                    }
+                    LayerPaint::Fill(p) => {
+                        tessellator.style_property = p.fill_color.clone();
+                        tessellator.outline_property = p.outline_color();
+                    }
+                    LayerPaint::FillExtrusion(p) if p.fill_extrusion_pattern.is_some() => {
+                        tessellator.fallback_color = [1.0; 4];
+                        tessellator.pattern_property =
+                            crate::vector::pattern::per_feature_pattern(paint);
+                    }
+                    LayerPaint::FillExtrusion(p) => {
+                        tessellator.style_property = p.fill_extrusion_color.clone()
+                    }
                     LayerPaint::Circle(p) => tessellator.style_property = p.circle_color.clone(),
                     LayerPaint::Line(p) => {
+                        tessellator.pattern_property =
+                            crate::vector::pattern::per_feature_pattern(paint);
                         tessellator.style_property = p.line_color.clone();
                         tessellator.is_line_layer = true;
+                        tessellator.line_gradient = p.line_gradient.is_some();
+                        tessellator.split_corners = p.line_gradient.is_some()
+                            || p.line_pattern.is_some()
+                            || p.line_dasharray.is_some();
+                        tessellator.line_feature_style =
+                            crate::vector::tessellation::LineFeatureStyle::for_paint(p, style_zoom);
+                        tessellator.sharp_corner_offset =
+                            crate::vector::tessellation::sharp_corner_offset(request.overscaling());
+                        tessellator.stroke =
+                            crate::style::line_stroke::LineStroke::of_layer(style_layer);
+                        tessellator.join_property =
+                            crate::style::line_stroke::LineStroke::join_property(style_layer);
                     }
                     LayerPaint::Background(p) => {
                         tessellator.style_property = p.background_color.clone()
@@ -370,6 +479,7 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                 if inner.feature_indices.is_empty() && !inner.buffer.indices.is_empty() {
                     let _ = inner.feature_end(0);
                 }
+                inner.apply_sort_keys();
 
                 let synthetic_layer = geozero::mvt::tile::Layer {
                     version: 2,
@@ -377,22 +487,31 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                     ..Default::default()
                 };
 
+                let sort_keys = inner.sort_key_values();
                 context
                     .send_back(T::LayerTessellated::build_from(
                         coords,
                         inner.buffer.into(),
                         inner.feature_indices,
                         inner.feature_colors,
+                        sort_keys,
                         synthetic_layer,
                         style_layer.id.clone(),
                     ))
                     .map_err(ProcessGeoJsonError::SendError)?;
             }
             LayerPaint::Symbol(symbol_paint) => {
-                let zoom = f64::from(u8::from(coords.z));
-                let atlas = crate::sdf::assets::fallback_atlas();
-                let tessellator =
+                let zoom = request.style_zoom();
+                let atlas = request
+                    .atlas
+                    .clone()
+                    .unwrap_or_else(crate::sdf::assets::fallback_atlas);
+                let mut tessellator =
                     TextTessellator::with_assets(symbol_paint.clone(), zoom, atlas.clone());
+                tessellator.overscaling = request.overscaling();
+                tessellator.source_ids = serde_json::from_str(&json_str)
+                    .map(|filtered| index::feature_ids(&filtered))
+                    .unwrap_or_default();
                 let mut projecting = ProjectingTessellator::new(coords, tessellator);
 
                 let mut geojson_src = geozero::geojson::GeoJson(json_str.as_str());
@@ -408,6 +527,10 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
                 }
 
                 let mut inner = projecting.into_inner();
+                // A bare geometry never reaches feature_end, so its symbol is committed here.
+                if inner.features.is_empty() {
+                    let _ = inner.feature_end(0);
+                }
                 inner.finish();
 
                 let synthetic_layer = geozero::mvt::tile::Layer {
@@ -436,6 +559,12 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
         }
     }
 
+    query_index::send::<T, C>(
+        geojson_value,
+        &unfiltered,
+        (coords, &request.source_name, request.buffer),
+        context,
+    )?;
     context
         .send_back(T::TileTessellated::build_from(coords))
         .map_err(ProcessGeoJsonError::SendError)?;
@@ -445,6 +574,7 @@ pub fn process_geojson_features<T: VectorTransferables, C: Context>(
 
 pub mod index;
 pub mod query;
+mod query_index;
 mod store;
 pub mod update;
 

@@ -1,7 +1,7 @@
 //! Property evaluation capabilities of each paint path.
 
 use super::{
-    Evaluation::{Constant, Density, Elevation, Feature, Zoom},
+    Evaluation::{Constant, Density, Elevation, Feature, Progress, Zoom},
     LayerValidation,
 };
 use crate::style::{
@@ -12,19 +12,41 @@ use crate::style::{
 impl LayerValidation<'_> {
     pub(super) fn paint(&mut self, paint: &LayerPaint) {
         match paint {
-            LayerPaint::Background(p) => self.property(
-                "paint.background-color",
-                p.background_color.as_ref(),
-                Constant,
-            ),
+            LayerPaint::Background(p) => {
+                self.property("paint.background-color", p.background_color.as_ref(), Zoom);
+                self.property(
+                    "paint.background-opacity",
+                    p.background_opacity.as_ref(),
+                    Zoom,
+                );
+            }
             LayerPaint::Fill(p) => {
                 self.property("paint.fill-color", p.fill_color.as_ref(), Feature);
                 self.property("paint.fill-opacity", p.fill_opacity.as_ref(), Feature);
+                self.property(
+                    "paint.fill-outline-color",
+                    p.fill_outline_color.as_ref(),
+                    Feature,
+                );
+            }
+            LayerPaint::FillExtrusion(p) => {
+                let color = p.fill_extrusion_color.as_ref();
+                self.property("paint.fill-extrusion-color", color, Feature);
+                let height = p.fill_extrusion_height.as_ref();
+                self.property("paint.fill-extrusion-height", height, Feature);
+                let base = p.fill_extrusion_base.as_ref();
+                self.property("paint.fill-extrusion-base", base, Feature);
+                let opacity = p.fill_extrusion_opacity.as_ref();
+                self.property("paint.fill-extrusion-opacity", opacity, Zoom);
             }
             LayerPaint::Line(p) => {
                 self.property("paint.line-color", p.line_color.as_ref(), Feature);
                 self.property("paint.line-opacity", p.line_opacity.as_ref(), Feature);
-                self.property("paint.line-width", p.line_width.as_ref(), Zoom);
+                self.property("paint.line-gradient", p.line_gradient.as_ref(), Progress);
+                self.property("paint.line-offset", p.line_offset.as_ref(), Feature);
+                self.property("paint.line-gap-width", p.line_gap_width.as_ref(), Feature);
+                self.property("paint.line-blur", p.line_blur.as_ref(), Feature);
+                self.property("paint.line-width", p.line_width.as_ref(), Feature);
                 if let Some(value) = &p.line_dasharray {
                     self.property(
                         "paint.line-dasharray",
@@ -48,7 +70,7 @@ impl LayerValidation<'_> {
                 );
             }
             LayerPaint::Heatmap(p) => {
-                self.property("paint.heatmap-radius", p.heatmap_radius.as_ref(), Zoom);
+                self.property("paint.heatmap-radius", p.heatmap_radius.as_ref(), Feature);
                 self.property("paint.heatmap-weight", p.heatmap_weight.as_ref(), Feature);
                 self.property(
                     "paint.heatmap-intensity",
@@ -67,7 +89,7 @@ impl LayerValidation<'_> {
         self.property("paint.circle-color", p.circle_color.as_ref(), Feature);
         self.property("paint.circle-radius", p.circle_radius.as_ref(), Feature);
         self.property("paint.circle-opacity", p.circle_opacity.as_ref(), Feature);
-        self.property("paint.circle-blur", p.circle_blur.as_ref(), Zoom);
+        self.property("paint.circle-blur", p.circle_blur.as_ref(), Feature);
         self.property(
             "paint.circle-stroke-width",
             p.circle_stroke_width.as_ref(),
@@ -81,7 +103,7 @@ impl LayerValidation<'_> {
         self.property(
             "paint.circle-stroke-opacity",
             p.circle_stroke_opacity.as_ref(),
-            Zoom,
+            Feature,
         );
     }
 
@@ -119,47 +141,34 @@ impl LayerValidation<'_> {
     }
 
     fn raster(&mut self, p: &crate::style::layer::RasterPaint) {
-        let changed = [
-            (
-                "raster-brightness-max",
-                p.raster_brightness_max.is_some_and(|v| v != 1.0),
-            ),
-            (
-                "raster-brightness-min",
-                p.raster_brightness_min.is_some_and(|v| v != 0.0),
-            ),
-            (
-                "raster-contrast",
-                p.raster_contrast.is_some_and(|v| v != 0.0),
-            ),
-            (
-                "raster-fade-duration",
-                p.raster_fade_duration.is_some_and(|v| v != 0),
-            ),
-            (
-                "raster-hue-rotate",
-                p.raster_hue_rotate.is_some_and(|v| v != 0.0),
-            ),
-            ("raster-opacity", p.raster_opacity.is_some_and(|v| v != 1.0)),
-            (
-                "raster-saturation",
-                p.raster_saturation.is_some_and(|v| v != 0.0),
-            ),
-            (
-                "raster-resampling",
-                matches!(
-                    p.raster_resampling,
-                    Some(crate::style::layer::RasterResampling::Nearest)
-                ),
-            ),
-        ];
-        for (name, changed) in changed {
-            if changed {
-                self.unsupported(
-                    &format!("paint.{name}"),
-                    "raster paint adjustment is not implemented",
-                );
-            }
+        self.property("paint.raster-opacity", p.raster_opacity.as_ref(), Zoom);
+        self.property(
+            "paint.raster-brightness-min",
+            p.raster_brightness_min.as_ref(),
+            Zoom,
+        );
+        self.property(
+            "paint.raster-brightness-max",
+            p.raster_brightness_max.as_ref(),
+            Zoom,
+        );
+        self.property("paint.raster-contrast", p.raster_contrast.as_ref(), Zoom);
+        self.property(
+            "paint.raster-hue-rotate",
+            p.raster_hue_rotate.as_ref(),
+            Zoom,
+        );
+        self.property(
+            "paint.raster-saturation",
+            p.raster_saturation.as_ref(),
+            Zoom,
+        );
+        // Fading is the one adjustment the raster shader does not apply.
+        if p.raster_fade_duration.is_some_and(|v| v != 0) {
+            self.unsupported(
+                "paint.raster-fade-duration",
+                "raster paint adjustment is not implemented",
+            );
         }
     }
 }

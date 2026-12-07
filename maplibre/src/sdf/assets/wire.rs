@@ -22,7 +22,19 @@ pub struct SymbolFeature {
     #[serde(default)]
     sort_key: f32,
     #[serde(default)]
+    geometry_type: crate::style::filter::GeometryType,
+    #[serde(default)]
     line: Option<LineLabelWire>,
+    #[serde(default)]
+    anchor_shifts: Vec<[f32; 2]>,
+    #[serde(default)]
+    text_sets: Vec<[usize; 2]>,
+    #[serde(default)]
+    anchor_sets: Vec<u8>,
+    #[serde(default)]
+    text_colors: Vec<([usize; 2], [f32; 4])>,
+    #[serde(default)]
+    fallback: bool,
 }
 
 /// The line a label follows, in a form that survives the worker boundary.
@@ -55,6 +67,20 @@ impl From<&Feature> for SymbolFeature {
                 .map(|(key, value)| (key.clone(), value.to_json()))
                 .collect(),
             sort_key: feature.data.sort_key,
+            geometry_type: feature.data.geometry_type,
+            anchor_shifts: feature.anchor_shifts.clone(),
+            text_sets: feature
+                .text_sets
+                .iter()
+                .map(|set| [set.start, set.end])
+                .collect(),
+            anchor_sets: feature.anchor_sets.clone(),
+            text_colors: feature
+                .text_colors
+                .iter()
+                .map(|(range, color)| ([range.start, range.end], *color))
+                .collect(),
+            fallback: feature.fallback,
             line: feature.line.as_ref().map(|line| LineLabelWire {
                 polyline: line.polyline.to_vec(),
                 anchor_distance: line.anchor_distance,
@@ -84,7 +110,17 @@ impl From<SymbolFeature> for Feature {
                     .map(|(key, value)| (key, crate::style::expression::Value::from_json(&value)))
                     .collect(),
                 sort_key: feature.sort_key,
+                geometry_type: feature.geometry_type,
             },
+            anchor_shifts: feature.anchor_shifts,
+            text_sets: feature.text_sets.iter().map(|set| set[0]..set[1]).collect(),
+            anchor_sets: feature.anchor_sets,
+            text_colors: feature
+                .text_colors
+                .into_iter()
+                .map(|(range, color)| (range[0]..range[1], color))
+                .collect(),
+            fallback: feature.fallback,
             line: feature.line.map(|line| crate::sdf::LineLabel {
                 polyline: line.polyline.into(),
                 anchor_distance: line.anchor_distance,

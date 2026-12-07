@@ -19,6 +19,9 @@ pub(super) struct SymbolUniforms {
     pub icon_layout: [f32; 4],
     pub atlas: [f32; 4],
     pub placement: [f32; 4],
+    /// Shift in screen pixels of text (x, y) and icons (z, w) whose translation follows the
+    /// viewport.
+    pub translate: [f32; 4],
 }
 
 /// Whether text along a line is placed glyph by glyph: it lies on the map plane and turns with
@@ -35,7 +38,7 @@ impl SymbolUniforms {
         Self {
             text_color: color(paint, "text-color", zoom, [0.0, 0.0, 0.0, 1.0]),
             halo_color: color(paint, "text-halo-color", zoom, [0.0; 4]),
-            icon_color: color(paint, "icon-color", zoom, [1.0; 4]),
+            icon_color: color(paint, "icon-color", zoom, [0.0, 0.0, 0.0, 1.0]),
             icon_halo_color: color(paint, "icon-halo-color", zoom, [0.0; 4]),
             text: [
                 paint
@@ -53,8 +56,8 @@ impl SymbolUniforms {
                 number("icon-halo-blur", 0.0),
                 number("icon-opacity", 1.0),
             ],
-            text_layout: layout(paint, "text", zoom),
-            icon_layout: layout(paint, "icon", zoom),
+            text_layout: layout(paint, "text"),
+            icon_layout: layout(paint, "icon"),
             atlas: [size[0] as f32, size[1] as f32, 0.0, 0.0],
             placement: [
                 number("text-padding", 2.0),
@@ -62,8 +65,73 @@ impl SymbolUniforms {
                 keep_upright(paint, "text", true),
                 keep_upright(paint, "icon", false),
             ],
+            translate: {
+                let [text_x, text_y] = crate::sdf::translation::viewport_shift(paint, "text", zoom);
+                let [icon_x, icon_y] = crate::sdf::translation::viewport_shift(paint, "icon", zoom);
+                [text_x, text_y, icon_x, icon_y]
+            },
         }
     }
+}
+
+impl SymbolUniforms {
+    /// The uniforms with `text-size` and `icon-size` evaluated for one feature's properties:
+    /// a data-driven size has no value for the layer as a whole, and a label collides by the
+    /// size it is drawn at.
+    pub fn with_feature_sizes(
+        mut self,
+        paint: &SymbolPaint,
+        properties: &FeatureProperties,
+        zoom: f64,
+    ) -> Self {
+        self.text[0] = feature_style(paint, "text", properties, zoom)[2][0];
+        self.icon[0] = feature_style(paint, "icon", properties, zoom)[2][0];
+        self
+    }
+}
+
+/// The fill colour, halo colour and size, halo width, halo blur and opacity of a feature's text
+/// (`prefix` "text") or icon (`prefix` "icon"), each evaluated for its properties.
+pub(crate) fn feature_style(
+    paint: &SymbolPaint,
+    prefix: &str,
+    properties: &FeatureProperties,
+    zoom: f64,
+) -> [[f32; 4]; 3] {
+    let color = |name: &str, fallback: [f32; 4]| {
+        paint
+            .properties
+            .get(&format!("{prefix}-{name}"))
+            .and_then(|value| {
+                StyleProperty::<csscolorparser::Color>::parse(value).evaluate_for(properties, zoom)
+            })
+            .map_or(fallback, |color| {
+                let [r, g, b, a] = color.to_array();
+                [r as f32, g as f32, b as f32, a as f32]
+            })
+    };
+    let number = |name: &str, fallback: f32| {
+        paint.number(&format!("{prefix}-{name}"), properties, zoom, fallback)
+    };
+    let size = if prefix == "text" {
+        paint
+            .text_size
+            .as_ref()
+            .and_then(|value| value.evaluate_for(properties, zoom))
+            .unwrap_or(16.0)
+    } else {
+        number("size", 1.0)
+    };
+    [
+        color("color", [0.0, 0.0, 0.0, 1.0]),
+        color("halo-color", [0.0; 4]),
+        [
+            size,
+            number("halo-width", 0.0),
+            number("halo-blur", 0.0),
+            number("opacity", 1.0),
+        ],
+    ]
 }
 
 fn color(paint: &SymbolPaint, name: &str, zoom: f64, fallback: [f32; 4]) -> [f32; 4] {
@@ -76,7 +144,7 @@ fn color(paint: &SymbolPaint, name: &str, zoom: f64, fallback: [f32; 4]) -> [f32
     [r as f32, g as f32, b as f32, a as f32]
 }
 
-fn layout(paint: &SymbolPaint, prefix: &str, zoom: f64) -> [f32; 4] {
+fn layout(paint: &SymbolPaint, prefix: &str) -> [f32; 4] {
     let read = |suffix: &str| {
         paint
             .properties
@@ -96,14 +164,8 @@ fn layout(paint: &SymbolPaint, prefix: &str, zoom: f64) -> [f32; 4] {
     [
         u32::from(map_pitch) as f32,
         u32::from(map_rotation) as f32,
-        paint
-            .number(
-                &format!("{prefix}-rotate"),
-                &FeatureProperties::new(),
-                zoom,
-                0.0,
-            )
-            .to_radians(),
+        // The tessellator bakes the rotation into each symbol's corners.
+        0.0,
         u32::from(paint.uses_shared_height() || paint.height_follows_ground(prefix)) as f32,
     ]
 }
@@ -121,4 +183,16 @@ fn keep_upright(paint: &SymbolPaint, prefix: &str, fallback: bool) -> f32 {
             .and_then(|v| v.as_bool())
             .unwrap_or(fallback),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdf_icons_default_to_black_and_text_to_black_like_the_specification() {
+        let uniforms = SymbolUniforms::new(&SymbolPaint::default(), 12.0, [1, 1]);
+        assert_eq!(uniforms.icon_color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(uniforms.text_color, [0.0, 0.0, 0.0, 1.0]);
+    }
 }

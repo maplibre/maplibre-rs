@@ -7,6 +7,9 @@ struct VertexOutput {
     @location(2) size: f32,
     @location(3) opacity: f32,
     @location(4) horizon_distance: f32,
+    @location(5) @interpolate(flat) fill: vec4<f32>,
+    @location(6) @interpolate(flat) halo: vec4<f32>,
+    @location(7) @interpolate(flat) metrics: vec4<f32>,
     @builtin(position) position: vec4<f32>,
 };
 
@@ -48,10 +51,15 @@ fn main(
     // For a glyph placed along a line: the offset of its centre from the vertex anchor in tile
     // units, its direction, and 1 when it has such a pose.
     @location(14) pose: vec4<f32>,
+    // Fill colour, halo colour, and size, halo width, halo blur and opacity of this feature.
+    @location(10) style_fill: vec4<f32>,
+    @location(13) style_halo: vec4<f32>,
+    @location(15) style_metrics: vec4<f32>,
 ) -> VertexOutput {
     let has_pose = pose.w > 0.5;
-    let is_text = a_data.z == 0u;
-    let metrics = select(symbol.icon, symbol.text, is_text);
+    // An image in text (kind three) is laid out with the text and drawn as an icon.
+    let is_text = a_data.z == 0u || a_data.z == 3u;
+    let metrics = style_metrics;
     let alignment = select(symbol.icon_layout, symbol.text_layout, is_text);
     let anchor = vec2<f32>(a_pos_offset.xy) + select(vec2<f32>(0.0), pose.xy, has_pose);
     let elevation = feature.y * alignment.w + bitcast<f32>(a_pixeloffset.z);
@@ -77,7 +85,9 @@ fn main(
         }
         world_angle = atan2(up.y, up.x) + PROJECTION_PI * 0.5;
     }
-    var angle = alignment.z + select(bitcast<f32>(a_pixeloffset.w), pose.z, has_pose);
+    // The direction of a line a label sits on only turns a label that is aligned with the map.
+    let anchor_angle = select(0.0, bitcast<f32>(a_pixeloffset.w), alignment.y > 0.5);
+    var angle = alignment.z + select(anchor_angle, pose.z, has_pose);
     if alignment.y > 0.5 {
         let tangent = project_tile_position_3d(vec3<f32>(anchor + vec2<f32>(cos(angle), sin(angle)) * 16.0, elevation), transform, tile_mercator_coords).clip_position;
         let delta = (tangent.xy / tangent.w - projected.clip_position.xy / projected.clip_position.w)
@@ -91,8 +101,10 @@ fn main(
     let rotation = mat2x2<f32>(cos(angle), sin(angle), -sin(angle), cos(angle));
     // A posed glyph is laid out around its own centre, which the vertex carries in 1/32 pixel.
     let centre = vec2<f32>(f32(a_pixeloffset.x) / 32.0, 0.0);
+    // A label that took a later variable anchor is moved in layout pixels, which the size scales.
+    let anchor_shift = select(vec2<f32>(0.0), pose.xy * scale, !has_pose);
     let local = select(
-        vec2<f32>(a_pos_offset.zw) / 32.0 * scale + vec2<f32>(a_pixeloffset.xy) / 16.0,
+        vec2<f32>(a_pos_offset.zw) / 32.0 * scale + vec2<f32>(a_pixeloffset.xy) / 16.0 + anchor_shift,
         (vec2<f32>(a_pos_offset.zw) / 32.0 - centre) * scale,
         has_pose);
     let offset = rotation * local;
@@ -104,6 +116,10 @@ fn main(
         position.x += offset.x * 2.0 / viewport_width * position.w;
         position.y -= offset.y * 2.0 / viewport_height * position.w;
     }
+    // A translation in viewport axes moves the symbol on the screen.
+    let shift = select(symbol.translate.zw, symbol.translate.xy, is_text);
+    position.x += shift.x * 2.0 / viewport_width * position.w;
+    position.y -= shift.y * 2.0 / viewport_height * position.w;
     // A small relative bias resolves coplanar labels without lifting them above unrelated hills.
     position.z += max(abs(position.z) * 2e-5, 1e-10);
     var near_visibility = 1.0;
@@ -119,5 +135,5 @@ fn main(
     // Hidden geometry must not cross the eye plane and produce unbounded clipped triangles.
     if visibility <= 0.0 || projected.clip_position.w <= 0.0 { position = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
     return VertexOutput(vec2<f32>(a_data.xy) / symbol.atlas.xy, a_data.z, size,
-        visibility, projected.horizon_distance, position);
+        visibility, projected.horizon_distance, style_fill, style_halo, style_metrics, position);
 }

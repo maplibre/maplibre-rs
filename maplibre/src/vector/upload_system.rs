@@ -14,7 +14,7 @@ use crate::{
     },
     style::{
         circle::{CirclePitchAlignment, CirclePitchScale},
-        layer::{LayerPaint, TranslateAnchor},
+        layer::LayerPaint,
         Style,
     },
     tcs::{
@@ -37,6 +37,8 @@ pub(crate) fn drape_paint_zoom(zoom: f64) -> f64 {
 struct VectorPaintFrame {
     zoom: f32,
     bearing: f32,
+    /// The root light as extruded polygons are shaded with it.
+    light: crate::style::light::ExtrusionLight,
 }
 
 pub fn upload_system(
@@ -52,7 +54,6 @@ pub fn upload_system(
         return Ok(());
     }
     let (paint_frame, previous_paint) = frame_paint(world, style, view_state);
-    let VectorPaintFrame { zoom, bearing } = paint_frame;
     let refresh_paint = previous_paint != Some(paint_frame);
     let Some(Initialized(pattern)) = world.resources.get::<Eventually<WgpuTileViewPattern>>()
     else {
@@ -74,8 +75,7 @@ pub fn upload_system(
             buffer_pool,
             queue,
             &painted_tiles,
-            zoom,
-            bearing,
+            paint_frame,
             previous_paint,
         );
     }
@@ -105,7 +105,17 @@ fn frame_paint(
         view_state.style_zoom().level()
     };
     let bearing = view_state.camera().get_bearing().0 as f32;
-    let paint_frame = VectorPaintFrame { zoom, bearing };
+    let light = style
+        .light
+        .clone()
+        .unwrap_or_default()
+        .extrusion_light(view_state.style_zoom().value(), f64::from(bearing))
+        .unwrap_or_default();
+    let paint_frame = VectorPaintFrame {
+        zoom,
+        bearing,
+        light,
+    };
     let previous_paint = world.resources.get::<VectorPaintFrame>().copied();
     world.resources.insert(paint_frame);
     (paint_frame, previous_paint)
@@ -152,10 +162,10 @@ fn refresh_layer_paint(
     buffer_pool: &VectorBufferPool,
     queue: &wgpu::Queue,
     source_tiles: &[crate::coords::WorldTileCoords],
-    zoom: f32,
-    bearing: f32,
+    frame: VectorPaintFrame,
     previous: Option<VectorPaintFrame>,
 ) {
+    let VectorPaintFrame { zoom, .. } = frame;
     for coords in source_tiles {
         for entry in buffer_pool
             .index()
@@ -163,14 +173,10 @@ fn refresh_layer_paint(
             .into_iter()
             .flatten()
         {
-            let metadata = metadata_for_layer(&entry.style_layer, *coords, zoom, bearing);
-            let unchanged = previous.is_some_and(|frame| {
-                bytemuck::bytes_of(&metadata_for_layer(
-                    &entry.style_layer,
-                    *coords,
-                    frame.zoom,
-                    frame.bearing,
-                )) == bytemuck::bytes_of(&metadata)
+            let metadata = metadata_for_layer(&entry.style_layer, *coords, frame);
+            let unchanged = previous.is_some_and(|previous| {
+                bytemuck::bytes_of(&metadata_for_layer(&entry.style_layer, *coords, previous))
+                    == bytemuck::bytes_of(&metadata)
             });
             if !unchanged {
                 buffer_pool.update_layer_metadata(queue, entry, metadata);
@@ -281,12 +287,13 @@ fn upload_bucket(
     spatial: &[super::structures::SpatialBuffer],
     paint: VectorPaintFrame,
 ) -> bool {
-    let VectorPaintFrame { zoom, bearing } = paint;
+    let VectorPaintFrame { zoom, .. } = paint;
     let AvailableVectorLayerBucket {
         coords,
         buffer,
         feature_indices,
         feature_colors,
+        feature_sort_keys,
         ..
     } = bucket;
     let coords = *coords;
@@ -309,7 +316,15 @@ fn upload_bucket(
         .iter()
         .find(|(tile, id, _)| *tile == coords && *id == style_layer.id)
         .map_or(buffer, |(_, _, spatial)| spatial);
-    let layer_metadata = metadata_for_layer(style_layer, coords, zoom, bearing);
+    let layer_metadata = metadata_for_layer(style_layer, coords, paint);
+    let runs = style_layer
+        .paint
+        .as_ref()
+        .and_then(super::pattern::per_feature_pattern)
+        .map(|_| pattern_runs(feature_indices, feature_colors, &buffer.buffer.indices));
+
+    let sort_runs = (style_layer.type_ == "circle" && !feature_sort_keys.is_empty())
+        .then(|| sort_runs(feature_indices, feature_sort_keys, &buffer.buffer.indices));
 
     tracing::debug!(%coords, "allocating vector geometry");
     if let Err(error) = buffer_pool.replace_layer_geometry(
@@ -323,7 +338,69 @@ fn upload_bucket(
         tracing::error!(%coords, %error, "tile geometry upload failed");
         return false;
     }
+    buffer_pool.set_pattern_runs(coords, &style_layer.id, runs);
+    buffer_pool.set_sort_runs(coords, &style_layer.id, sort_runs);
     true
+}
+
+/// The index range of each run of consecutive features that share a sort key.
+fn sort_runs(
+    feature_indices: &[u32],
+    feature_sort_keys: &[f32],
+    indices: &[u32],
+) -> Vec<(f32, std::ops::Range<u32>)> {
+    let mut runs: Vec<(f32, std::ops::Range<u32>)> = Vec::new();
+    let (mut vertex_end, mut position) = (0_u32, 0_u32);
+    for (feature, count) in feature_indices.iter().enumerate() {
+        vertex_end = vertex_end.wrapping_add(*count);
+        let first = position;
+        while indices
+            .get(position as usize)
+            .is_some_and(|index| *index < vertex_end)
+        {
+            position = position.wrapping_add(1);
+        }
+        if position == first {
+            continue;
+        }
+        let key = feature_sort_keys.get(feature).copied().unwrap_or(0.0);
+        match runs.last_mut() {
+            Some((last, range)) if *last == key && range.end == first => range.end = position,
+            _ => runs.push((key, first..position)),
+        }
+    }
+    runs
+}
+
+/// The index range of each run of consecutive features that share a pattern key.
+fn pattern_runs(
+    feature_indices: &[u32],
+    feature_colors: &[[f32; 4]],
+    indices: &[u32],
+) -> Vec<(u32, std::ops::Range<u32>)> {
+    let mut runs: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
+    let (mut vertex_end, mut position) = (0_u32, 0_u32);
+    for (feature, count) in feature_indices.iter().enumerate() {
+        vertex_end = vertex_end.wrapping_add(*count);
+        let first = position;
+        while indices
+            .get(position as usize)
+            .is_some_and(|index| *index < vertex_end)
+        {
+            position = position.wrapping_add(1);
+        }
+        let key = feature_colors
+            .get(feature)
+            .and_then(|color| crate::style::pattern_key::key_of_value(color[0]));
+        let Some(key) = key.filter(|_| position > first) else {
+            continue;
+        };
+        match runs.last_mut() {
+            Some((last, range)) if *last == key && range.end == first => range.end = position,
+            _ => runs.push((key, first..position)),
+        }
+    }
+    runs
 }
 
 fn layer_translate_tile_units(
@@ -332,30 +409,12 @@ fn layer_translate_tile_units(
     view_zoom: f32,
     bearing: f32,
 ) -> [f32; 2] {
-    let (translate, anchor) = match paint {
-        Some(LayerPaint::Fill(paint)) => (
-            paint.fill_translate.unwrap_or([0.0; 2]),
-            paint.fill_translate_anchor,
-        ),
-        Some(LayerPaint::Line(paint)) => (
-            paint.line_translate.unwrap_or([0.0; 2]),
-            paint.line_translate_anchor,
-        ),
-        Some(LayerPaint::Circle(paint)) => (
-            paint.circle_translate.unwrap_or([0.0; 2]),
-            paint.circle_translate_anchor,
-        ),
-        _ => return [0.0; 2],
-    };
-    let translated = if anchor == TranslateAnchor::Viewport {
-        let (sin, cos) = bearing.sin_cos();
-        [
-            translate[0] * cos - translate[1] * sin,
-            translate[0] * sin + translate[1] * cos,
-        ]
-    } else {
-        translate
-    };
+    let translated = crate::style::translation::layer_translate_pixels(
+        paint,
+        f64::from(view_zoom),
+        f64::from(bearing),
+    )
+    .map(|pixels| pixels as f32);
     let pixels_to_tile_units = 8.0 * 2.0_f32.powf(f32::from(u8::from(tile_zoom)) - view_zoom);
     [
         translated[0] * pixels_to_tile_units,
@@ -369,9 +428,13 @@ mod tests;
 fn metadata_for_layer(
     style_layer: &crate::style::layer::StyleLayer,
     coords: crate::coords::WorldTileCoords,
-    zoom: f32,
-    bearing: f32,
+    frame: VectorPaintFrame,
 ) -> ShaderLayerMetadata {
+    let VectorPaintFrame {
+        zoom,
+        bearing,
+        light,
+    } = frame;
     // Extract line-width from style paint (default 1.0px)
     let line_width = match &style_layer.paint {
         Some(LayerPaint::Line(paint)) => paint
@@ -387,8 +450,26 @@ fn metadata_for_layer(
     if let Some(LayerPaint::Heatmap(paint)) = &style_layer.paint {
         let zoom = f64::from(zoom);
         // Radius and intensity are one value per layer, taken at the view zoom.
-        layer_metadata.line_width = paint.radius_at(zoom);
+        layer_metadata.line_width = if paint.radius_per_feature() {
+            1.0
+        } else {
+            paint.radius_at(zoom)
+        };
         layer_metadata.circle_params = [paint.intensity_at(zoom), 1.0, 0.0, 0.0];
+    }
+    if let Some(LayerPaint::Line(paint)) = &style_layer.paint {
+        let value = |property: &Option<crate::style::layer::StyleProperty<f32>>| {
+            property
+                .as_ref()
+                .and_then(|property| property.evaluate_at_zoom(f64::from(zoom)))
+                .unwrap_or(0.0)
+        };
+        layer_metadata.circle_params = [
+            value(&paint.line_offset),
+            value(&paint.line_gap_width).max(0.0),
+            value(&paint.line_blur).max(0.0),
+            f32::from(paint.line_gradient.is_some()),
+        ];
     }
     if let Some(LayerPaint::Circle(paint)) = &style_layer.paint {
         let zoom = f64::from(zoom);
@@ -402,6 +483,20 @@ fn metadata_for_layer(
             0.0,
             0.0,
         ];
+    }
+
+    if let Some(LayerPaint::FillExtrusion(paint)) = &style_layer.paint {
+        let opacity = paint
+            .fill_extrusion_opacity
+            .as_ref()
+            .and_then(|opacity| opacity.evaluate_at_zoom(f64::from(zoom)))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let gradient = paint.fill_extrusion_vertical_gradient.unwrap_or(true);
+        layer_metadata.stroke_color = [light.color[0], light.color[1], light.color[2], 1.0];
+        layer_metadata.circle_params = [opacity, f32::from(gradient), light.intensity, 0.0];
+        layer_metadata.circle_flags =
+            [light.position[0], light.position[1], light.position[2], 0.0];
     }
 
     layer_metadata

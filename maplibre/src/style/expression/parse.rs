@@ -14,8 +14,10 @@ use super::{
 
 mod compound;
 mod curves;
+mod format;
 mod operators;
 
+pub use format::{FIELD, FORMATTED_START, IMAGE_PLACEHOLDER, SECTION};
 pub use operators::is_expression;
 
 /// Why an expression could not be parsed, with the path of the offending element.
@@ -27,6 +29,9 @@ pub struct ParseError {
     /// What was wrong with it.
     pub message: String,
 }
+
+/// Prefix of the property names under which a feature's state is stored.
+pub const FEATURE_STATE_PREFIX: &str = "\u{1}state:";
 
 impl ParseError {
     /// Whether the expression uses an operator the engine does not implement.
@@ -229,9 +234,14 @@ impl Parser {
                 }
                 Ok(Expression::Literal(Value::from_json(&args[0])))
             }
+            "format" => match format::lower(args) {
+                Ok(lowered) => self.parse(&lowered, expected),
+                Err(message) => Err(self.error(message)),
+            },
             "zoom" => self.nullary(args, Expression::Global(Global::Zoom)),
             "elevation" => self.nullary(args, Expression::Global(Global::Elevation)),
             "heatmap-density" => self.nullary(args, Expression::Global(Global::HeatmapDensity)),
+            "line-progress" => self.nullary(args, Expression::Global(Global::LineProgress)),
             "id" => self.nullary(args, Expression::Feature(FeatureProperty::Id)),
             "geometry-type" => self.nullary(args, Expression::Feature(FeatureProperty::GeometryType)),
             "properties" => self.nullary(args, Expression::Feature(FeatureProperty::Properties)),
@@ -239,6 +249,15 @@ impl Parser {
             "e" => self.nullary(args, Expression::Literal(Value::Number(std::f64::consts::E))),
             "ln2" => self.nullary(args, Expression::Literal(Value::Number(std::f64::consts::LN_2))),
             "get" | "has" => self.parse_lookup(operator, args),
+            // A feature's state is kept among its properties under a reserved name, so a
+            // host that sets state writes properties and every property path reads it.
+            "feature-state" => match args {
+                [Json::String(key)] => self.parse_lookup(
+                    "get",
+                    &[Json::String(format!("{FEATURE_STATE_PREFIX}{key}"))],
+                ),
+                _ => Err(self.error("Expected 1 string argument, but found a different shape.")),
+            },
             "global-state" => match args {
                 [Json::String(key)] => Ok(Expression::GlobalState(key.clone())),
                 _ => Err(self.error("Expected 1 argument, but found a different shape.")),
@@ -262,6 +281,16 @@ impl Parser {
                 })
             }
             "!" => Ok(Expression::Not(Box::new(self.parse_single(args, &Type::Boolean)?))),
+            "collator" => self.parse_collator(args),
+            "within" => self.parse_geometry(args, true),
+            "distance" => self.parse_geometry(args, false),
+            "number-format" => self.parse_number_format(args),
+            "resolved-locale" => Ok(Expression::ResolvedLocale(Box::new(
+                self.parse_single(args, &Type::Collator)?,
+            ))),
+            "is-supported-script" => Ok(Expression::IsSupportedScript(Box::new(
+                self.parse_single(args, &Type::String)?,
+            ))),
             "in" => self.parse_in(args),
             "index-of" => self.parse_index_of(args),
             "slice" => self.parse_slice(args),
@@ -339,6 +368,7 @@ impl Parser {
                     operands,
                 })
             }
+            "image" => Ok(Expression::Image(Box::new(self.parse_single(args, &Type::String)?))),
             "to-rgba" => Ok(Expression::ToRgba(Box::new(self.parse_single(args, &Type::Color)?))),
             "rgb" => Ok(Expression::Rgba(self.parse_exactly(args, 3, &Type::Number)?)),
             "rgba" => Ok(Expression::Rgba(self.parse_exactly(args, 4, &Type::Number)?)),

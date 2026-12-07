@@ -57,6 +57,10 @@ pub struct GeoJsonSource {
     /// Upper zoom the source is tiled at; deeper views overzoom it. GL JS defaults to 18.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maxzoom: Option<u8>,
+    /// Pixels of a 512-pixel tile that the geometry of a tile extends past its edge. GL JS
+    /// defaults to 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<u32>,
     /// Lower source zoom; nothing is tiled below it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minzoom: Option<u8>,
@@ -66,6 +70,42 @@ pub struct GeoJsonSource {
     /// Numbers features without an id by their position in the document.
     #[serde(rename = "generateId", default, skip_serializing_if = "is_false")]
     pub generate_id: bool,
+    /// Groups nearby points into clusters that carry `cluster`, `point_count` and
+    /// `point_count_abbreviated`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cluster: bool,
+    /// Pixel radius, on a 512-pixel tile, within which points cluster; 50 when absent.
+    #[serde(
+        rename = "clusterRadius",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_radius: Option<f64>,
+    /// Highest zoom that clusters; one below `maxzoom` when absent.
+    #[serde(
+        rename = "clusterMaxZoom",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_max_zoom: Option<u8>,
+    /// Fewest points that make a cluster; 2 when absent.
+    #[serde(
+        rename = "clusterMinPoints",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_min_points: Option<usize>,
+    /// Properties aggregated over the points of each cluster: a name for each
+    /// `[operator, map expression]`.
+    #[serde(
+        rename = "clusterProperties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_properties: Option<serde_json::Value>,
+    /// Keeps only the features this filter accepts, before any clustering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
     /// Identifies this version of the data. It is unique per parsed style and per change, so
     /// workers that share one cache never mix up two documents of the same source name, and a
     /// changed value makes them load and index the data again. It is serialized, so the tile
@@ -218,6 +258,24 @@ pub enum Source {
     /// GeoJSON features declared inline or by document URL.
     #[serde(rename = "geojson")]
     GeoJson(GeoJsonSource),
+    /// One image stretched over four geographic corners.
+    #[serde(rename = "image")]
+    Image(ImageSource),
+}
+
+/// An image placed on the map by the longitude and latitude of its corners.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ImageSource {
+    /// Location of the image file.
+    pub url: String,
+    /// `[longitude, latitude]` of the top left, top right, bottom right and bottom left
+    /// corners of the image.
+    pub coordinates: [[f64; 2]; 4],
+    /// Identifies this version of the picture: a new one, even from the same URL, is fetched
+    /// again, as GL JS `updateImage` loads it again. Serialized so workers that receive the
+    /// style as a message share the cached picture.
+    #[serde(default = "fresh_generation")]
+    pub generation: u64,
 }
 
 #[cfg(test)]

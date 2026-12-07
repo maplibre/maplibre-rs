@@ -23,8 +23,13 @@ pub struct BackgroundLayerMetadata {
     /// Horizon point in screen pixels with y up, then the unit normal pointing into the sky;
     /// the flat map ends there, as the tiles GL JS draws the background on do.
     pub horizon: [f32; 4],
-    /// Viewport height in X, terrain-enabled flag in Y, then two unused components.
+    /// Viewport height in X, terrain-enabled flag in Y, then the frame's width and height in
+    /// pixels.
     pub viewport: [f32; 4],
+    /// Where the flat map ends north and south, relative to the view center: the row that
+    /// turns a pixel into its numerator of the map row under it with the northern edge's map
+    /// row behind it, then the denominator's row with the southern edge's.
+    pub world_rows: [[f32; 4]; 2],
 }
 
 /// Fullscreen background clipped to the flat map's horizon.
@@ -33,10 +38,64 @@ pub struct BackgroundShader {
     pub format: wgpu::TextureFormat,
 }
 
+/// The fullscreen background with an image repeated over the map in place of the colour.
+pub struct BackgroundPatternShader {
+    /// Format of the color attachment receiving the background.
+    pub format: wgpu::TextureFormat,
+}
+
+impl Shader for BackgroundPatternShader {
+    fn describe_vertex(&self) -> VertexState {
+        BackgroundShader {
+            format: self.format,
+        }
+        .describe_vertex()
+    }
+
+    fn describe_fragment(&self) -> FragmentState {
+        FragmentState {
+            source: include_str!("background_pattern.fragment.wgsl"),
+            ..BackgroundShader {
+                format: self.format,
+            }
+            .describe_fragment()
+        }
+    }
+}
+
 /// Shader drawing background paint on the projected globe surface.
 pub struct GlobeBackgroundShader {
     /// Render-target format.
     pub format: wgpu::TextureFormat,
+}
+
+/// Shader repeating an image over the projected globe surface in place of the colour.
+pub struct GlobeBackgroundPatternShader {
+    /// Render-target format.
+    pub format: wgpu::TextureFormat,
+}
+
+impl Shader for GlobeBackgroundPatternShader {
+    fn describe_vertex(&self) -> VertexState {
+        VertexState {
+            source: concat!(
+                include_str!("projection.vertex.wgsl"),
+                include_str!("globe_background_pattern.vertex.wgsl")
+            ),
+            entry_point: "main",
+            buffers: globe_background_buffers(),
+        }
+    }
+
+    fn describe_fragment(&self) -> FragmentState {
+        FragmentState {
+            source: include_str!("globe_background_pattern.fragment.wgsl"),
+            ..GlobeBackgroundShader {
+                format: self.format,
+            }
+            .describe_fragment()
+        }
+    }
 }
 
 /// Per-draw inputs for GL JS-compatible atmospheric scattering.
@@ -252,7 +311,7 @@ impl Shader for GlobeBackgroundShader {
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,
-                blend: None,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }
@@ -352,6 +411,16 @@ impl Shader for BackgroundShader {
                         format: wgpu::VertexFormat::Float32x4,
                         shader_location: 3,
                     },
+                    wgpu::VertexAttribute {
+                        offset: 64,
+                        format: wgpu::VertexFormat::Float32x4,
+                        shader_location: 4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 80,
+                        format: wgpu::VertexFormat::Float32x4,
+                        shader_location: 5,
+                    },
                 ],
             }],
         }
@@ -363,7 +432,7 @@ impl Shader for BackgroundShader {
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,
-                blend: None,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }

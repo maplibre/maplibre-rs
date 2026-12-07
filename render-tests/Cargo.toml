@@ -16,7 +16,9 @@ name = "render-tests"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 cgmath.workspace = true
+geozero.workspace = true
 maplibre = { path = "../maplibre", features = ["headless", "geojson", "thread-safe-futures"] }
 serde_json.workspace = true
 image.workspace = true

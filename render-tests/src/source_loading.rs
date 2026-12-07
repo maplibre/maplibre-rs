@@ -1,14 +1,23 @@
 //! Decodes the fixture sources selected by the renderer's visible tile coverage.
 
+use std::collections::HashMap;
+
 use maplibre::{
     coords::WorldTileCoords,
-    headless::map::{HeadlessMap, ProcessedLayers},
-    io::tile_sources::MAX_OVERZOOMING,
+    geojson::index::GeoJsonIndex,
+    headless::map::{
+        process_geojson_layers_with_atlas, process_tile_layers_with_atlas, HeadlessMap,
+        ProcessedLayers,
+    },
+    io::tile_sources::{tile_in_bounds, MAX_OVERZOOMING},
     projection::ProjectionType,
     raster::AvailableRasterLayerData,
     style::{
-        layer::StyleLayer,
-        source::{GeoJsonData, Source, VectorSource},
+        layer::{LayerPaint, StyleLayer},
+        source::{
+            GeoJsonData, GeoJsonSource, Source, VectorSource, GEOJSON_DEFAULT_MAXZOOM,
+            GEOJSON_LAYER,
+        },
         Style,
     },
     terrain::dem_tile_coords,
@@ -16,14 +25,29 @@ use maplibre::{
 use serde_json::Value;
 
 use crate::{
+    image_sources::PlacedImage,
     paths::{local_data_path, local_tile_path},
     source_tiles::source_tile_coords,
+    symbol_assets::load_atlas_blocking,
+    vector_feature_state::VectorFeatureStates,
 };
+
+/// The tiles each raster source is fading out after a zoom, with the opacity they keep.
+pub(super) type DepartingRasterTiles = HashMap<String, (Vec<WorldTileCoords>, f32)>;
 
 pub(super) fn load_sources_blocking(
     map: &mut HeadlessMap,
     style: &Style,
-    target_coords: &[WorldTileCoords],
+    (view_coords, paused, departing): (
+        &[WorldTileCoords],
+        &HashMap<String, Vec<WorldTileCoords>>,
+        &DepartingRasterTiles,
+    ),
+    (images, pixel_ratio, vector_states): (
+        &HashMap<String, PlacedImage>,
+        f64,
+        &VectorFeatureStates,
+    ),
 ) -> Result<(ProcessedLayers, Vec<AvailableRasterLayerData>), String> {
     let mut all_layers = ProcessedLayers::default();
     let mut all_raster_layers = Vec::new();
@@ -43,26 +67,34 @@ pub(super) fn load_sources_blocking(
         if layers.is_empty() {
             continue;
         }
+        let target_coords = paused.get(name).map_or(view_coords, Vec::as_slice);
         match source {
             Source::GeoJson(source) => all_layers.append(&mut load_geojson_blocking(
                 map,
-                name,
-                &source.data,
+                (style, name, source),
                 &layers,
                 target_coords,
-                &projection,
+                (&projection, pixel_ratio, paused.contains_key(name)),
             )?),
             Source::Vector(source) => all_layers.append(&mut load_vector_blocking(
                 map,
-                name,
-                source,
+                (style, name, source),
                 &layers,
                 target_coords,
-                &projection,
+                (&projection, pixel_ratio),
+                vector_states,
             )?),
             // DEM images supply hillshade and colour relief independently from terrain meshes.
+            Source::Image(_) => return Err(format!("Image source '{name}' was not lowered")),
             Source::Raster(_) | Source::RasterDem(_) => {
-                all_raster_layers.extend(load_raster_blocking(map, name, source)?)
+                all_raster_layers.extend(match images.get(name) {
+                    Some(placed) => load_image_blocking(map, name, placed)?,
+                    None => load_raster_blocking(
+                        map,
+                        (name, source),
+                        departing.get(name).map_or(&[][..], |(tiles, _)| tiles),
+                    )?,
+                })
             }
         }
     }
@@ -71,12 +103,12 @@ pub(super) fn load_sources_blocking(
 
 fn load_geojson_blocking(
     map: &mut HeadlessMap,
-    name: &str,
-    data: &GeoJsonData,
+    (style, name, source): (&Style, &str, &GeoJsonSource),
     layers: &[StyleLayer],
     target_coords: &[WorldTileCoords],
-    projection: &ProjectionType,
+    (projection, pixel_ratio, paused): (&ProjectionType, f64, bool),
 ) -> Result<ProcessedLayers, String> {
+    let data = &source.data;
     let loaded;
     let value = match data {
         GeoJsonData::Inline(value) => value.as_ref(),
@@ -89,12 +121,63 @@ fn load_geojson_blocking(
             &loaded
         }
     };
+    // A document that is not GeoJSON is reported and leaves the source empty, as in GL JS.
+    let index = match GeoJsonIndex::from_value(value, source) {
+        Ok(index) => index,
+        Err(error) => {
+            tracing::warn!(source = name, %error, "GeoJSON source is not usable and draws nothing");
+            return Ok(ProcessedLayers::default());
+        }
+    };
+    // The glyphs a tile needs are found in the same tile the worker path would build, whose
+    // one layer has a fixed name that the style's layers do not carry.
+    let mut symbol_style = style.clone();
+    for layer in &mut symbol_style.layers {
+        if layer.source.as_deref() == Some(name) {
+            layer.source_layer = Some(GEOJSON_LAYER.to_owned());
+        }
+    }
     let mut processed = ProcessedLayers::default();
+    // Past its last zoom a GeoJSON source is drawn magnified from the tile of that zoom.
+    let max_zoom = source.maxzoom.unwrap_or(GEOJSON_DEFAULT_MAXZOOM);
+    let level = u8::from(
+        map.view_state()
+            .zoom()
+            .zoom_level(maplibre::render::tile_view_pattern::DEFAULT_TILE_SIZE),
+    );
+    let mut tiles: Vec<WorldTileCoords> = Vec::new();
     for coords in target_coords {
+        let coords = maplibre::io::tile_sources::clamp_to_max_zoom(*coords, Some(max_zoom));
+        if !tiles.contains(&coords) {
+            tiles.push(coords);
+        }
+    }
+    for coords in &tiles {
+        // A paused source keeps its tiles while the view moves on, so they are laid out at the
+        // zoom the view has.
+        let magnified = if paused || u8::from(coords.z) >= max_zoom {
+            level.max(u8::from(coords.z))
+        } else {
+            0
+        };
+        let atlas = symbol_atlas(
+            &symbol_style,
+            layers,
+            &index.tile(*coords),
+            (*coords, 0, pixel_ratio),
+        )?;
+        // A source that filters or clusters shows each tile its own version of the document.
+        let presented = index.source_document(value, source, *coords);
         processed.append(
-            &mut map
-                .process_geojson(value, name, layers.to_vec(), *coords, projection.clone())
-                .map_err(|error| format!("Cannot process GeoJSON source '{name}': {error}"))?,
+            &mut process_geojson_layers_with_atlas(
+                presented.as_ref().unwrap_or(value),
+                name,
+                layers.to_vec(),
+                *coords,
+                projection.clone(),
+                (atlas, magnified, Some(source.buffer.unwrap_or(128))),
+            )
+            .map_err(|error| format!("Cannot process GeoJSON source '{name}': {error}"))?,
         );
     }
     Ok(processed)
@@ -102,11 +185,11 @@ fn load_geojson_blocking(
 
 fn load_vector_blocking(
     map: &HeadlessMap,
-    name: &str,
-    source: &VectorSource,
+    (style, name, source): (&Style, &str, &VectorSource),
     layers: &[StyleLayer],
     target_coords: &[WorldTileCoords],
-    projection: &ProjectionType,
+    (projection, pixel_ratio): (&ProjectionType, f64),
+    vector_states: &VectorFeatureStates,
 ) -> Result<ProcessedLayers, String> {
     let template = source
         .tiles
@@ -115,7 +198,14 @@ fn load_vector_blocking(
         .ok_or_else(|| format!("Vector source '{name}' has no tile template"))?;
     let mut processed = ProcessedLayers::default();
     for coords in source_tile_coords(target_coords, 0, source.minzoom, source.maxzoom) {
-        let path = local_tile_path(template, coords)?;
+        // Tiles outside the source's declared bounds are never requested.
+        if source
+            .bounds
+            .is_some_and(|bounds| !tile_in_bounds(coords, bounds))
+        {
+            continue;
+        }
+        let path = local_tile_path(template, coords, source.scheme)?;
         // Missing fixture tiles behave as 404 responses and keep pyramid fallback eligible.
         let data = match std::fs::read(&path) {
             Ok(data) => data.into_boxed_slice(),
@@ -124,39 +214,103 @@ fn load_vector_blocking(
                 continue;
             }
         };
+        let data = if vector_states.has(name) {
+            vector_states.apply(name, &data)?.into_boxed_slice()
+        } else {
+            data
+        };
+        let magnified = overscaled_zoom(map, style, source, coords);
+        let atlas = symbol_atlas(style, layers, &data, (coords, magnified, pixel_ratio))?;
         for layer in layers {
             processed.append(
-                &mut map
-                    .process_tile_at(data.clone(), layer, coords, projection.clone())
-                    .map_err(|error| format!("Cannot process vector source '{name}': {error}"))?,
+                &mut process_tile_layers_with_atlas(
+                    &data,
+                    layer,
+                    coords,
+                    projection.clone(),
+                    (atlas.clone(), magnified),
+                )
+                .map_err(|error| format!("Cannot process vector source '{name}': {error}"))?,
             );
         }
     }
     Ok(processed)
 }
 
-fn load_raster_blocking(
+/// The zoom a source tile is magnified to at the view's zoom level once the view is past the
+/// source's last zoom, which only matters to layers laid out along lines.
+fn overscaled_zoom(
+    map: &HeadlessMap,
+    style: &Style,
+    source: &VectorSource,
+    coords: WorldTileCoords,
+) -> u8 {
+    let level = u8::from(
+        map.view_state()
+            .zoom()
+            .zoom_level(maplibre::render::tile_view_pattern::DEFAULT_TILE_SIZE),
+    );
+    match source.maxzoom {
+        Some(max_zoom)
+            if maplibre::vector::depends_on_overscaling(style)
+                && u8::from(coords.z) >= max_zoom =>
+        {
+            level.max(u8::from(coords.z))
+        }
+        _ => 0,
+    }
+}
+
+fn load_image_blocking(
     map: &HeadlessMap,
     name: &str,
-    source: &Source,
+    placed: &PlacedImage,
 ) -> Result<Vec<AvailableRasterLayerData>, String> {
-    let (template, minzoom) = match source {
+    let required = map
+        .required_raster_tile_coords(name)
+        .map_err(|error| format!("Cannot select raster tiles: {error}"))?;
+    Ok(required
+        .into_iter()
+        .map(|coords| AvailableRasterLayerData {
+            coords,
+            source: name.into(),
+            // A tile the image does not touch is empty, which is still a tile that has loaded.
+            image: maplibre::raster::image_source::render_tile(
+                &placed.image,
+                placed.coordinates,
+                coords,
+            )
+            .unwrap_or_else(|| image::RgbaImage::new(1, 1)),
+        })
+        .collect())
+}
+
+/// Reads the raster tiles the view needs, and the `departing` ones a zoom left fading out.
+fn load_raster_blocking(
+    map: &HeadlessMap,
+    (name, source): (&str, &Source),
+    departing: &[WorldTileCoords],
+) -> Result<Vec<AvailableRasterLayerData>, String> {
+    let (template, minzoom, scheme) = match source {
         Source::Raster(source) => (
             source.tiles.as_ref().and_then(|tiles| tiles.first()),
             source.minzoom,
+            source.scheme,
         ),
         Source::RasterDem(source) => (
             source.tiles.as_ref().and_then(|tiles| tiles.first()),
             source.minzoom,
+            None,
         ),
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let template =
         template.ok_or_else(|| format!("Raster source '{name}' has no tile template"))?;
     let minzoom = minzoom.unwrap_or(0);
-    let required = map
+    let mut required = map
         .required_raster_tile_coords(name)
         .map_err(|error| format!("Cannot select raster tiles: {error}"))?;
+    required.extend_from_slice(departing);
     let mut seen = std::collections::BTreeSet::new();
     let mut layers = Vec::new();
     for ideal in required {
@@ -165,7 +319,7 @@ fn load_raster_blocking(
             if !seen.insert(coords) {
                 break;
             }
-            let path = local_tile_path(template, coords)?;
+            let path = local_tile_path(template, coords, scheme)?;
             match image::open(&path) {
                 Ok(image) => {
                     layers.push(AvailableRasterLayerData {
@@ -230,7 +384,7 @@ pub(super) fn load_dem_tiles_blocking(
             if !seen.insert(coords) {
                 break;
             }
-            let path = local_tile_path(template, coords)?;
+            let path = local_tile_path(template, coords, None)?;
             match image::open(&path) {
                 Ok(image) => {
                     tiles.push((coords, image.to_rgba8()));
@@ -252,4 +406,24 @@ pub(super) fn load_dem_tiles_blocking(
         }
     }
     Ok(tiles)
+}
+
+/// The atlas for the symbol layers among `layers`, or `None` when there are none.
+fn symbol_atlas(
+    style: &Style,
+    layers: &[StyleLayer],
+    tile: &[u8],
+    (coords, magnified, pixel_ratio): (WorldTileCoords, u8, f64),
+) -> Result<Option<std::sync::Arc<maplibre::sdf::assets::SymbolAtlas>>, String> {
+    if !layers
+        .iter()
+        .any(|layer| matches!(layer.paint, Some(LayerPaint::Symbol(_))))
+    {
+        return Ok(None);
+    }
+    load_atlas_blocking(
+        style,
+        tile,
+        (f64::from(magnified.max(u8::from(coords.z))), pixel_ratio),
+    )
 }

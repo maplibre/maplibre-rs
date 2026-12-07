@@ -37,18 +37,22 @@ use crate::{
 };
 
 pub(crate) mod content;
+#[cfg(feature = "mlt")]
+mod mlt;
 pub(crate) mod populate_world_system;
 mod process_vector;
 pub(crate) use process_vector::feature_properties;
 mod queue_system;
 pub mod render_commands;
 pub(crate) mod request_system;
+pub use request_system::depends_on_overscaling;
 pub(crate) mod resource;
 mod resource_system;
 pub(crate) mod structures;
 pub(crate) mod transferables;
 pub(crate) mod upload_system;
 
+pub(crate) mod pattern;
 pub mod tessellation;
 
 struct VectorPipeline(wgpu::RenderPipeline);
@@ -67,6 +71,15 @@ impl Deref for LinePipeline {
     fn deref(&self) -> &Self::Target {
         &self.0
     }
+}
+
+/// The passes of extruded polygons: depth, colour once per pixel, and the stencil reset.
+struct ExtrusionPipeline {
+    depth: wgpu::RenderPipeline,
+    color: wgpu::RenderPipeline,
+    clear: wgpu::RenderPipeline,
+    /// The colour pass with an image in place of the colour.
+    pattern: wgpu::RenderPipeline,
 }
 
 struct CirclePipeline(wgpu::RenderPipeline);
@@ -158,6 +171,7 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for VectorPlugin<T> {
         resources.insert(Eventually::<VectorPipeline>::Uninitialized);
         resources.insert(Eventually::<LinePipeline>::Uninitialized);
         resources.insert(Eventually::<CirclePipeline>::Uninitialized);
+        resources.insert(Eventually::<ExtrusionPipeline>::Uninitialized);
 
         resources
             .get_or_init_mut::<ViewTileSources>()
@@ -193,6 +207,8 @@ pub struct AvailableVectorLayerBucket {
     /// Encoded-sRGB colors with straight alpha, indexed in the same feature order.
     /// Missing entries use the layer's fallback color during upload.
     pub feature_colors: Vec<[f32; 4]>,
+    /// The sort key of each feature, in the same order; empty without a sort key.
+    pub feature_sort_keys: Vec<f32>,
 }
 
 /// Records a source layer without usable tessellated geometry at the requested tile.
@@ -220,6 +236,8 @@ pub struct VectorLayerBucketComponent {
     pub failed: bool,
     /// Worker results, which may arrive before `done` marks base processing complete.
     pub layers: Vec<VectorLayerBucket>,
+    /// The zoom the tile was last requested to be magnified to, zero when it was not.
+    pub overscaled_zoom: u8,
 }
 
 impl TileComponent for VectorLayerBucketComponent {}

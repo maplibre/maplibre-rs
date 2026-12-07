@@ -14,6 +14,8 @@ pub enum Global {
     Elevation,
     /// The `heatmap-density` operator.
     HeatmapDensity,
+    /// The `line-progress` operator.
+    LineProgress,
 }
 
 /// A property of the feature being evaluated.
@@ -223,7 +225,33 @@ pub enum Expression {
         right: Box<Expression>,
         /// Whether an operand's type is only known at run time.
         untyped: bool,
+        /// How strings compare, when the expression names a collator.
+        collator: Option<Box<Expression>>,
     },
+    /// `collator`: a rule for comparing strings.
+    Collator {
+        /// Whether letters differing only in case differ.
+        case_sensitive: Box<Expression>,
+        /// Whether letters differing only in their accents differ.
+        diacritic_sensitive: Box<Expression>,
+        /// The locale, if given.
+        locale: Option<Box<Expression>>,
+    },
+    /// `within`: whether the feature's geometry lies inside the area.
+    Within(super::geometry::Geometry),
+    /// `distance`: metres from the feature's geometry to the geometry.
+    Distance(super::geometry::Geometry),
+    /// `number-format`: a number as text, in the style of a locale.
+    NumberFormat {
+        /// The number.
+        input: Box<Expression>,
+        /// Options: `locale`, `currency`, `min-fraction-digits`, `max-fraction-digits`.
+        options: Vec<(String, Expression)>,
+    },
+    /// `resolved-locale`: the locale a collator compares in.
+    ResolvedLocale(Box<Expression>),
+    /// `is-supported-script`: whether a string is in scripts the renderer can lay out.
+    IsSupportedScript(Box<Expression>),
     /// `all`
     All(Vec<Expression>),
     /// `any`
@@ -289,6 +317,8 @@ pub enum Expression {
         /// Candidates in order.
         operands: Vec<Expression>,
     },
+    /// An image by name: the name when the image is available, null otherwise.
+    Image(Box<Expression>),
     /// `to-number`, `to-string`, `to-boolean` and `to-color`.
     Coerce {
         /// Conversion.
@@ -349,7 +379,11 @@ impl Expression {
             | Self::All(_)
             | Self::Any(_)
             | Self::Not(_)
+            | Self::IsSupportedScript(_)
+            | Self::Within(_)
             | Self::In { .. } => Type::Boolean,
+            Self::Distance(_) => Type::Number,
+            Self::Collator { .. } => Type::Collator,
             Self::Var { bound, .. } => bound.output_type(),
             Self::Let { body, .. } => body.output_type(),
             Self::Case { output, .. }
@@ -363,7 +397,12 @@ impl Expression {
             | Self::Arithmetic { .. }
             | Self::Math { .. }
             | Self::MinMax { .. } => Type::Number,
-            Self::TypeOf(_) | Self::Concat(_) | Self::StringCase { .. } => Type::String,
+            Self::TypeOf(_)
+            | Self::Concat(_)
+            | Self::StringCase { .. }
+            | Self::ResolvedLocale(_)
+            | Self::NumberFormat { .. }
+            | Self::Image(_) => Type::String,
             Self::Assert { required, .. } => required.clone(),
             Self::Coerce { coercion, .. } => match coercion {
                 Coercion::Number => Type::Number,
@@ -383,7 +422,13 @@ impl Expression {
             | Self::Folded { .. }
             | Self::Global(_)
             | Self::Feature(_)
+            | Self::Within(_)
+            | Self::Distance(_)
             | Self::GlobalState(_) => {}
+            Self::NumberFormat { input, options } => {
+                visit(input);
+                options.iter().for_each(|(_, option)| visit(option));
+            }
             Self::Get { key, object } | Self::Has { key, object } => {
                 visit(key);
                 if let Some(object) = object {
@@ -427,14 +472,36 @@ impl Expression {
             | Self::Coerce { operands, .. }
             | Self::Rgba(operands)
             | Self::Concat(operands) => operands.iter().for_each(visit),
-            Self::Compare { left, right, .. } => {
+            Self::Compare {
+                left,
+                right,
+                collator,
+                ..
+            } => {
                 visit(left);
                 visit(right);
+                if let Some(collator) = collator {
+                    visit(collator);
+                }
+            }
+            Self::Collator {
+                case_sensitive,
+                diacritic_sensitive,
+                locale,
+            } => {
+                visit(case_sensitive);
+                visit(diacritic_sensitive);
+                if let Some(locale) = locale {
+                    visit(locale);
+                }
             }
             Self::Not(operand)
+            | Self::ResolvedLocale(operand)
+            | Self::IsSupportedScript(operand)
             | Self::Length(operand)
             | Self::Math { operand, .. }
             | Self::TypeOf(operand)
+            | Self::Image(operand)
             | Self::ToRgba(operand)
             | Self::StringCase { operand, .. } => visit(operand),
             Self::In { needle, haystack } => {
@@ -473,7 +540,7 @@ impl Expression {
     /// Whether the result is the same for every feature.
     pub fn is_feature_constant(&self) -> bool {
         match self {
-            Self::Feature(_) => false,
+            Self::Feature(_) | Self::Within(_) | Self::Distance(_) => false,
             Self::Get { object: None, .. } | Self::Has { object: None, .. } => false,
             _ => self.children_all(Self::is_feature_constant),
         }
@@ -490,7 +557,8 @@ impl Expression {
     /// Whether the result depends on neither the feature nor the map.
     pub fn is_constant(&self) -> bool {
         match self {
-            Self::Global(_) | Self::GlobalState(_) => false,
+            // Whether an image exists is known only where it is drawn.
+            Self::Global(_) | Self::GlobalState(_) | Self::Image(_) => false,
             _ => self.is_feature_constant() && self.children_all(Self::is_constant),
         }
     }

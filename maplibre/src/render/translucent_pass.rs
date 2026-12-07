@@ -78,7 +78,7 @@ impl Node for TranslucentPassNode {
             }
         };
 
-        let mut render_pass =
+        let render_pass =
             render_context
                 .command_encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -99,6 +99,7 @@ impl Node for TranslucentPassNode {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
+        let mut render_pass = crate::render::tracked_pass::TrackedRenderPass::new(render_pass);
 
         // TODO: Automatically raise error when items get linearly too many (+1k)
 
@@ -107,10 +108,26 @@ impl Node for TranslucentPassNode {
                 "RenderPhase<TranslucentItem>::size() = {}",
                 mask_items.size()
             );
+            let above = super::main_pass::above_symbols(world);
+            let mut previous = above.as_ref().map_or(&[][..], |above| above.previous);
+            let mut groups = above
+                .as_ref()
+                .map_or(&[][..], |above| above.items)
+                .chunk_by(super::main_pass::same_layer)
+                .peekable();
             for item in mask_items {
+                while let Some(group) = groups.next_if(|group| group[0].index < item.index) {
+                    super::main_pass::draw_group(&mut render_pass, world, previous, group);
+                    previous = group;
+                }
                 item.draw_function.draw(&mut render_pass, world, item);
             }
+            for group in groups {
+                super::main_pass::draw_group(&mut render_pass, world, previous, group);
+                previous = group;
+            }
         }
+        render_pass.finish(world);
 
         Ok(())
     }

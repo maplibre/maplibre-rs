@@ -14,6 +14,10 @@ use crate::{
     style::{circle::CirclePaint, heatmap::HeatmapPaint, layer::StyleProperty},
 };
 
+/// Positions on the eight-by-eight corner grid of a subdivided circle, which is four by four
+/// vertices; GL JS uses these for circles and heatmap kernels that follow the globe.
+pub const CIRCLE_GRID_STEPS: [u32; 4] = [0, 2, 5, 7];
+
 /// Vertex order of a circle quad; corners follow the shader's `vertex_index % 4` decoding.
 pub const CIRCLE_QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3];
 
@@ -24,10 +28,25 @@ pub struct CircleOptions {
     pub radius: StyleProperty<f32>,
     /// Stroke width in screen pixels, evaluated per feature.
     pub stroke_width: StyleProperty<f32>,
+    /// What the radius is when the property has no value for a feature.
+    pub radius_default: f32,
     /// What the stroke-width slot holds when the property has no value for a feature.
     pub stroke_width_default: f32,
+    /// `circle-blur`, when it varies by feature; otherwise the layer's value serves.
+    pub blur: Option<StyleProperty<f32>>,
+    /// `circle-stroke-opacity`, when it varies by feature.
+    pub stroke_opacity: Option<StyleProperty<f32>>,
     /// Zoom of the tile, at which zoom-driven properties are evaluated.
     pub zoom: f64,
+    /// Whether each quad is a grid of vertices, so a circle lying on the globe follows its curve.
+    pub grid: bool,
+}
+
+/// The property when it needs each feature's attributes.
+fn per_feature(property: Option<&StyleProperty<f32>>) -> Option<StyleProperty<f32>> {
+    property
+        .filter(|property| !property.is_feature_constant())
+        .cloned()
 }
 
 impl CircleOptions {
@@ -35,24 +54,38 @@ impl CircleOptions {
     pub fn for_paint(paint: &CirclePaint, zoom: f64) -> Self {
         Self {
             radius: paint.radius(),
+            radius_default: CirclePaint::DEFAULT_RADIUS,
             stroke_width: paint.stroke_width(),
             stroke_width_default: 0.0,
+            blur: per_feature(paint.circle_blur.as_ref()),
+            stroke_opacity: per_feature(paint.circle_stroke_opacity.as_ref()),
             zoom,
+            grid: false,
         }
     }
 
-    /// Options for a heatmap point: a unit quad whose weight travels in the slot circles use
-    /// for the stroke width, because the pixel radius is one value for the whole layer and
-    /// comes from the layer's instance record. A feature without a weight counts once.
+    /// Options for a heatmap point: a quad whose weight travels in the slot circles use for
+    /// the stroke width. A radius that does not depend on the feature is one value for the
+    /// whole layer, taken from the layer's instance record, so the quad is one unit; a
+    /// per-feature radius is the quad's own size, and the layer's factor is then one. A
+    /// feature without a weight counts once.
     pub fn for_heatmap(paint: &HeatmapPaint, zoom: f64) -> Self {
+        let per_feature = paint.radius_per_feature();
         Self {
-            radius: StyleProperty::Constant(1.0),
+            radius: match &paint.heatmap_radius {
+                Some(radius) if per_feature => radius.clone(),
+                _ => StyleProperty::Constant(1.0),
+            },
+            radius_default: if per_feature { 30.0 } else { 1.0 },
             stroke_width: paint
                 .heatmap_weight
                 .clone()
                 .unwrap_or(StyleProperty::Constant(1.0)),
             stroke_width_default: 1.0,
+            blur: None,
+            stroke_opacity: None,
             zoom,
+            grid: false,
         }
     }
 }
@@ -78,22 +111,67 @@ where
         let radius = options
             .radius
             .evaluate_for(&self.feature_properties, options.zoom)
-            .unwrap_or(CirclePaint::DEFAULT_RADIUS)
+            .unwrap_or(options.radius_default)
             .max(0.0);
+        // A radius that varies by feature and by zoom is stored for the tile's zoom and the one
+        // above it, which the shader blends by the fractional zoom, as GL JS does.
+        let radius_next = if options.radius.is_feature_constant() {
+            radius
+        } else {
+            options
+                .radius
+                .evaluate_for(&self.feature_properties, options.zoom + 1.0)
+                .unwrap_or(options.radius_default)
+                .max(0.0)
+        };
         let stroke_width = options
             .stroke_width
             .evaluate_for(&self.feature_properties, options.zoom)
             .unwrap_or(options.stroke_width_default)
             .max(0.0);
 
+        // Negative values tell the shader to keep the layer's own blur and stroke opacity.
+        let per_feature = |property: &Option<StyleProperty<f32>>| {
+            property
+                .as_ref()
+                .and_then(|property| property.evaluate_for(&self.feature_properties, options.zoom))
+                .map_or(-1.0, |value| value.max(0.0))
+        };
+        let (blur, stroke_opacity) = (
+            per_feature(&options.blur),
+            per_feature(&options.stroke_opacity),
+        );
         let base = self.buffer.vertices.len() as u32;
-        for _ in 0..4 {
-            self.buffer
-                .vertices
-                .push(ShaderVertex::new([x, y], [radius, stroke_width]));
-        }
-        for offset in CIRCLE_QUAD_INDICES {
-            self.buffer.indices.push(I::from(VertexId(base + offset)));
+        let push = |code: f32, buffer: &mut Vec<ShaderVertex>| {
+            let mut vertex = ShaderVertex::new([x, y], [radius, stroke_width]);
+            vertex.distance = blur;
+            vertex.elevation = stroke_opacity;
+            vertex.edge_distance = radius_next;
+            vertex.corner_code = code;
+            buffer.push(vertex);
+        };
+        if options.grid {
+            for ey in CIRCLE_GRID_STEPS {
+                for ex in CIRCLE_GRID_STEPS {
+                    push(1.0 + (ex * 8 + ey) as f32, &mut self.buffer.vertices);
+                }
+            }
+            for row in 0..3_u32 {
+                for column in 0..3_u32 {
+                    let lower = base + row * 4 + column;
+                    let upper = lower + 4;
+                    for offset in [lower, lower + 1, upper + 1, lower, upper + 1, upper] {
+                        self.buffer.indices.push(I::from(VertexId(offset)));
+                    }
+                }
+            }
+        } else {
+            for _ in 0..4 {
+                push(0.0, &mut self.buffer.vertices);
+            }
+            for offset in CIRCLE_QUAD_INDICES {
+                self.buffer.indices.push(I::from(VertexId(base + offset)));
+            }
         }
     }
 }

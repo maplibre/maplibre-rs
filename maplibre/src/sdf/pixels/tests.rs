@@ -159,6 +159,7 @@ fn atlas() -> Arc<crate::sdf::assets::SymbolAtlas> {
             rect,
             metrics: [0., 0., 0., 1.],
             kind: 1,
+            ..Default::default()
         },
     );
     atlas.finish()
@@ -330,6 +331,8 @@ mod navigation;
 mod queries;
 
 mod stability;
+
+mod variable_anchors;
 
 #[path = "styling/tests.rs"]
 mod styling;

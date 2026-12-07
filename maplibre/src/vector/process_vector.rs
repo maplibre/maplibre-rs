@@ -25,7 +25,10 @@ use crate::{
         layer::{LayerPaint, StyleLayer},
     },
     vector::{
-        tessellation::{CircleOptions, IndexDataType, OverAlignedVertexBuffer, ZeroTessellator},
+        tessellation::{
+            CircleOptions, ExtrusionOptions, IndexDataType, OverAlignedVertexBuffer,
+            ZeroTessellator,
+        },
         transferables::{
             LayerIndexed, LayerMissing, LayerTessellated, SymbolLayerTessellated, TileTessellated,
             VectorTransferables,
@@ -70,6 +73,23 @@ pub struct VectorTileRequest {
     pub layers: HashSet<StyleLayer>,
     /// Projection controlling globe subdivision of tile geometry.
     pub projection: ProjectionType,
+    /// The zoom the tile is drawn at when that is past the last zoom of its source, so its
+    /// geometry is magnified; zero when the tile is drawn at its own zoom.
+    pub overscaled_zoom: u8,
+}
+
+impl VectorTileRequest {
+    /// The zoom style expressions are evaluated at: the zoom the tile is magnified to, which is
+    /// the tile's own when it is not.
+    pub fn style_zoom(&self) -> f64 {
+        f64::from(self.overscaled_zoom.max(u8::from(self.coords.z)))
+    }
+
+    /// How many times the tile is magnified past its source's last zoom.
+    pub fn overscaling(&self) -> f64 {
+        let own = u8::from(self.coords.z);
+        2_f64.powi(i32::from(self.overscaled_zoom.saturating_sub(own)))
+    }
 }
 
 /// Reads an MVT feature's tags into typed filter values through the layer's key and value
@@ -145,7 +165,35 @@ pub fn process_vector_tile<T: VectorTransferables, C: Context>(
     )
 }
 
+mod geometry_tags;
 mod processing;
+
+/// Decodes a tile, tolerating the zero padding some tile servers append: a zero tag is not a
+/// field, so a strict decoder rejects a tile that GL JS reads.
+pub(super) fn decode_tile(data: &[u8]) -> Result<geozero::mvt::Tile, Box<dyn std::error::Error>> {
+    // A payload that is not a protobuf tile with layers is tried as a MapLibre Tile.
+    #[cfg(feature = "mlt")]
+    match decode_mvt(data) {
+        Ok(tile) if !tile.layers.is_empty() => Ok(tile),
+        Ok(tile) => Ok(super::mlt::decode(data).unwrap_or(tile)),
+        Err(error) => super::mlt::decode(data).map_err(|_| error),
+    }
+    #[cfg(not(feature = "mlt"))]
+    decode_mvt(data)
+}
+
+fn decode_mvt(data: &[u8]) -> Result<geozero::mvt::Tile, Box<dyn std::error::Error>> {
+    geozero::mvt::Tile::decode(data).or_else(|error| {
+        let end = data
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |i| i + 1);
+        if end == data.len() {
+            return Err(error.into());
+        }
+        geozero::mvt::Tile::decode(&data[..end]).map_err(|_| error.into())
+    })
+}
 
 pub(crate) fn process_vector_tile_with_assets<T: VectorTransferables, C: Context>(
     data: &[u8],
@@ -153,11 +201,10 @@ pub(crate) fn process_vector_tile_with_assets<T: VectorTransferables, C: Context
     context: &mut ProcessVectorContext<T, C>,
     atlas: std::sync::Arc<crate::sdf::assets::SymbolAtlas>,
 ) -> Result<(), ProcessVectorError> {
-    let mut tile =
-        geozero::mvt::Tile::decode(data).map_err(|source| ProcessVectorError::Decoding {
-            coords: tile_request.coords,
-            source: Box::new(source),
-        })?;
+    let mut tile = decode_tile(data).map_err(|source| ProcessVectorError::Decoding {
+        coords: tile_request.coords,
+        source,
+    })?;
     for style in &tile_request.layers {
         let (Some(_), Some(name)) = (&style.paint, &style.source_layer) else {
             tracing::error!(layer = %style.id, "vector style layer misses a required attribute");
@@ -264,7 +311,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
         coords: &WorldTileCoords,
         buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
         feature_indices: Vec<u32>,
-        feature_colors: Vec<[f32; 4]>,
+        (feature_colors, feature_sort_keys): (Vec<[f32; 4]>, Vec<f32>),
         layer_data: tile::Layer,
         style_layer_id: String,
     ) -> Result<(), ProcessVectorError> {
@@ -274,6 +321,7 @@ impl<T: VectorTransferables, C: Context> ProcessVectorContext<T, C> {
                 buffer,
                 feature_indices,
                 feature_colors,
+                feature_sort_keys,
                 layer_data,
                 style_layer_id,
             ))

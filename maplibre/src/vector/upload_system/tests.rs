@@ -9,7 +9,7 @@ use crate::{
 #[test]
 fn viewport_translation_rotates_with_map_bearing() {
     let paint = LayerPaint::Fill(FillPaint {
-        fill_translate: Some([10.0, 50.0]),
+        fill_translate: Some([10.0, 50.0].into()),
         fill_translate_anchor: TranslateAnchor::Viewport,
         ..FillPaint::default()
     });
@@ -23,7 +23,7 @@ fn viewport_translation_rotates_with_map_bearing() {
 #[test]
 fn map_translation_scales_pixels_for_parent_tile() {
     let paint = LayerPaint::Fill(FillPaint {
-        fill_translate: Some([10.0, 50.0]),
+        fill_translate: Some([10.0, 50.0].into()),
         ..FillPaint::default()
     });
     let translation = layer_translate_tile_units(Some(&paint), ZoomLevel::new(0), 2.0, 0.0);
@@ -74,6 +74,7 @@ async fn empty_tiles_do_not_starve_later_geometry_uploads() {
             .insert(VectorLayerBucketComponent {
                 failed: false,
                 done: true,
+                overscaled_zoom: 0,
                 layers: vec![VectorLayerBucket::AvailableLayer(
                     AvailableVectorLayerBucket {
                         coords: *coords,
@@ -82,6 +83,7 @@ async fn empty_tiles_do_not_starve_later_geometry_uploads() {
                         buffer: buffer.into(),
                         feature_indices: if nonempty { vec![3] } else { Vec::new() },
                         feature_colors: Vec::new(),
+                        feature_sort_keys: Vec::new(),
                     },
                 )],
             });
@@ -97,6 +99,7 @@ async fn empty_tiles_do_not_starve_later_geometry_uploads() {
         super::VectorPaintFrame {
             zoom: 8.0,
             bearing: 0.0,
+            light: Default::default(),
         },
     );
     assert!(
@@ -116,7 +119,71 @@ fn a_heatmap_layer_carries_radius_and_intensity_at_the_view_zoom() {
         }
     }))
     .expect("layer");
-    let metadata = super::metadata_for_layer(&layer, Default::default(), 5.0, 0.0);
+    let metadata = super::metadata_for_layer(
+        &layer,
+        Default::default(),
+        super::VectorPaintFrame {
+            zoom: 5.0,
+            bearing: 0.0,
+            light: Default::default(),
+        },
+    );
     assert_eq!(metadata.line_width, 20.0);
     assert_eq!(metadata.circle_params[0], 2.0);
+}
+
+#[test]
+fn a_line_layer_carries_offset_gap_width_and_blur_at_the_view_zoom() {
+    let layer: crate::style::layer::StyleLayer = serde_json::from_value(serde_json::json!({
+        "id": "road", "type": "line", "source": "s",
+        "paint": {
+            "line-offset": ["interpolate", ["linear"], ["zoom"], 0, 0, 10, 20],
+            "line-gap-width": 3,
+            "line-blur": -1
+        }
+    }))
+    .expect("layer");
+    let metadata = super::metadata_for_layer(
+        &layer,
+        Default::default(),
+        super::VectorPaintFrame {
+            zoom: 5.0,
+            bearing: 0.0,
+            light: Default::default(),
+        },
+    );
+    // A negative blur is clamped: the edge cannot be sharper than the antialiasing.
+    assert_eq!(metadata.circle_params, [10.0, 3.0, 0.0, 0.0]);
+}
+
+#[test]
+fn features_sharing_a_pattern_form_one_run_of_indices() {
+    use crate::style::pattern_key::pattern_value;
+
+    let colors = [
+        [pattern_value(Some("a")), 0.0, 0.0, 1.0],
+        [pattern_value(Some("a")), 0.0, 0.0, 1.0],
+        [pattern_value(Some("b")), 0.0, 0.0, 1.0],
+        [pattern_value(None), 0.0, 0.0, 1.0],
+    ];
+    // Four features of three vertices each, one triangle apiece.
+    let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let runs = super::pattern_runs(&[3, 3, 3, 3], &colors, &indices);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].1, 0..6);
+    assert_eq!(runs[1].1, 6..9);
+}
+
+#[test]
+fn features_with_one_sort_key_draw_as_a_single_run() {
+    // Three features of three indices each, the first two sharing a key.
+    let indices: Vec<u32> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let runs = super::sort_runs(&[3, 3, 3], &[1.0, 1.0, 2.0], &indices);
+    assert_eq!(runs, vec![(1.0, 0..6), (2.0, 6..9)]);
+}
+
+#[test]
+fn a_feature_without_indices_makes_no_run() {
+    let runs = super::sort_runs(&[3, 0, 3], &[1.0, 1.0, 1.0], &[0, 1, 2, 3, 4, 5]);
+    assert_eq!(runs, vec![(1.0, 0..6)]);
 }

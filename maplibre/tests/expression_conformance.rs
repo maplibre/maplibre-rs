@@ -16,7 +16,7 @@ use maplibre::style::expression::{
 use serde_json::Value as Json;
 
 /// Passing cases the vendored suite must keep producing.
-const MIN_PASSING_CASES: usize = 380;
+const MIN_PASSING_CASES: usize = 387;
 
 /// Types of the specification the engine has no value for.
 const UNSUPPORTED_TYPES: &[&str] = &[
@@ -27,7 +27,6 @@ const UNSUPPORTED_TYPES: &[&str] = &[
     "colorArray",
     "projectionDefinition",
     "variableAnchorOffsetCollection",
-    "collator",
 ];
 
 enum Outcome {
@@ -175,10 +174,15 @@ fn run_case(path: &Path) -> Outcome {
                 .get("heatmapDensity")
                 .and_then(Json::as_f64)
                 .unwrap_or(0.0),
+            line_progress: globals
+                .get("lineProgress")
+                .and_then(Json::as_f64)
+                .unwrap_or(0.0),
             properties: Some(&properties),
             geometry_type,
             id: id.as_ref(),
             global_state: global_state.as_ref(),
+            available_images: None,
         };
         let result = expression.evaluate(&context);
         let expects_error = expected.get("error").is_some();

@@ -6,6 +6,8 @@ use crate::coords::{WorldTileCoords, EXTENT};
 
 /// Homogeneous scale keeping layer z-indices well inside the clip depth range when `w` is one.
 const CLIP_SCALE: f64 = 65536.0;
+/// Fraction of a raster tile's extent by which it overlaps its neighbours in a drape texture.
+pub(crate) const EDGE_OVERLAP: f64 = 0.01;
 
 /// Maps tile-local coordinates of `source` to clip space of the drape texture of `target`.
 ///

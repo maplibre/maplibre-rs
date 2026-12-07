@@ -20,10 +20,18 @@ use crate::{
     vector::tessellation::{property_value, IndexDataType},
 };
 
+mod draw_order;
+mod icon_quads;
 mod layout;
 mod line_anchors;
+mod line_break;
+mod line_merge;
+mod pole;
 mod text_layout;
+mod text_offset;
 use layout::CollectedSymbol;
+
+use crate::style::filter::GeometryType;
 type GeoResult<T> = geozero::error::Result<T>;
 
 /// Worker-side geometry for screen-sized symbols anchored to map features.
@@ -33,6 +41,10 @@ pub struct TextTessellator {
     zoom: f64,
     atlas: Arc<SymbolAtlas>,
     collected: Vec<CollectedSymbol>,
+    /// Lines to be labelled along, held until they can be merged.
+    pending_lines: Vec<line_merge::PendingLine>,
+    /// Where each text already has a label along a line, so a repeat of it keeps its distance.
+    line_anchors_by_text: std::collections::HashMap<String, Vec<[f64; 2]>>,
     properties: FeatureProperties,
     /// Symbol triangles.
     pub quad_buffer: VertexBuffers<ShaderSymbolVertex, IndexDataType>,
@@ -40,6 +52,9 @@ pub struct TextTessellator {
     pub features: Vec<Feature>,
     /// Source layer extent conversion.
     pub coordinate_scale: f64,
+    /// How many times the tile is magnified past the zoom its source stops at; zero or one when
+    /// it is not.
+    pub overscaling: f64,
     /// Source IDs indexed by the feature order supplied to the geometry processor.
     pub source_ids: Vec<Option<u64>>,
 }
@@ -65,10 +80,13 @@ impl TextTessellator {
             zoom,
             atlas,
             collected: Vec::new(),
+            pending_lines: Vec::new(),
+            line_anchors_by_text: std::collections::HashMap::new(),
             properties: FeatureProperties::new(),
             quad_buffer: VertexBuffers::new(),
             features: Vec::new(),
             coordinate_scale: 1.0,
+            overscaling: 1.0,
             source_ids: Vec::new(),
         }
     }
@@ -81,6 +99,12 @@ impl TextTessellator {
 
     /// Builds quads and collision ranges from the collected map features.
     pub fn finish(&mut self) {
+        let pending = std::mem::take(&mut self.pending_lines);
+        for line in line_merge::merge_lines(pending) {
+            self.properties = line.properties;
+            self.collect_along_lines(vec![line.line], LinePlacement::Line, line.source);
+        }
+        self.properties.clear();
         self.collected.sort_by(|a, b| {
             let key = |symbol: &CollectedSymbol| {
                 self.paint
@@ -97,6 +121,9 @@ impl TextTessellator {
                 &mut self.quad_buffer,
                 &mut self.features,
             );
+        }
+        if draw_order::sorts_by_height(&self.paint, self.zoom) {
+            draw_order::reorder(&mut self.quad_buffer, &mut self.features);
         }
     }
 }
@@ -181,40 +208,62 @@ fn line_placement(paint: &SymbolPaint) -> Option<LinePlacement> {
 }
 
 /// Whether the layer places its text along lines.
-pub(super) fn is_line_placed(paint: &SymbolPaint) -> bool {
+pub(crate) fn is_line_placed(paint: &SymbolPaint) -> bool {
     line_placement(paint).is_some()
 }
 
 /// Tile units in one pixel of a tile drawn at its own zoom: 4096 units span 512 pixels.
 const TILE_UNITS_PER_PIXEL: f64 = 8.0;
 
-/// A segment direction folded into upright text, `-90..=90` degrees.
-fn upright(angle: f64) -> f32 {
-    let mut angle = angle;
-    if angle > std::f64::consts::FRAC_PI_2 {
-        angle -= std::f64::consts::PI;
-    }
-    if angle < -std::f64::consts::FRAC_PI_2 {
-        angle += std::f64::consts::PI;
-    }
-    angle as f32
-}
-
 impl TextTessellator {
     fn collect(
         &mut self,
         anchor: Point<f64>,
         angle: f32,
-        id: Option<u64>,
+        source: layout::SourceFeature,
         line: Option<layout::LineContext>,
     ) {
-        self.collected.push(CollectedSymbol {
-            id,
-            line,
-            anchor,
-            angle,
-            properties: self.properties.clone(),
-        });
+        let ways = line
+            .is_none()
+            .then(|| self.paint.label(&self.properties, self.zoom))
+            .flatten()
+            .and_then(|text| text_layout::both_orientations(&self.paint, &text));
+        // A text that may be written both ways is laid out twice; the second shows when the
+        // first has no place.
+        for (index, vertical) in ways
+            .map_or_else(
+                || vec![None],
+                |[first, second]| vec![Some(first), Some(second)],
+            )
+            .into_iter()
+            .enumerate()
+        {
+            self.collected.push(CollectedSymbol {
+                source,
+                line: line.clone(),
+                anchor,
+                angle,
+                properties: self.properties.clone(),
+                vertical,
+                fallback: index == 1,
+            });
+        }
+    }
+
+    /// Whether a label with the same text already sits within `repeat_distance` of `point`; a
+    /// label that does not is remembered.
+    fn anchor_is_too_close(&mut self, point: [f64; 2], repeat_distance: f64) -> bool {
+        let Some(text) = self.paint.label(&self.properties, self.zoom) else {
+            return false;
+        };
+        let others = self.line_anchors_by_text.entry(text).or_default();
+        let too_close = others
+            .iter()
+            .any(|other| (other[0] - point[0]).hypot(other[1] - point[1]) < repeat_distance);
+        if !too_close {
+            others.push(point);
+        }
+        too_close
     }
 
     /// Anchors along the lines of a feature, as many as the spacing allows.
@@ -222,37 +271,58 @@ impl TextTessellator {
         &mut self,
         lines: Vec<Vec<[f64; 2]>>,
         placement: LinePlacement,
-        id: Option<u64>,
+        source: layout::SourceFeature,
     ) {
         let probe = CollectedSymbol {
-            id,
+            source,
             line: None,
             anchor: Point::new(0.0, 0.0),
             angle: 0.0,
             properties: self.properties.clone(),
+            vertical: None,
+            fallback: false,
         };
         let text_size = self
             .paint
             .text_size
             .as_ref()
-            .and_then(|value| value.evaluate_at_zoom(self.zoom))
+            // GL JS lays a label out at the size of the zoom above the tile's, which the shader then scales down.
+            .and_then(|value| value.evaluate_at_zoom(self.zoom + 1.0))
             .map_or(16.0, f64::from);
-        let label_pixels = f64::from(text_layout::unwrapped_width(
+        let text_width = f64::from(text_layout::unwrapped_width(
             &self.paint,
             &probe,
             self.zoom,
             &self.atlas,
-        )) * text_size
-            / 24.0;
+        ));
+        // GL JS spaces labels by the longer of the text and the icon, and scales both by the
+        // text size; an icon-only label has no text to bend, so its bends are not checked.
+        let icon_width = self
+            .paint
+            .text("icon-image", &self.properties, self.zoom)
+            .and_then(|name| self.atlas.icons.get(&name))
+            .map_or(0.0, |icon| {
+                f64::from(icon.rect[2]) / f64::from(icon.metrics[3])
+                    * f64::from(
+                        self.paint
+                            .number("icon-size", &self.properties, self.zoom, 1.0),
+                    )
+            });
+        let label_pixels = text_width.max(icon_width) * text_size / 24.0;
         let number = |name, fallback| {
             self.paint
                 .number(name, &self.properties, self.zoom, fallback)
         };
+        let overscaling = self.overscaling.max(1.0);
+        // A magnified tile has fewer tile units under a pixel.
+        let units_per_pixel = TILE_UNITS_PER_PIXEL / overscaling;
         let params = line_anchors::AnchorSpacing {
-            spacing: f64::from(number("symbol-spacing", 250.0)) * TILE_UNITS_PER_PIXEL,
+            spacing: f64::from(number("symbol-spacing", 250.0)) * units_per_pixel,
             max_angle: f64::from(number("text-max-angle", 45.0)).to_radians(),
-            label_length: label_pixels * TILE_UNITS_PER_PIXEL,
-            text_size: text_size * TILE_UNITS_PER_PIXEL,
+            label_length: label_pixels * units_per_pixel,
+            text_size: text_size * units_per_pixel,
+            checks_bends: text_width > 0.0,
+            overscaling,
         };
         let parts: Vec<Vec<[f64; 2]>> = match placement {
             LinePlacement::Line => line_anchors::clip_to_tile(&lines),
@@ -273,16 +343,42 @@ impl TextTessellator {
                 .map(|point| [point[0] as f32, point[1] as f32])
                 .collect();
             for anchor in anchors {
+                if placement == LinePlacement::Line
+                    && self.anchor_is_too_close(anchor.point, params.spacing / 2.0)
+                {
+                    continue;
+                }
                 let distance = line_anchors::distance_to(&part, anchor);
                 self.collect(
                     Point::new(anchor.point[0], anchor.point[1]),
-                    upright(anchor.angle),
-                    id,
+                    anchor.angle as f32,
+                    source,
                     Some((polyline.clone(), distance as f32)),
                 );
             }
         }
     }
+}
+
+/// The rings of a polygon wound as GL JS winds them before it places labels: the outer ring
+/// runs clockwise on screen and holes run counter-clockwise, so labels start at the same end.
+fn polygon_rings(polygon: &geo_types::Polygon<f64>) -> Vec<Vec<[f64; 2]>> {
+    let wound = |ring: &geo_types::LineString<f64>, outer: bool| {
+        let mut points: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
+        let area: f64 = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+            .sum();
+        // Tile coordinates grow downwards, so positive area is clockwise on screen.
+        if (area > 0.0) != outer {
+            points.reverse();
+        }
+        points
+    };
+    std::iter::once(wound(polygon.exterior(), true))
+        .chain(polygon.interiors().iter().map(|ring| wound(ring, false)))
+        .collect()
 }
 
 impl FeatureProcessor for TextTessellator {
@@ -292,6 +388,13 @@ impl FeatureProcessor for TextTessellator {
                 .ok()
                 .and_then(|idx| self.source_ids.get(idx).copied())
                 .flatten();
+            let kind = match &geometry {
+                Geometry::Point(_) | Geometry::MultiPoint(_) => GeometryType::Point,
+                Geometry::LineString(_) | Geometry::MultiLineString(_) => GeometryType::LineString,
+                Geometry::Polygon(_) | Geometry::MultiPolygon(_) => GeometryType::Polygon,
+                _ => GeometryType::Unknown,
+            };
+            let source = layout::SourceFeature { id, kind };
             let lines: Option<Vec<Vec<[f64; 2]>>> = match &geometry {
                 Geometry::LineString(line) => {
                     Some(vec![line.coords().map(|c| [c.x, c.y]).collect()])
@@ -302,18 +405,40 @@ impl FeatureProcessor for TextTessellator {
                         .map(|line| line.coords().map(|c| [c.x, c.y]).collect())
                         .collect(),
                 ),
+                // The rings of a polygon are lines to follow, as in GL JS.
+                Geometry::Polygon(polygon) => Some(polygon_rings(polygon)),
+                Geometry::MultiPolygon(polygons) => {
+                    Some(polygons.iter().flat_map(polygon_rings).collect())
+                }
                 _ => None,
             };
             match (line_placement(&self.paint), lines) {
-                (Some(placement), Some(lines)) => self.collect_along_lines(lines, placement, id),
-                (placement, _) => {
-                    if let Some(anchor) = layout::anchor(&geometry) {
-                        let angle = if placement.is_some() {
-                            layout::line_angle(&geometry, anchor)
-                        } else {
-                            0.0
-                        };
-                        self.collect(anchor, angle, id, None);
+                // Lines that continue one another are merged once all of them are known.
+                (Some(LinePlacement::Line), Some(lines)) => {
+                    let text = self.paint.label(&self.properties, self.zoom);
+                    for line in lines.into_iter().filter(|line| line.len() > 1) {
+                        self.pending_lines.push(line_merge::PendingLine {
+                            text: text.clone(),
+                            line,
+                            source,
+                            properties: self.properties.clone(),
+                        });
+                    }
+                }
+                (Some(placement), Some(lines)) => {
+                    self.collect_along_lines(lines, placement, source)
+                }
+                // A point has no line to follow.
+                (Some(_), None) => {}
+                (None, _) => {
+                    // The buffer around a tile repeats the labels of its neighbours, which draw
+                    // them from their own tiles.
+                    let tile = 0.0..crate::coords::EXTENT;
+                    for anchor in layout::anchors(&geometry)
+                        .into_iter()
+                        .filter(|anchor| tile.contains(&anchor.x()) && tile.contains(&anchor.y()))
+                    {
+                        self.collect(anchor, 0.0, source, None);
                     }
                 }
             }

@@ -25,6 +25,11 @@ fn feature(anchor: f32) -> Feature {
         bbox: Box2D::new(Point2D::new(0.0, 0.0), Point2D::new(1.0, 1.0)),
         indices: 0..0,
         text_anchor: Point2D::new(anchor, anchor),
+        anchor_shifts: Vec::new(),
+        text_sets: Vec::new(),
+        anchor_sets: Vec::new(),
+        text_colors: Vec::new(),
+        fallback: false,
         str: "Innsbruck".into(),
         line: None,
     }
@@ -94,5 +99,36 @@ fn placed_features_of_one_tile_with_the_same_key_are_each_drawn() {
         history.opacity(&layer, &b, [true, false]),
         [1.0, 0.0],
         "the second placed feature is not suppressed as a duplicate"
+    );
+}
+
+#[test]
+fn the_anchor_of_a_label_is_kept_until_it_has_faded_out() {
+    let mut history = PlacementHistory::default();
+    let (layer, feature) = (layer(12), feature(100.0));
+    let mut frame = |millis: u64, shown: bool, anchor: Option<usize>| {
+        history.begin(Duration::from_millis(millis));
+        let previous = history.previous_anchor(&layer, &feature);
+        history.opacity(&layer, &feature, [shown, false]);
+        history.remember_anchor(&layer, &feature, anchor);
+        previous
+    };
+    assert_eq!(frame(0, true, Some(1)), None);
+    assert_eq!(frame(80, true, Some(1)), Some(1));
+    assert_eq!(
+        frame(96, false, None),
+        Some(1),
+        "a label that loses its place fades out from it"
+    );
+    assert_eq!(
+        frame(112, false, None),
+        Some(1),
+        "and keeps its anchor while it fades"
+    );
+    assert_eq!(frame(1000, false, None), Some(1), "until it has faded out");
+    assert_eq!(
+        frame(1016, false, None),
+        None,
+        "a hidden label has no anchor to keep"
     );
 }

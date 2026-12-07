@@ -235,14 +235,61 @@ fn parses_fill_and_line_translation_properties() {
     let Some(LayerPaint::Fill(fill)) = style.layers[0].paint.as_ref() else {
         panic!("first layer should be a fill");
     };
-    assert_eq!(fill.fill_translate, Some([10.0, 50.0]));
+    assert_eq!(
+        fill.fill_translate.as_ref().map(|t| t.at_zoom(0.0)),
+        Some([10.0, 50.0])
+    );
     assert_eq!(fill.fill_translate_anchor, TranslateAnchor::Viewport);
 
     let Some(LayerPaint::Line(line)) = style.layers[1].paint.as_ref() else {
         panic!("second layer should be a line");
     };
-    assert_eq!(line.line_translate, Some([2.0, 3.0]));
+    assert_eq!(
+        line.line_translate.as_ref().map(|t| t.at_zoom(0.0)),
+        Some([2.0, 3.0])
+    );
     assert_eq!(line.line_translate_anchor, TranslateAnchor::Map);
 }
 
 mod document_contracts;
+
+#[test]
+fn layers_without_a_paint_block_still_get_their_type_of_paint() {
+    for (kind, matches) in [
+        ("fill", "Fill"),
+        ("line", "Line"),
+        ("background", "Background"),
+        ("circle", "Circle"),
+    ] {
+        let layer: super::StyleLayer = serde_json::from_value(serde_json::json!({
+            "id": "l", "type": kind, "source": "s"
+        }))
+        .expect("layer");
+        let name = format!("{:?}", layer.paint.expect("a default paint"));
+        assert!(name.starts_with(matches), "{kind}: {name}");
+    }
+}
+
+#[test]
+fn an_antialiased_fill_outlines_in_its_own_colour() {
+    let outline = |paint: serde_json::Value| {
+        serde_json::from_value::<super::paint::FillPaint>(paint)
+            .expect("paint parses")
+            .outline_color()
+            .is_some()
+    };
+    assert!(outline(
+        serde_json::json!({"fill-color": "rgba(255,0,0,0.5)"})
+    ));
+    assert!(outline(
+        serde_json::json!({"fill-color": "red", "fill-opacity": 0.5})
+    ));
+    assert!(outline(serde_json::json!({"fill-color": "red"})));
+    assert!(outline(serde_json::json!({})));
+    assert!(!outline(
+        serde_json::json!({"fill-color": "rgba(255,0,0,0.5)", "fill-antialias": false})
+    ));
+    assert!(outline(
+        serde_json::json!({"fill-color": "red", "fill-outline-color": "blue"})
+    ));
+}

@@ -10,7 +10,7 @@ use crate::{
     render::{
         eventually::Eventually::{self, Initialized},
         projection::ProjectionGpuResources,
-        render_phase::{PhaseItem, RenderCommand, RenderCommandResult},
+        render_phase::{LayerItem, PhaseItem, RenderCommand, RenderCommandResult},
         tile_mesh::{GlobeTileMeshCache, TileMeshUsage},
     },
     tcs::world::World,
@@ -22,7 +22,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetBackgroundPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(Initialized(BackgroundRenderPipeline(pipeline))) = world
             .resources
@@ -38,11 +38,11 @@ impl<P: PhaseItem> RenderCommand<P> for SetBackgroundPipeline {
 
 /// Binds background metadata and draws a fullscreen quad.
 pub struct DrawBackgroundQuad;
-impl<P: PhaseItem> RenderCommand<P> for DrawBackgroundQuad {
+impl RenderCommand<LayerItem> for DrawBackgroundQuad {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         if let Some(buf) = world
             .resources
@@ -50,7 +50,9 @@ impl<P: PhaseItem> RenderCommand<P> for DrawBackgroundQuad {
         {
             pass.set_vertex_buffer(0, buf.metadata_buffer.slice(..));
 
-            pass.draw(0..6, 0..1);
+            // Each background layer paints with its own colour.
+            let instance = buf.instances.get(&item.style_layer).copied().unwrap_or(0);
+            pass.draw(0..6, instance..instance + 1);
             return RenderCommandResult::Success;
         }
         RenderCommandResult::Failure
@@ -63,7 +65,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetGlobeBackgroundPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((
             Initialized(GlobeBackgroundRenderPipeline(pipeline)),
@@ -83,11 +85,11 @@ impl<P: PhaseItem> RenderCommand<P> for SetGlobeBackgroundPipeline {
 
 /// Draws the root globe mesh using background color and tile metadata.
 pub struct DrawGlobeBackgroundQuad;
-impl<P: PhaseItem> RenderCommand<P> for DrawGlobeBackgroundQuad {
+impl RenderCommand<LayerItem> for DrawGlobeBackgroundQuad {
     fn render<'w>(
         world: &'w World,
-        _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((buffers, mesh_cache)) = world.resources.query::<(
             &crate::background::queue_system::BackgroundBuffers,
@@ -103,10 +105,50 @@ impl<P: PhaseItem> RenderCommand<P> for DrawGlobeBackgroundQuad {
         pass.set_vertex_buffer(1, buffers.tile_metadata_buffer.slice(..));
         pass.set_vertex_buffer(2, buffers.metadata_buffer.slice(..));
         pass.set_index_buffer(mesh.index_buffer().slice(..), mesh.index_format());
-        pass.draw_indexed(0..mesh.index_count(), 0, 0..1);
+        let instance = buffers
+            .instances
+            .get(&item.style_layer)
+            .copied()
+            .unwrap_or(0);
+        pass.draw_indexed(0..mesh.index_count(), 0, instance..instance + 1);
         RenderCommandResult::Success
     }
 }
+
+/// Binds the globe pattern pipeline, the image of the item's layer and the size of the world.
+pub struct SetGlobeBackgroundPatternPipeline;
+impl RenderCommand<LayerItem> for SetGlobeBackgroundPatternPipeline {
+    fn render<'w>(
+        world: &'w World,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let (Some(gpu), Some(patterns), Some(Initialized(projection_resources))) = (
+            world
+                .resources
+                .get::<crate::background::pattern::BackgroundPatternGpu>(),
+            world
+                .resources
+                .get::<crate::vector::pattern::PatternResources>(),
+            world.resources.get::<Eventually<ProjectionGpuResources>>(),
+        ) else {
+            return RenderCommandResult::Failure;
+        };
+        let (Some((pipeline, world_size)), Some(image)) =
+            (gpu.globe(), patterns.binding(&item.style_layer))
+        else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, projection_resources.bind_group(), &[]);
+        pass.set_bind_group(1, image, &[]);
+        pass.set_bind_group(2, world_size, &[]);
+        RenderCommandResult::Success
+    }
+}
+
+/// Draws the globe background from an image.
+pub type DrawGlobeBackgroundPattern = (SetGlobeBackgroundPatternPipeline, DrawGlobeBackgroundQuad);
 
 /// Binds the globe-background pipeline and draws the globe surface.
 pub type DrawGlobeBackground = (SetGlobeBackgroundPipeline, DrawGlobeBackgroundQuad);
@@ -117,7 +159,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetAtmospherePipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((
             Initialized(AtmosphereRenderPipeline(pipeline)),
@@ -141,7 +183,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawAtmosphereFullscreen {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(buffers) = world
             .resources
@@ -164,7 +206,7 @@ impl<P: PhaseItem> RenderCommand<P> for SetSkyPipeline {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some((Initialized(SkyRenderPipeline(pipeline)), Initialized(projection_resources))) =
             world.resources.query::<(
@@ -186,7 +228,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawSkyFullscreen {
     fn render<'w>(
         world: &'w World,
         _item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let Some(buffers) = world
             .resources
@@ -206,13 +248,53 @@ impl<P: PhaseItem> RenderCommand<P> for DrawSkyFullscreen {
 /// Fills the screen above the horizon with the sky.
 pub type DrawSky = (SetSkyPipeline, DrawSkyFullscreen);
 
-/// Binds and draws the flat background, stopping if either resource lookup fails.
-pub struct DrawBackground;
-impl<P: PhaseItem> RenderCommand<P> for DrawBackground {
+/// Binds the pattern pipeline, the image of the item's layer and the view of the map.
+pub struct SetBackgroundPatternPipeline;
+impl RenderCommand<LayerItem> for SetBackgroundPatternPipeline {
     fn render<'w>(
         world: &'w World,
-        item: &P,
-        pass: &mut wgpu::RenderPass<'w>,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let (Some(gpu), Some(patterns)) = (
+            world
+                .resources
+                .get::<crate::background::pattern::BackgroundPatternGpu>(),
+            world
+                .resources
+                .get::<crate::vector::pattern::PatternResources>(),
+        ) else {
+            return RenderCommandResult::Failure;
+        };
+        let Some(image) = patterns.binding(&item.style_layer) else {
+            return RenderCommandResult::Failure;
+        };
+        pass.set_pipeline(gpu.pipeline());
+        pass.set_bind_group(0, image, &[]);
+        pass.set_bind_group(1, gpu.view(), &[]);
+        RenderCommandResult::Success
+    }
+}
+
+/// Draws the flat background from an image.
+pub struct DrawBackgroundPattern;
+impl RenderCommand<LayerItem> for DrawBackgroundPattern {
+    fn render<'w>(
+        world: &'w World,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        <(SetBackgroundPatternPipeline, DrawBackgroundQuad)>::render(world, item, pass)
+    }
+}
+
+/// Binds and draws the flat background, stopping if either resource lookup fails.
+pub struct DrawBackground;
+impl RenderCommand<LayerItem> for DrawBackground {
+    fn render<'w>(
+        world: &'w World,
+        item: &LayerItem,
+        pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         <(SetBackgroundPipeline, DrawBackgroundQuad)>::render(world, item, pass)
     }

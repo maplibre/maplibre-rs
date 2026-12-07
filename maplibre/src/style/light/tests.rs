@@ -30,7 +30,7 @@ fn camera(center: LatLon) -> GlobeCameraState {
 #[test]
 fn defaults_match_the_gl_js_light_contract() {
     let light: LightSpecification = serde_json::from_str("{}").expect("light should parse");
-    assert_eq!(light.anchor, LightAnchor::Viewport);
+    assert_eq!(light.anchor_at(0.0), LightAnchor::Viewport);
 
     let direction = light
         .sun_direction_in_view(&camera(LatLon::new(0.0, 0.0)), 0.0)
@@ -53,7 +53,7 @@ fn root_style_parses_gl_js_atmosphere_fixture_light() {
     .expect("GL JS atmosphere style should parse");
 
     assert_eq!(
-        style.light.expect("light should exist").anchor,
+        style.light.expect("light should exist").anchor_at(0.0),
         LightAnchor::Map
     );
 }
@@ -149,4 +149,33 @@ fn zero_radius_is_rejected() {
 
 fn assert_close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() <= 1e-12, "{actual} != {expected}");
+}
+
+#[test]
+fn extrusion_light_defaults_and_follows_the_view_bearing() {
+    let light: LightSpecification =
+        serde_json::from_value(serde_json::json!({"intensity": 1})).expect("light");
+    let lit = light.extrusion_light(0.0, 0.0).expect("light evaluates");
+    assert_eq!(lit.intensity, 1.0);
+    assert_eq!(lit.color, [1.0; 3]);
+    // The default position: radius 1.15 at azimuth 210 and polar angle 30 degrees.
+    assert!((lit.position[0] - 0.2875).abs() < 1e-4);
+    assert!((lit.position[1] + 0.4979).abs() < 1e-3);
+    assert!((lit.position[2] - 0.9959).abs() < 1e-3);
+    let turned = light
+        .extrusion_light(0.0, std::f64::consts::FRAC_PI_2)
+        .expect("light evaluates");
+    assert!((turned.position[0] - 0.4979).abs() < 1e-3);
+    assert!((turned.position[1] - 0.2875).abs() < 1e-3);
+}
+
+#[test]
+fn the_anchor_steps_with_zoom() {
+    let light: LightSpecification = serde_json::from_value(
+        serde_json::json!({"anchor": {"stops": [[0, "viewport"], [10, "map"]]}}),
+    )
+    .expect("light should parse");
+
+    assert_eq!(light.anchor_at(5.0), LightAnchor::Viewport);
+    assert_eq!(light.anchor_at(12.0), LightAnchor::Map);
 }

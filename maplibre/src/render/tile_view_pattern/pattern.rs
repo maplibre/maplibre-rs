@@ -129,25 +129,28 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
         world: &World,
     ) -> Vec<ViewTile> {
         let mut view_tiles = Vec::with_capacity(self.view_tiles.len());
-        let mut vector_parents = HashSet::new();
-        let mut raster_parents = HashMap::new();
+        // A parent stands in once for each copy of the world it is seen in.
+        let mut vector_parents: HashMap<i32, HashSet<WorldTileCoords>> = HashMap::new();
+        let mut raster_parents: HashMap<(RasterSourceId, i32), HashSet<WorldTileCoords>> =
+            HashMap::new();
         let covering: Vec<_> = if raster_coverings.is_empty() {
             vec![(RasterSourceId::default(), Vec::new())]
         } else {
             raster_coverings.to_vec()
         };
 
-        for coords in view_region.iter() {
-            if coords.build_quad_key().is_none() {
+        for seen in view_region.copies() {
+            let Some((coords, wrap)) = seen.wrapped() else {
                 continue;
-            }
-            let vector = source_shapes(
+            };
+            let mut vector = source_shapes(
                 &sources.of_kind(TileKind::Vector),
                 coords,
                 zoom,
                 world,
-                &mut vector_parents,
+                vector_parents.entry(wrap).or_default(),
             );
+            vector.for_each_mut(&mut |shape| shape.wrapped(wrap, zoom));
             let raster = covering
                 .iter()
                 .map(|(source, covering)| {
@@ -159,14 +162,20 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                         .into_iter()
                         .filter(|tile| availability.has_tile(*tile, world))
                         .collect();
-                    let shapes = raster_shapes(
+                    let mut shapes = raster_shapes(
                         &availability,
                         coords,
                         covered,
                         zoom,
                         world,
-                        raster_parents.entry(source.clone()).or_default(),
+                        raster_parents.entry((source.clone(), wrap)).or_default(),
                     );
+                    if let Some(faded) =
+                        with_departing((&availability, source, &shapes), zoom, world)
+                    {
+                        shapes = faded;
+                    }
+                    shapes.for_each_mut(&mut |shape| shape.wrapped(wrap, zoom));
                     (source.clone(), shapes)
                 })
                 .collect();
@@ -232,12 +241,16 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
                 zoom_factor: shape.zoom_factor as f32,
                 viewport_width,
                 viewport_height,
-                tile_mercator_coords: tile_mercator_coordinates(
-                    shape
-                        .coords()
-                        .into_tile(crate::style::source::TileAddressingScheme::XYZ),
-                )
-                .into(),
+                tile_mercator_coords: {
+                    let mut mercator = tile_mercator_coordinates(
+                        shape
+                            .coords()
+                            .into_tile(crate::style::source::TileAddressingScheme::XYZ),
+                    );
+                    // A copy of the world lies whole worlds over in Mercator units.
+                    mercator.x += shape.wrap as f32;
+                    mercator.into()
+                },
                 line_width_scale: 1.0,
                 line_units_per_pixel: 8.0 * style_zoom.scale_to_tile(&shape.coords()) as f32,
                 clip_antimeridian: u32::from(u8::from(shape.coords().z) == 0),
@@ -264,6 +277,48 @@ impl<Q: Queue<B>, B> TileViewPattern<Q, B> {
     }
 }
 
+/// The shown tiles with the loaded descendants their source is fading out drawn over each of
+/// them, as GL JS draws departing tiles over the tile that replaces them until the fade ends;
+/// `None` when nothing under these shapes is departing.
+fn with_departing<T: HasTile>(
+    (availability, source, shapes): (&T, &RasterSourceId, &SourceShapes),
+    zoom: Zoom,
+    world: &World,
+) -> Option<SourceShapes> {
+    let shown: Vec<WorldTileCoords> = match shapes {
+        SourceShapes::SourceEqTarget(shape) => vec![shape.coords()],
+        SourceShapes::Children(shapes) => shapes.iter().map(TileShape::coords).collect(),
+        SourceShapes::Parent(_) | SourceShapes::None => return None,
+    };
+    let departing = world
+        .resources
+        .get::<crate::raster::cross_fade::RasterCrossFade>()?
+        .departing(source.name())?;
+    let mut tiles = Vec::new();
+    let mut any = false;
+    for tile in shown {
+        tiles.push(TileShape::new(tile, zoom));
+        let mut under: Vec<_> = departing
+            .tiles
+            .iter()
+            .copied()
+            .filter(|departed| {
+                departed.z > tile.z
+                    && ancestor_at(*departed, tile.z) == Some(tile)
+                    && availability.has_tile(*departed, world)
+            })
+            .collect();
+        under.sort_by_key(|departed| (departed.z, departed.x, departed.y));
+        any |= !under.is_empty();
+        tiles.extend(
+            under
+                .into_iter()
+                .map(|departed| TileShape::new(departed, zoom).within(tile)),
+        );
+    }
+    any.then_some(SourceShapes::Children(tiles))
+}
+
 fn raster_shapes<T: HasTile>(
     sources: &T,
     coords: WorldTileCoords,
@@ -273,15 +328,22 @@ fn raster_shapes<T: HasTile>(
     used_parents: &mut HashSet<WorldTileCoords>,
 ) -> SourceShapes {
     let covered = super::coverage::disjoint_tiles(coords, covered);
-    let complete = super::coverage::covers_target(coords, &covered)
-        .then(|| covered.clone())
-        .or_else(|| super::coverage::loaded_cover(sources, coords, world));
+    let complete = super::coverage::covers_target(coords, &covered).then(|| covered.clone());
     if let Some(tiles) = complete {
         selected_shapes(coords, tiles, zoom, used_parents)
-    } else if !covered.is_empty() {
-        selected_shapes(coords, covered, zoom, used_parents)
+    } else if covered.is_empty() {
+        match super::coverage::loaded_cover(sources, coords, world) {
+            Some(tiles) => selected_shapes(coords, tiles, zoom, used_parents),
+            None => source_shapes(sources, coords, zoom, world, used_parents),
+        }
     } else {
-        source_shapes(sources, coords, zoom, world, used_parents)
+        // What the view needs of this tile is loaded in part: the nearest loaded tile above or
+        // at it stays underneath, and the part's own tiles are drawn over it.
+        let mut tiles = super::coverage::loaded_cover(sources, coords, world).unwrap_or_default();
+        tiles.retain(|tile| !covered.contains(tile));
+        tiles.extend(covered);
+        tiles.sort_by_key(|tile| tile.z);
+        selected_shapes(coords, tiles, zoom, used_parents)
     }
 }
 

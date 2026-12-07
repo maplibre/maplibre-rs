@@ -111,6 +111,7 @@ fn process(bytes: &[u8], layer: StyleLayer) -> Vec<Message> {
             coords: WorldTileCoords::default(),
             layers: [layer].into_iter().collect(),
             projection: ProjectionType::Mercator,
+            overscaled_zoom: 0,
         },
         &mut processor,
     )
@@ -208,9 +209,7 @@ fn expression_and_legacy_filters_select_the_same_features() {
 fn an_unsupported_filter_reports_the_layer_missing_instead_of_guessing() {
     let messages = process(
         &diagonal_line_tile(4096),
-        line_layer(Some(
-            serde_json::json!(["within", {"type": "Polygon", "coordinates": []}]),
-        )),
+        line_layer(Some(serde_json::json!(["within", 5]))),
     );
 
     assert!(
@@ -420,6 +419,7 @@ fn invalid_tile_retains_coordinates_and_the_protobuf_decoder_cause() {
             coords,
             layers: Default::default(),
             projection: ProjectionType::Mercator,
+            overscaled_zoom: 0,
         },
         &mut ProcessVectorContext::<DefaultVectorTransferables, _>::new(
             CollectingContext::default(),
@@ -431,4 +431,48 @@ fn invalid_tile_retains_coordinates_and_the_protobuf_decoder_cause() {
         Tile::decode(bytes.as_slice()).expect_err("decoder rejects bytes"),
     );
     assert!(error.to_string().contains(&coords.to_string()));
+}
+
+#[test]
+fn a_tile_padded_with_zero_bytes_still_decodes() {
+    let mut bytes = Tile {
+        layers: vec![tile::Layer {
+            version: 2,
+            name: "roads".into(),
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    bytes.extend([0; 64]);
+
+    let tile = super::decode_tile(&bytes).expect("padding is ignored");
+
+    assert_eq!(tile.layers[0].name, "roads");
+    assert!(super::decode_tile(&[0x0a, 0xff]).is_err());
+}
+
+#[test]
+fn a_within_filter_tests_the_geometry_of_a_vector_tile_feature() {
+    let polygon = |west: f64, east: f64| {
+        serde_json::json!(["within", {"type": "Polygon", "coordinates": [[
+            [west, -90], [east, -90], [east, 90], [west, 90], [west, -90]
+        ]]}])
+    };
+    assert_eq!(feature_count(polygon(-200.0, 200.0)), 1);
+    assert_eq!(feature_count(polygon(10.0, 20.0)), 0);
+}
+
+#[test]
+fn a_tile_magnified_past_its_source_zoom_reports_its_overscaling() {
+    let request = |zoom| VectorTileRequest {
+        coords: WorldTileCoords::from((0, 0, 14u8.into())),
+        layers: Default::default(),
+        projection: Default::default(),
+        overscaled_zoom: zoom,
+    };
+    assert_eq!(request(0).overscaling(), 1.0);
+    assert_eq!(request(14).overscaling(), 1.0);
+    assert_eq!(request(17).overscaling(), 8.0);
+    assert_eq!(request(0).style_zoom(), 14.0);
+    assert_eq!(request(17).style_zoom(), 17.0);
 }

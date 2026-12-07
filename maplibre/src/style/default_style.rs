@@ -25,6 +25,7 @@ impl Default for Style {
             bearing: Some(0.0),
             pitch: Some(0.0),
             roll: Some(0.0),
+            vertical_field_of_view: None,
             projection: None,
             light: None,
             sky: None,
@@ -32,6 +33,8 @@ impl Default for Style {
             state: Default::default(),
             global_state: Default::default(),
             state_templates: Default::default(),
+            light_template: None,
+            images: Default::default(),
             zoom: Some(13.0),
             layers: default_layers(),
         }
@@ -46,6 +49,8 @@ fn default_layers() -> Vec<StyleLayer> {
             None,
             LayerPaint::Background(BackgroundPaint {
                 background_color: Some(color([255, 255, 255])),
+                background_opacity: None,
+                background_pattern: None,
             }),
         ),
         fill("park", [200, 250, 204]),

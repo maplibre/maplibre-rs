@@ -122,6 +122,12 @@ pub enum StyleMutationError {
         /// Everything that is not supported.
         findings: Vec<StyleValidationError>,
     },
+    /// An image update names a source that is not an image source.
+    #[error("source `{source_name}` is not an image source")]
+    NotAnImageSource {
+        /// The source.
+        source_name: String,
+    },
 }
 
 /// What a change did.
@@ -133,6 +139,10 @@ pub struct StyleChange {
     pub redraw_tiles: bool,
     /// Layers that are gone, whose leftovers in loaded tiles must be dropped.
     pub removed_layers: Vec<String>,
+    /// Image sources whose picture or corners changed, whose tiles must be made again.
+    pub reloaded_image_sources: Vec<String>,
+    /// Raster and image sources that are gone, whose tiles and textures must be dropped.
+    pub removed_raster_sources: Vec<String>,
 }
 
 /// Whether a layer's content lives in per-tile buffers built from vector tiles.
@@ -142,6 +152,32 @@ pub(crate) fn from_vector_tiles(layer: &StyleLayer) -> bool {
 }
 
 impl Style {
+    /// Adds or replaces an image that symbol layers can draw by name. Every symbol layer is
+    /// reported as changed, since any of them may name it.
+    pub fn add_image(&mut self, name: &str, image: super::StyleImage) -> StyleChange {
+        self.images.insert(name.to_owned(), image);
+        self.symbol_layers_changed()
+    }
+
+    /// Removes an added image; layers that named it lose the icon.
+    pub fn remove_image(&mut self, name: &str) -> StyleChange {
+        self.images.remove(name);
+        self.symbol_layers_changed()
+    }
+
+    fn symbol_layers_changed(&self) -> StyleChange {
+        let layers = self
+            .layers
+            .iter()
+            .filter(|layer| layer.type_ == "symbol")
+            .map(|layer| layer.id.clone())
+            .collect();
+        self.finish(StyleChange {
+            layers,
+            ..StyleChange::default()
+        })
+    }
+
     /// Adds a layer given as style JSON above the layer `before`, or on top when `None`.
     pub fn add_layer(
         &mut self,
@@ -289,7 +325,7 @@ impl Style {
                 vector.tiles.is_none() && vector.url.is_some()
             }
             Source::RasterDem(dem) => dem.tiles.is_none() && dem.url.is_some(),
-            Source::GeoJson(_) => false,
+            Source::GeoJson(_) | Source::Image(_) => false,
         };
         if url_only {
             return Err(StyleMutationError::TileJsonNotSupported {
@@ -320,8 +356,17 @@ impl Style {
                 layer: layer.id.clone(),
             });
         }
-        self.sources.remove(name);
-        Ok(StyleChange::default())
+        let removed = self.sources.remove(name);
+        Ok(StyleChange {
+            removed_raster_sources: matches!(
+                removed,
+                Some(Source::Raster(_) | Source::RasterDem(_) | Source::Image(_))
+            )
+            .then(|| name.to_owned())
+            .into_iter()
+            .collect(),
+            ..StyleChange::default()
+        })
     }
 
     fn position_of(&self, id: &str) -> Result<usize, StyleMutationError> {
@@ -507,9 +552,17 @@ impl MapContext {
         if change.redraw_tiles {
             tile_retry::refresh(&mut self.world, RequestKind::Vector);
         }
+        for name in &change.removed_raster_sources {
+            crate::raster::forget_source(&mut self.world, name);
+        }
+        for name in &change.reloaded_image_sources {
+            crate::raster::image_source::reload(&mut self.world, &self.style, name);
+        }
         Ok(change)
     }
 }
+
+mod image_source;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

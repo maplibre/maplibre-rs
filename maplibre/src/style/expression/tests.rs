@@ -338,3 +338,80 @@ fn legacy_filters_lower_into_expressions() {
     assert!(passes(json!(["any", [">", "mag", 5], ["<", "mag", 3]])));
     assert!(!passes(json!(["==", "missing", null])));
 }
+
+#[test]
+fn feature_state_reads_the_state_stored_among_the_properties() {
+    let mut properties = properties();
+    properties.insert(
+        format!("{}hover", super::FEATURE_STATE_PREFIX),
+        Value::Bool(true),
+    );
+    let evaluate = |expression: serde_json::Value| {
+        Expression::parse(&expression)
+            .expect("expression parses")
+            .evaluate(&EvaluationContext::for_feature(0.0, &properties))
+    };
+    assert_eq!(
+        evaluate(json!(["feature-state", "hover"])),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(evaluate(json!(["feature-state", "other"])), Ok(Value::Null));
+    assert_eq!(
+        evaluate(json!(["coalesce", ["feature-state", "other"], "fallback"])),
+        Ok(Value::from("fallback"))
+    );
+}
+
+#[test]
+fn an_image_expression_falls_through_to_the_first_image_that_exists() {
+    let expression = Expression::parse(&json!([
+        "coalesce",
+        ["image", "missing"],
+        ["image", "rocket"]
+    ]))
+    .expect("expression parses");
+    let images = std::collections::HashMap::from([("rocket".to_string(), ())]);
+    let properties = properties();
+    let context = EvaluationContext {
+        available_images: Some(&images),
+        ..EvaluationContext::for_feature(0.0, &properties)
+    };
+
+    assert_eq!(
+        expression.evaluate(&context).expect("evaluates"),
+        Value::from("rocket")
+    );
+    // Without a set of images every one is taken to exist.
+    assert_eq!(
+        expression
+            .evaluate(&EvaluationContext::for_feature(0.0, &properties))
+            .expect("evaluates"),
+        Value::from("missing")
+    );
+}
+
+#[test]
+fn within_and_distance_read_the_geometry_a_feature_carries() {
+    let properties = FeatureProperties::from([(
+        super::GEOMETRY_PROPERTY.to_string(),
+        Value::from(r#"{"type":"Point","coordinates":[0.5,0.5]}"#),
+    )]);
+    let evaluate = |expression: serde_json::Value| {
+        Expression::parse(&expression)
+            .expect("expression parses")
+            .evaluate(&EvaluationContext::for_feature(0.0, &properties))
+            .expect("evaluates")
+    };
+    let square =
+        json!({"type": "Polygon", "coordinates": [[[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]]});
+    assert_eq!(evaluate(json!(["within", square])), Value::Bool(true));
+    let far = json!({"type": "Point", "coordinates": [0.5, 0.501]});
+    let metres = evaluate(json!(["distance", far]))
+        .as_number()
+        .expect("a number");
+    assert!((metres - 110.574).abs() < 0.5, "{metres}");
+    assert_eq!(
+        evaluate(json!(["number-format", 1234.5, {"min-fraction-digits": 2}])),
+        Value::from("1,234.50")
+    );
+}

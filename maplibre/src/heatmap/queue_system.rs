@@ -74,14 +74,14 @@ pub fn queue_system(
         return Ok(());
     }
 
-    // Each source tile is drawn once however many view tiles it stands in for while its
-    // children load, so a point is never counted twice.
+    // Each source tile is drawn once at each place, however many view tiles it stands in for
+    // while its children load, so a point is never counted twice; a world copy is another place.
     let mut sources: Vec<TileShape> = Vec::new();
     for view_tile in tile_view_pattern.iter() {
         view_tile.render_kind(TileKind::Vector, |source_shape| {
             if !sources
                 .iter()
-                .any(|known| known.coords() == source_shape.coords())
+                .any(|known| known.same_placement(source_shape))
             {
                 sources.push(source_shape.clone());
             }
@@ -112,6 +112,7 @@ pub fn queue_system(
                         coords: entry.coords,
                     },
                     source_shape: source_shape.clone(),
+                    run: None,
                 });
             }
         }
@@ -119,16 +120,20 @@ pub fn queue_system(
             layer: layer.id.clone(),
             items,
         });
+        // Ignoring depth, the composite lands over opaque layers above it; at their index it
+        // sorts behind them through the borders flag.
+        let above = style.opaque_layer_above(layer, zoom);
         layer_item_phase.add(LayerItem {
             projection: ProjectionBinding::View,
             draw_function: Box::new(DrawState::<LayerItem, DrawHeatmapComposite>::new()),
-            index: layer.index,
-            generate_borders: false,
+            index: above.unwrap_or(layer.index),
+            generate_borders: above.is_some(),
             style_layer: layer.id.clone(),
             tile: Tile {
                 coords: any_shape.coords(),
             },
             source_shape: any_shape.clone(),
+            run: None,
         });
     }
     Ok(())

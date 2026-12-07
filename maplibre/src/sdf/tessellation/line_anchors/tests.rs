@@ -7,6 +7,8 @@ fn params(spacing: f64, label_length: f64) -> AnchorSpacing {
         max_angle: 45.0_f64.to_radians(),
         label_length,
         text_size: 100.0,
+        checks_bends: true,
+        overscaling: 1.0,
     }
 }
 
@@ -36,7 +38,7 @@ fn labels_longer_than_the_spacing_push_the_repeats_apart() {
 fn a_line_continuing_across_the_tile_edge_starts_on_its_own_rhythm() {
     let starts_on_edge = vec![[0.0, 2000.0], [4000.0, 2000.0]];
     let anchors = line_anchors(&starts_on_edge, params(1000.0, 200.0));
-    assert_eq!(anchors[0].point[0], 100.0, "offset is one glyph height");
+    assert_eq!(anchors[0].point[0], 500.0, "offset is half the spacing");
 }
 
 #[test]
@@ -116,4 +118,32 @@ fn a_line_center_label_in_the_tile_buffer_belongs_to_the_neighbour() {
         "the middle is at 4500"
     );
     assert!(center_anchor(&[[1000.0, 2000.0], [3000.0, 2000.0]], params).is_some());
+}
+
+#[test]
+fn a_label_without_length_does_not_index_past_the_line() {
+    let line = vec![[1000.0, 2000.0], [3000.0, 2000.0]];
+    let empty = AnchorSpacing {
+        max_angle: 180.0_f64.to_radians(),
+        ..params(500.0, 0.0)
+    };
+    // No glyphs means no length; the anchors are still computed without a panic.
+    let _ = line_anchors(&line, empty);
+    let _ = center_anchor(&line, empty);
+}
+
+#[test]
+fn a_magnified_tile_starts_its_repeats_where_the_tile_it_magnifies_would() {
+    let line = vec![[100.0, 2000.0], [3900.0, 2000.0]];
+    let plain = line_anchors(&line, params(1000.0, 200.0));
+    let magnified = line_anchors(
+        &line,
+        AnchorSpacing {
+            overscaling: 4.0,
+            ..params(1000.0, 200.0)
+        },
+    );
+    // (100 + 2 * 100) * 4 % 1000 = 200 puts the first anchor at 300 rather than 400.
+    assert_eq!(plain[0].point[0], 400.0);
+    assert_eq!(magnified[0].point[0], 300.0);
 }

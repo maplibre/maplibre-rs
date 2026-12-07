@@ -1,4 +1,6 @@
-use geozero::GeomProcessor;
+use geozero::{FeatureProcessor, GeomProcessor, PropertyProcessor};
+
+use crate::style::layer::StyleProperty;
 
 use super::{IndexDataType, ZeroTessellator};
 
@@ -28,6 +30,52 @@ fn globe_fill_tessellation_cuts_triangle_interior() {
         .vertices
         .iter()
         .any(|vertex| vertex.position == [2048.0, 0.0]));
+}
+
+#[test]
+fn features_with_greater_sort_keys_are_drawn_later() {
+    let mut tessellator = ZeroTessellator::<IndexDataType> {
+        sort_key: super::SortKeys::by(Some(StyleProperty::parse(&serde_json::json!([
+            "get", "rank"
+        ])))),
+        fallback_color: [0.0; 4],
+        ..Default::default()
+    };
+    for (rank, x) in [(2.0, 100.0), (0.0, 200.0), (1.0, 300.0)] {
+        tessellator
+            .property(0, "rank", &geozero::ColumnValue::Double(rank))
+            .expect("rank is accepted");
+        tessellator
+            .polygon_begin(true, 1, 0)
+            .expect("polygon begins");
+        tessellator
+            .linestring_begin(false, 4, 0)
+            .expect("ring begins");
+        for (dx, dy) in [(0.0, 0.0), (50.0, 0.0), (50.0, 50.0), (0.0, 0.0)] {
+            tessellator.xy(x + dx, dy, 0).expect("coordinate is valid");
+        }
+        tessellator.linestring_end(false, 0).expect("ring ends");
+        tessellator.polygon_end(true, 0).expect("polygon ends");
+        tessellator.feature_end(0).expect("feature ends");
+    }
+    tessellator.apply_sort_keys();
+
+    let firsts: Vec<f32> = tessellator
+        .feature_indices
+        .iter()
+        .scan(0_usize, |start, count| {
+            let first = *start;
+            *start += *count as usize;
+            Some(tessellator.buffer.vertices[first].position[0])
+        })
+        .collect();
+    assert_eq!(firsts, [200.0, 300.0, 100.0]);
+    let vertices = tessellator.buffer.vertices.len() as u32;
+    assert!(tessellator
+        .buffer
+        .indices
+        .iter()
+        .all(|index| *index < vertices));
 }
 
 fn tessellate_reference_line(tessellator: &mut ZeroTessellator<IndexDataType>) {
@@ -87,9 +135,13 @@ mod circles {
         ZeroTessellator::<IndexDataType>::default()
             .with_circles(CircleOptions {
                 radius,
+                radius_default: 5.0,
                 stroke_width: StyleProperty::Constant(stroke_width),
                 stroke_width_default: 0.0,
+                blur: None,
+                stroke_opacity: None,
                 zoom: 3.0,
+                grid: false,
             })
             .with_feature_opacity(
                 Some(StyleProperty::parse(&serde_json::json!(["get", "alpha"]))),
@@ -119,6 +171,57 @@ mod circles {
         tessellator.point_begin(0).expect("point begins");
         tessellator.xy(x, y, 0).expect("point coordinate");
         tessellator.point_end(0).expect("point ends");
+    }
+
+    #[test]
+    fn a_radius_that_varies_by_feature_and_zoom_also_carries_the_next_zoom() {
+        let radius = StyleProperty::parse(&serde_json::json!({
+            "property": "size", "type": "exponential",
+            "stops": [[{"zoom": 3, "value": 0}, 2], [{"zoom": 4, "value": 0}, 10]]
+        }));
+        let mut tessellator = circle_tessellator(radius, 0.0);
+        tessellator
+            .property(0, "size", &ColumnValue::Double(0.0))
+            .expect("property");
+        point(&mut tessellator, 5.0, 5.0);
+        tessellator.feature_end(0).expect("feature ends");
+
+        let vertex = &tessellator.buffer.vertices[0];
+        assert_eq!(vertex.normal[0], 2.0);
+        assert_eq!(vertex.edge_distance, 10.0);
+    }
+
+    #[test]
+    fn a_circle_on_the_globe_is_a_grid_of_sixteen_vertices() {
+        let mut tessellator =
+            ZeroTessellator::<IndexDataType>::default().with_circles(CircleOptions {
+                radius: StyleProperty::Constant(4.0),
+                radius_default: 5.0,
+                stroke_width: StyleProperty::Constant(0.0),
+                stroke_width_default: 0.0,
+                blur: None,
+                stroke_opacity: None,
+                zoom: 3.0,
+                grid: true,
+            });
+        point(&mut tessellator, 100.0, 200.0);
+        tessellator.feature_end(0).expect("feature ends");
+
+        assert_eq!(tessellator.buffer.vertices.len(), 16);
+        assert_eq!(tessellator.buffer.indices.len(), 3 * 3 * 6);
+        let codes: Vec<f32> = tessellator
+            .buffer
+            .vertices
+            .iter()
+            .map(|vertex| vertex.corner_code)
+            .collect();
+        assert_eq!(codes[0], 1.0, "the first corner is the grid's origin");
+        assert_eq!(
+            codes[15],
+            1.0 + 7.0 * 8.0 + 7.0,
+            "the last is its far corner"
+        );
+        assert_eq!(tessellator.feature_indices, vec![16]);
     }
 
     #[test]
@@ -237,5 +340,24 @@ mod circles {
         point(&mut tessellator, 10.0, 10.0);
         tessellator.feature_end(0).expect("feature ends");
         assert_eq!(tessellator.buffer.vertices[0].normal, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_per_feature_heatmap_radius_is_the_quads_own_size() {
+        let mut tessellator = heatmap_tessellator(serde_json::json!({
+            "heatmap-radius": ["get", "size"]
+        }));
+        tessellator
+            .property(0, "size", &ColumnValue::Double(12.0))
+            .expect("property");
+        point(&mut tessellator, 100.0, 200.0);
+        tessellator.feature_end(0).expect("feature ends");
+        point(&mut tessellator, 300.0, 400.0);
+        tessellator.feature_end(1).expect("feature ends");
+        assert_eq!(tessellator.buffer.vertices[0].normal[0], 12.0);
+        assert_eq!(
+            tessellator.buffer.vertices[4].normal[0], 30.0,
+            "a feature without a radius takes the specification default"
+        );
     }
 }

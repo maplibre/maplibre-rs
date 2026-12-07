@@ -7,13 +7,27 @@ pub(super) fn target_specs(
     world: &mut World,
 ) -> Result<Vec<TargetSpec>, SystemError> {
     let zoom = view_state.zoom();
-    let (view_region, raster_coverings) =
+    let (_, raster_coverings) =
         drawn_covering(style, view_state, world, zoom.zoom_level(DEFAULT_TILE_SIZE)).map_err(
             |error| {
                 tracing::error!(%error, "unable to select terrain tiles");
                 SystemError::Setup
             },
         )?;
+    let Some(dem) = crate::terrain::source::dem_source(style) else {
+        return Ok(Vec::new());
+    };
+    let view_region = crate::render::projection::terrain_region(
+        style,
+        view_state,
+        world,
+        dem.tile_size,
+        crate::render::view_state::ViewStatePadding::Tight,
+    )
+    .map_err(|error| {
+        tracing::error!(%error, "unable to select terrain tiles");
+        SystemError::Setup
+    })?;
     let Some(view_region) = view_region else {
         return Ok(Vec::new());
     };
@@ -25,6 +39,9 @@ pub(super) fn target_specs(
     world
         .resources
         .insert(surface_covering::SurfaceTiles(view_region.iter().collect()));
+    world
+        .resources
+        .insert(surface_covering::SurfaceCopies::of(view_region.copies()));
     let uniform_globe = uses_uniform_texture_covering(view_state);
     world
         .resources
@@ -57,4 +74,29 @@ pub(super) fn target_specs(
         world,
         view_state.style_zoom().value(),
     ))
+}
+
+/// The key GL JS draws terrain tiles by, smallest first: `coveringTiles`' squared distance
+/// between the map centre, at the covering's nominal level, and the tile's own column and row,
+/// whatever its level. With translucent drapes the order decides which skirts show through.
+pub(super) fn draw_order_key(
+    view_state: &ViewState,
+    dem_tile_size: f64,
+) -> impl Fn(&WorldTileCoords) -> f64 {
+    let request = crate::render::projection::CoveringRequest::terrain(
+        view_state.zoom().value(),
+        dem_tile_size,
+    );
+    let tiles_across = 2_f64.powi(i32::from(u8::from(request.level)));
+    let world_size = crate::coords::TILE_SIZE * 2_f64.powf(view_state.zoom().value());
+    let center = view_state.camera().position();
+    let center = [
+        center.x / world_size * tiles_across - 0.5,
+        center.y / world_size * tiles_across - 0.5,
+    ];
+    move |tile: &WorldTileCoords| {
+        let dx = center[0] - f64::from(tile.x);
+        let dy = center[1] - f64::from(tile.y);
+        dx * dx + dy * dy
+    }
 }
