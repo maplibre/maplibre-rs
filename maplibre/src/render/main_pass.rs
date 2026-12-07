@@ -1,7 +1,4 @@
-//! The main render pass for this application.
-//!
-//! Right now there is only one render graph. A use case for multiple render passes would be
-//! [shadows](https://www.raywenderlich.com/books/metal-by-tutorials/v2.0/chapters/14-multipass-deferred-rendering).
+//! Draws ordered style layers and the ground surface with each layer's own tile clipping masks.
 
 use std::ops::Deref;
 
@@ -9,15 +6,27 @@ use wgpu::StoreOp;
 
 use crate::{
     render::{
-        draw_graph,
-        graph::{Node, NodeRunError, RenderContext, RenderGraphContext, SlotInfo},
-        render_phase::{LayerItem, RenderPhase, TileMaskItem},
-        resource::TrackedRenderPass,
+        graph::{Node, RenderContext},
+        render_commands::{DrawMask, SetMaskPipeline},
+        render_phase::{
+            LayerItem, RenderCommand, RenderCommandResult, RenderPhase, TileMaskItem,
+            TranslucentItem,
+        },
+        resource::Texture,
         Eventually::Initialized,
         RenderResources,
     },
     tcs::world::World,
 };
+
+// Valid tiles use `0..=123` (`(z % 31) * 4 + quadrant`). `0x7f` (`127`) stays outside all tile
+// references while keeping bit 7 (`0x80`, `STENCIL_MARK`) clear so 3D extrusions rising above
+// unmasked horizon/background pixels are not rejected by `extrusion_color_pipeline`.
+pub(crate) const EMPTY_STENCIL_REFERENCE: u32 = 0x7f;
+
+/// High stencil bit (`0x80`) marking pixels already drawn by the extrusion color pass.
+/// Both tile references (`0..=123`) and `EMPTY_STENCIL_REFERENCE` (`0x7f`) keep this bit zero.
+pub(crate) const STENCIL_MARK: u32 = 0x80;
 
 pub struct MainPassNode {}
 
@@ -28,119 +37,194 @@ impl MainPassNode {
 }
 
 impl Node for MainPassNode {
-    fn input(&self) -> Vec<SlotInfo> {
-        vec![]
-    }
-
-    fn update(&mut self, _state: &mut RenderResources) {}
-
-    fn run(
-        &self,
-        _graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext,
-        state: &RenderResources,
-        world: &World,
-    ) -> Result<(), NodeRunError> {
+    fn run(&self, render_context: &mut RenderContext, state: &RenderResources, world: &World) {
         let Initialized(render_target) = &state.render_target else {
-            return Ok(());
+            return;
         };
         let Initialized(multisampling_texture) = &state.multisampling_texture else {
-            return Ok(());
+            return;
         };
         let Initialized(depth_texture) = &state.depth_texture else {
-            return Ok(());
+            return;
         };
-
-        let color_attachment = if let Some(texture) = multisampling_texture {
-            wgpu::RenderPassColorAttachment {
-                view: &texture.view,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
+        let color = color_attachment(render_target.deref(), multisampling_texture.as_ref());
+        let pass = render_context
+            .command_encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
+                label: Some("main_pass"),
+                color_attachments: &[Some(color)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_texture.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: StoreOp::Store,
                     }),
-                    store: StoreOp::Store,
-                },
-                resolve_target: Some(render_target.deref()),
-            }
-        } else {
-            wgpu::RenderPassColorAttachment {
-                view: render_target.deref(),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(EMPTY_STENCIL_REFERENCE),
+                        store: StoreOp::Store,
                     }),
-                    store: StoreOp::Store,
-                },
-                resolve_target: None,
-            }
-        };
-
-        let render_pass =
-            render_context
-                .command_encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("main_pass"),
-                    color_attachments: &[Some(color_attachment)],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_texture.view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: StoreOp::Store,
-                        }),
-                        stencil_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0),
-                            store: StoreOp::Store,
-                        }),
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-
-        let mut tracked_pass = TrackedRenderPass::new(render_pass);
-
-        // TODO: Automatically raise error when items get linearly too many (+1k)
-
-        if let Some(mask_items) = world.resources.get::<RenderPhase<TileMaskItem>>() {
-            log::trace!("RenderPhase<TileMaskItem>::size() = {}", mask_items.size());
-            for item in mask_items {
-                item.draw_function.draw(&mut tracked_pass, world, item);
-            }
-        }
-
-        if let Some(layer_items) = world.resources.get::<RenderPhase<LayerItem>>() {
-            log::trace!("RenderPhase<LayerItem>::size() = {}", layer_items.size());
-
-            // Draw layers in style index order (painter's algorithm).
-            // This preserves the MapLibre GL JS rendering model where e.g.
-            // coastline (line) → countries-fill (fill) → countries-boundary (line)
-            // ensures fill covers inland portions of coastline.
-            for item in layer_items {
-                item.draw_function.draw(&mut tracked_pass, world, item);
-            }
-        }
-
-        Ok(())
+                }),
+                timestamp_writes: world
+                    .resources
+                    .get::<crate::render::gpu_timer::GpuTimerSlot>()
+                    .and_then(|slot| slot.0.as_ref())
+                    .and_then(crate::render::gpu_timer::GpuTimer::pass_writes),
+                occlusion_query_set: None,
+            });
+        let mut pass = crate::render::tracked_pass::TrackedRenderPass::new(pass);
+        draw_layers(&mut pass, world);
+        pass.finish(world);
     }
 }
 
-pub struct MainPassDriverNode;
+/// The layers that draw after the first symbol layer, with the last group drawn before it.
+///
+/// Symbols draw in their own pass so they can read the depth the layers below them left; the
+/// layers above the first symbol layer join that pass in order, so they cover symbols as the
+/// style's order says. A frame with a ground surface draws everything in the main pass.
+pub(super) struct AboveSymbols<'w> {
+    /// The last group of layer items the main pass draws.
+    pub previous: &'w [LayerItem],
+    /// Items of the layers that draw after the first symbol layer.
+    pub items: &'w [LayerItem],
+}
 
-impl Node for MainPassDriverNode {
-    fn run(
-        &self,
-        graph: &mut RenderGraphContext,
-        _render_context: &mut RenderContext,
-        _resources: &RenderResources,
-        _world: &World,
-    ) -> Result<(), NodeRunError> {
-        graph.run_sub_graph(draw_graph::NAME, vec![])?;
+pub(super) fn above_symbols(world: &World) -> Option<AboveSymbols<'_>> {
+    if world
+        .resources
+        .get::<crate::render::ground::FrameGround>()
+        .is_some_and(|ground| ground.0.is_some())
+    {
+        return None;
+    }
+    let cutoff = world
+        .resources
+        .get::<RenderPhase<TranslucentItem>>()?
+        .into_iter()
+        .map(|item| item.index)
+        .filter(|index| *index != u32::MAX)
+        .min()?;
+    let layers = world.resources.get::<RenderPhase<LayerItem>>()?;
+    let items = layers.into_iter().as_slice();
+    let split = items.partition_point(|item| item.index < cutoff);
+    let below = &items[..split];
+    let previous = below.chunk_by(same_layer).last().unwrap_or(&[][..]);
+    Some(AboveSymbols {
+        previous,
+        items: &items[split..],
+    })
+}
 
-        Ok(())
+pub(super) fn same_layer(left: &LayerItem, right: &LayerItem) -> bool {
+    left.index == right.index && left.style_layer == right.style_layer
+}
+
+/// Draws one layer's items inside its tile masks, replacing the masks of `previous`.
+pub(super) fn draw_group<'w>(
+    pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    world: &'w World,
+    previous: &[LayerItem],
+    group: &'w [LayerItem],
+) {
+    set_layer_masks(pass, world, previous, group);
+    for layer in group {
+        layer.draw_function.draw(pass, world, layer);
+    }
+}
+
+fn draw_layers<'w>(
+    pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    world: &'w World,
+) {
+    let ground = world
+        .resources
+        .get::<crate::render::ground::FrameGround>()
+        .and_then(|ground| ground.0);
+    let mut ground_pending = ground.is_some();
+    // Pass hooks at the beginning of main pass (e.g. custom background or sky hooks).
+    let pass_hooks = world
+        .resources
+        .get::<crate::render::PassDrawHooks>()
+        .map(|hooks| hooks.get_hooks(crate::render::PassHookPoint::MainPassBegin));
+    if let Some(hooks) = pass_hooks {
+        for hook in hooks {
+            hook.draw(pass, world);
+        }
+    }
+    let above = above_symbols(world);
+    if let Some(layers) = world.resources.get::<RenderPhase<LayerItem>>() {
+        let mut previous = &[][..];
+        let all = layers.into_iter().as_slice();
+        let drawn = all.len() - above.as_ref().map_or(0, |above| above.items.len());
+        for group in all[..drawn].chunk_by(same_layer) {
+            set_layer_masks(pass, world, previous, group);
+            for layer in group {
+                // The ground preserves depth for screen-space layers while remaining above the
+                // background.
+                if let Some(surface) = ground.filter(|surface| {
+                    ground_pending && layer.index > surface.draw_after_layer_index
+                }) {
+                    (surface.draw)(pass, world);
+                    ground_pending = false;
+                }
+                layer.draw_function.draw(pass, world, layer);
+            }
+            previous = group;
+        }
+    }
+    if let Some(surface) = ground.filter(|_| ground_pending) {
+        (surface.draw)(pass, world);
+    }
+}
+
+fn set_layer_masks<'w>(
+    pass: &mut crate::render::tracked_pass::TrackedRenderPass<'w>,
+    world: &'w World,
+    previous: &[LayerItem],
+    current: &[LayerItem],
+) {
+    let Some(masks) = world.resources.get::<RenderPhase<TileMaskItem>>() else {
+        return;
+    };
+    let owns_mask = |mask: &TileMaskItem, layers: &[LayerItem]| {
+        layers
+            .iter()
+            .any(|layer| layer.source_shape.buffer_range() == mask.source_shape.buffer_range())
+    };
+    // A new source pyramid must neither inherit old clipping nor admit buffered geometry.
+    for mask in masks {
+        if owns_mask(mask, previous)
+            && matches!(
+                SetMaskPipeline::render(world, mask, pass),
+                RenderCommandResult::Success
+            )
+        {
+            DrawMask::render_with_reference(world, mask, pass, EMPTY_STENCIL_REFERENCE);
+        }
+    }
+    for mask in masks {
+        if owns_mask(mask, current) {
+            mask.draw_function.draw(pass, world, mask);
+        }
+    }
+}
+
+fn color_attachment<'a>(
+    target: &'a wgpu::TextureView,
+    multisampled: Option<&'a Texture>,
+) -> wgpu::RenderPassColorAttachment<'a> {
+    let (view, resolve_target) = match multisampled {
+        Some(texture) => (texture.view.deref(), Some(target)),
+        None => (target, None),
+    };
+    wgpu::RenderPassColorAttachment {
+        depth_slice: None,
+        view,
+        resolve_target,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: StoreOp::Store,
+        },
     }
 }

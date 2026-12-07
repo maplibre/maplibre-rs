@@ -2,6 +2,7 @@
   "name": "maplibre-rs",
   "version": "0.0.1",
   "description": "",
+  "type": "module",
   "scripts": {
     "clean": "rm -rf dist && rm -rf src/wasm-pack",
     "build": "node build.mjs",
@@ -14,16 +15,16 @@
   "main": "dist/esbuild-cjs/main.js",
   "types": "dist/ts/index.d.ts",
   "dependencies": {
-    "binaryen": "^118.0.0",
-    "spectorjs": "0.9.30",
-    "wasm-feature-detect": "^1.6.2"
+    "binaryen": "^132.0.0",
+    "spectorjs": "0.9.33",
+    "wasm-feature-detect": "^1.9.0"
   },
   "devDependencies": {
-    "@chialab/esbuild-plugin-meta-url": "^0.18.2",
-    "esbuild": "^0.19.12",
+    "@chialab/esbuild-plugin-meta-url": "^0.19.2",
+    "esbuild": "^0.28.2",
     "esbuild-plugin-inline-worker": "^0.1.1",
-    "typescript": "^5.5.4",
-    "yargs": "^17.7.2"
+    "typescript": "^7.0.2",
+    "yargs": "^18.2.0"
   },
   "repository": {
     "type": "git",

@@ -3,9 +3,11 @@ use std::{borrow::Cow, marker::PhantomData, rc::Rc};
 use crate::{
     context::MapContext,
     environment::Environment,
-    io::apc::{AsyncProcedureCall, Message},
+    io::{
+        apc::{apply_worker_messages, AsyncProcedureCall},
+        tile_retry::{self, RequestKind},
+    },
     kernel::Kernel,
-    sdf::SymbolLayersDataComponent,
     tcs::system::{System, SystemResult},
     vector::transferables::*,
 };
@@ -29,25 +31,50 @@ impl<E: Environment, T: VectorTransferables> System for PopulateWorldSystem<E, T
         "sdf_populate_world_system".into()
     }
 
-    fn run(&mut self, MapContext { world, .. }: &mut MapContext) -> SystemResult {
-        for message in self.kernel.apc().receive(|message| {
+    fn run(
+        &mut self,
+        MapContext {
+            world,
+            style,
+            renderer,
+            ..
+        }: &mut MapContext,
+    ) -> SystemResult {
+        let messages = self.kernel.apc().receive(|message| {
             message.has_tag(T::SymbolLayerTessellated::message_tag())
-                || message.has_tag(T::LayerIndexed::message_tag())
-        }) {
-            let message: Message = message;
-            if message.has_tag(T::SymbolLayerTessellated::message_tag()) {
-                let message = message.into_transferable::<T::SymbolLayerTessellated>();
-
-                let Some(component) = world
-                    .tiles
-                    .query_mut::<&mut SymbolLayersDataComponent>(message.coords())
-                else {
-                    continue;
-                };
-
-                component.layers.push(message.to_bucket());
-            }
+                || message.has_tag(super::provided::ProvidedImagesReport::message_tag())
+        });
+        if renderer.settings.symbol_pools.is_empty() {
+            return Ok(());
         }
+        apply_worker_messages(messages, |message| {
+            if message.has_tag(super::provided::ProvidedImagesReport::message_tag()) {
+                let report =
+                    message.into_transferable::<super::provided::ProvidedImagesReport>()?;
+                super::provided::apply(world, *report);
+            } else if message.has_tag(T::SymbolLayerTessellated::message_tag()) {
+                let attempt = message.attempt();
+                let message = message.into_transferable::<T::SymbolLayerTessellated>()?;
+                let coords = message.coords();
+                let mut bucket = message.to_bucket();
+                if tile_retry::accepts(world, coords, RequestKind::Vector, attempt)
+                    && style
+                        .layers
+                        .iter()
+                        .any(|layer| layer.id == bucket.style_layer_id)
+                {
+                    let retessellate = crate::vector::arrival_sync::sync_arriving_symbol_bucket(
+                        style,
+                        &mut bucket,
+                    );
+                    crate::vector::content::accept_symbols(world, bucket);
+                    if retessellate {
+                        tile_retry::refresh_tiles(world, RequestKind::Vector, &[coords]);
+                    }
+                }
+            }
+            Ok(())
+        })?;
 
         Ok(())
     }

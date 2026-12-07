@@ -14,6 +14,18 @@
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
+          wasmBindgen = pkgs.buildWasmBindgenCli rec {
+            src = pkgs.fetchCrate {
+              pname = "wasm-bindgen-cli";
+              version = "0.2.130";
+              hash = "sha256-pcecKQd7E8Opw6bkFoE569epUi7gh5qpQF1e5PJY6V8=";
+            };
+            cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+              inherit src;
+              inherit (src) pname version;
+              hash = "sha256-vmUrWVU7kPJJxO5qIVeAkwQyWDELO1Z4Z5gitz2kco8=";
+            };
+          };
         in
         {
           default = (pkgs.mkShell.override {
@@ -28,7 +40,7 @@
               pkgs.just
               pkgs.nodejs
               pkgs.mdbook
-              pkgs.wasm-bindgen-cli_0_2_126 # Also update in Cargo.toml and CI scripts
+              wasmBindgen
               pkgs.cargo-criterion
               pkgs.nixpkgs-fmt
               # System dependencies

@@ -5,12 +5,8 @@
 set shell := ["bash", "--noprofile", "--norc", "-c"]
 set windows-shell := ["cmd.exe", "/c"]
 
-# Keep this in sync with `android/gradle/lib/build.gradle`
-export NIGHTLY_TOOLCHAIN := "nightly-2026-08-06"
-
-# Keep this in sync with `rust-toolchain.toml` and `Cargo.toml`.
-# Make sure the above is newer than this.
-export STABLE_TOOLCHAIN := "1.97.1"
+export NIGHTLY_TOOLCHAIN := "nightly"
+export STABLE_TOOLCHAIN := "stable"
 export CARGO_TERM_COLOR := "always"
 export RUST_BACKTRACE := "1"
 
@@ -110,7 +106,7 @@ web-test FEATURES: nightly-toolchain (nightly-targets "wasm32-unknown-unknown")
 
 build-android: build-android-lib build-android-demo
 
-ensure-android-toolchain: nightly-toolchain (nightly-targets "x86_64-linux-android" "aarch64-linux-android" "i686-linux-android")
+ensure-android-toolchain: nightly-toolchain (nightly-targets "x86_64-linux-android" "aarch64-linux-android")
 
 build-android-lib: ensure-android-toolchain print-android-env
     cd android/gradle && ./gradlew :lib:assembleDebug
@@ -167,6 +163,7 @@ xcodebuild-archive-fat EXISTING_ARCH EXISTING_PLATFORM ARCH: (xcodebuild-archive
     cp -R $inner/Modules/{{ BINARY_NAME }}.swiftmodule/* \
           "$fat_inner/Modules/{{ BINARY_NAME }}.swiftmodule/"
 
+
 xcodebuild-clean:
     rm -rf {{ BUILD_DIR }}/*.xcarchive
     rm -rf {{ XC_FRAMEWORK_DIRECTORY }}/*.xcframework
@@ -206,3 +203,7 @@ extract-tiles:
       --minzoom=15 --maxzoom=15 \
       --bounds="11.395769,48.083436,11.618242,48.220866" \
       test-data/europe_germany-2020-02-13-openmaptiles-v3.12.1.mbtiles test-data/munich-15.mbtiles
+
+# Requires a desktop display and a presentation-capable GPU.
+window-lifecycle-test:
+    cargo test -p maplibre-winit --features window-lifecycle-test,maplibre/thread-safe-futures --test lifecycle --test reset
