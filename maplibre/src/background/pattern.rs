@@ -1,7 +1,5 @@
 //! Backgrounds that repeat an image: the pipeline and the view they are drawn against.
 
-use wgpu::util::DeviceExt;
-
 use crate::render::view_state::ViewState;
 
 /// The uniform of the view the pattern fragment shader reads; the layout mirrors the WGSL
@@ -45,28 +43,34 @@ fn view_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 /// The bind group layouts of the pattern pipeline: the image, then the view.
 pub(crate) fn layouts(device: &wgpu::Device) -> [wgpu::BindGroupLayout; 2] {
     [
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("background pattern image"),
-            entries: &crate::vector::pattern::layout_entries(),
-        }),
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("background pattern view"),
-            entries: &view_layout_entries(),
-        }),
+        crate::render::resource::create_bind_group_layout_cached(
+            device,
+            Some("background pattern image"),
+            &crate::vector::pattern::layout_entries(),
+        ),
+        crate::render::resource::create_bind_group_layout_cached(
+            device,
+            Some("background pattern view"),
+            &view_layout_entries(),
+        ),
     ]
 }
 
 impl BackgroundPatternGpu {
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &crate::render::upload_queue::UploadQueue,
         pipeline: wgpu::RenderPipeline,
         view_layout: &wgpu::BindGroupLayout,
     ) -> Self {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("background pattern view"),
-            contents: bytemuck::bytes_of(&<ViewUniforms as bytemuck::Zeroable>::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let buffer = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("background pattern view"),
+                contents: bytemuck::bytes_of(&<ViewUniforms as bytemuck::Zeroable>::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("background pattern view"),
             layout: view_layout,
@@ -87,14 +91,18 @@ impl BackgroundPatternGpu {
     pub(crate) fn with_globe(
         &mut self,
         device: &wgpu::Device,
+        queue: &crate::render::upload_queue::UploadQueue,
         pipeline: wgpu::RenderPipeline,
         world_layout: &wgpu::BindGroupLayout,
     ) {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("globe background pattern world"),
-            contents: bytemuck::bytes_of(&[1.0_f32; 4]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let buffer = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("globe background pattern world"),
+                contents: bytemuck::bytes_of(&[1.0_f32; 4]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globe background pattern world"),
             layout: world_layout,
@@ -123,7 +131,12 @@ impl BackgroundPatternGpu {
     }
 
     /// Points the pattern at the map the view looks at, as far as the frame can see it.
-    pub(crate) fn write(&self, queue: &wgpu::Queue, view: &ViewState, physical: [f32; 2]) {
+    pub(crate) fn write(
+        &self,
+        queue: &crate::render::upload_queue::UploadQueue,
+        view: &ViewState,
+        physical: [f32; 2],
+    ) {
         use cgmath::{Matrix4, SquareMatrix, Vector3};
 
         let center = view.camera().position();
@@ -173,8 +186,9 @@ impl BackgroundPatternGpu {
 
 /// The bind group layout of the world-size uniform the globe pattern reads.
 pub(crate) fn world_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("globe background pattern world"),
-        entries: &view_layout_entries(),
-    })
+    crate::render::resource::create_bind_group_layout_cached(
+        device,
+        Some("globe background pattern world"),
+        &view_layout_entries(),
+    )
 }

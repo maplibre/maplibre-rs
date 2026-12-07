@@ -33,6 +33,7 @@ impl System for ResourceSystem {
                 Renderer {
                     settings,
                     device,
+                    queue,
                     adapter,
                     resources: state,
                     ..
@@ -46,9 +47,11 @@ impl System for ResourceSystem {
             .get::<crate::render::tracked_pass::DrawCapabilities>()
             .is_none()
         {
-            world
-                .resources
-                .insert(crate::render::tracked_pass::DrawCapabilities::of(adapter));
+            world.resources.insert(
+                crate::render::tracked_pass::DrawCapabilities::from_adapter_and_device(
+                    adapter, device,
+                ),
+            );
         }
         let Some((tile_view_pattern, mask_pipeline, projection_resources, depth_copy)) =
             world.resources.query_mut::<(
@@ -68,7 +71,7 @@ impl System for ResourceSystem {
         surface.reconfigure(device);
 
         let projection_resources =
-            projection_resources.initialize(|| ProjectionGpuResources::new(device));
+            projection_resources.initialize(|| ProjectionGpuResources::new(device, queue));
 
         if matches!(state.render_target, Eventually::Uninitialized) {
             let view = surface
@@ -97,8 +100,31 @@ impl System for ResourceSystem {
             },
             &(size.width(), size.height()),
         );
-        if state.eye_depth_target.is_some() {
-            depth_copy.initialize(|| DepthCopyPipeline::new(device, depth_msaa.samples));
+        if settings.depth_readout {
+            state.depth_readout_texture.reinitialize(
+                || {
+                    Texture::new(
+                        Some("depth readout texture"),
+                        device,
+                        DepthCopyPipeline::TARGET_FORMAT,
+                        size.width(),
+                        size.height(),
+                        Msaa { samples: 1 },
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                    )
+                },
+                &(size.width(), size.height()),
+            );
+        } else {
+            state.depth_readout_texture.take();
+        }
+        if state.eye_depth_target.is_some() || settings.depth_readout {
+            depth_copy.reinitialize(
+                || DepthCopyPipeline::new(device, depth_msaa.samples),
+                &depth_msaa.samples,
+            );
         }
 
         state.multisampling_texture.reinitialize(

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use wgpu::util::{DeviceExt, TextureDataOrder};
+use wgpu::util::TextureDataOrder;
 
 use super::{assets::SymbolAtlas, paint::SymbolUniforms};
 use crate::{coords::WorldTileCoords, render::resource::share_gpu, style::layer::SymbolPaint};
@@ -24,7 +24,7 @@ pub(super) struct DrawBinding {
 
 pub(super) struct TextureContext<'a> {
     pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
+    pub queue: &'a crate::render::upload_queue::UploadQueue,
     pub pipeline: &'a wgpu::RenderPipeline,
 }
 
@@ -32,6 +32,8 @@ pub(super) struct TextureContext<'a> {
 pub(super) struct SymbolTextures {
     atlases: HashMap<usize, Weak<TileAtlas>>,
     bindings: HashMap<(WorldTileCoords, String), DrawBinding>,
+    /// Tiles whose labels gained an atlas since the last drain.
+    bound: Vec<WorldTileCoords>,
 }
 
 impl SymbolTextures {
@@ -70,8 +72,16 @@ impl SymbolTextures {
                 self.atlases.insert(identity, Arc::downgrade(&texture));
                 texture
             });
+        if !self.bound.contains(&key.0) {
+            self.bound.push(key.0);
+        }
         self.bindings
             .insert(key, DrawBinding::new(gpu, texture, uniforms, separate_halo));
+    }
+
+    /// Tiles whose glyphs and icons became drawable since the last call.
+    pub fn take_bound(&mut self) -> Vec<WorldTileCoords> {
+        std::mem::take(&mut self.bound)
     }
 
     pub fn binding(&self, coords: WorldTileCoords, layer: &str) -> Option<&DrawBinding> {
@@ -90,8 +100,8 @@ impl SymbolTextures {
 
 impl TileAtlas {
     fn new(gpu: &TextureContext<'_>, atlas: &Arc<SymbolAtlas>) -> Self {
-        let texture = gpu.device.create_texture_with_data(
-            gpu.queue,
+        let texture = gpu.queue.create_texture_with_data(
+            gpu.device,
             &wgpu::TextureDescriptor {
                 label: Some("symbol atlas"),
                 size: wgpu::Extent3d {
@@ -123,13 +133,14 @@ impl DrawBinding {
         uniforms: SymbolUniforms,
         separate_halo: bool,
     ) -> Self {
-        let buffer = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = gpu.queue.create_buffer_init(
+            gpu.device,
+            &wgpu::util::BufferInitDescriptor {
                 label: Some("symbol paint"),
                 contents: bytemuck::bytes_of(&uniforms),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+            },
+        );
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,

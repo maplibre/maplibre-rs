@@ -6,7 +6,10 @@ use thiserror::Error;
 use super::{Mat4x4f32, Shader, ShaderTileMetadata};
 use crate::{
     projection::{body::Body, globe::camera::GlobeCameraState},
-    render::resource::{FragmentState, VertexBufferLayout, VertexState},
+    render::{
+        resource::{FragmentState, VertexBufferLayout, VertexState},
+        SceneLighting,
+    },
     style::light::{LightError, LightSpecification},
 };
 
@@ -114,15 +117,28 @@ impl AtmosphereLayerMetadata {
         Self {
             inverse_projection: cgmath::Matrix4::from_scale(1.0).into(),
             globe_position: [0.0; 4],
-            sun_direction: [0.0, 0.0, 1.0, 0.0],
+            sun_direction: [0.0, 0.0, 1.0, 1.0],
             radius_blend_padding: [1.0, 0.0, Body::EARTH.radius_meters as f32, 0.0],
         }
     }
 
-    /// Creates atmosphere inputs from the current globe camera and root light.
+    /// The globe's centre in view axes, the sun's direction in view axes with the share of the
+    /// sun an eclipse leaves as w, and the globe's radius in pixels, the blend and the body's
+    /// radius in metres, as the scattering takes them.
+    pub fn sky_inputs(&self) -> [[f32; 4]; 3] {
+        [
+            self.globe_position,
+            self.sun_direction,
+            self.radius_blend_padding,
+        ]
+    }
+
+    /// Creates atmosphere inputs from the current globe camera and the host's sky: its sun, or
+    /// the root light while the host has set none, and the share of the sun an eclipse leaves.
     pub fn from_view(
         camera: &GlobeCameraState,
         light: &LightSpecification,
+        sky: SceneLighting,
         zoom: f64,
         blend: f32,
     ) -> Result<Self, AtmosphereMetadataError> {
@@ -134,11 +150,15 @@ impl AtmosphereLayerMetadata {
             .globe_center_in_view()
             .cast::<f32>()
             .ok_or(AtmosphereMetadataError::FloatConversion)?;
-        let sun_direction = light
-            .sun_direction_in_view(camera, zoom)
-            .map_err(|source| AtmosphereMetadataError::Light { source })?
-            .cast::<f32>()
-            .ok_or(AtmosphereMetadataError::FloatConversion)?;
+        let sun_direction = match sky.sun_direction {
+            Some(sun) => camera
+                .world_direction_to_view(sun)
+                .ok_or(LightError::InvalidViewDirection),
+            None => light.sun_direction_in_view(camera, zoom),
+        }
+        .map_err(|source| AtmosphereMetadataError::Light { source })?
+        .cast::<f32>()
+        .ok_or(AtmosphereMetadataError::FloatConversion)?;
         let radius = camera.globe_radius_pixels() as f32;
         if !radius.is_finite() || radius <= 0.0 || !blend.is_finite() {
             return Err(AtmosphereMetadataError::InvalidScalar { radius, blend });
@@ -146,7 +166,12 @@ impl AtmosphereLayerMetadata {
         Ok(Self {
             inverse_projection: inverse_projection.into(),
             globe_position: [globe_position.x, globe_position.y, globe_position.z, 0.0],
-            sun_direction: [sun_direction.x, sun_direction.y, sun_direction.z, 0.0],
+            sun_direction: [
+                sun_direction.x,
+                sun_direction.y,
+                sun_direction.z,
+                sky.sun_visible(),
+            ],
             radius_blend_padding: [
                 radius,
                 blend.clamp(0.0, 1.0),
@@ -181,6 +206,9 @@ pub enum AtmosphereMetadataError {
 }
 
 /// Per-frame values of the sky draw: colours, the horizon line on screen and the blends.
+///
+/// A negative `blend[2]` selects the globe sky, shaded by each pixel's elevation angle above
+/// the eye's sea-level horizon instead of its distance from a screen-space horizon line.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct SkyLayerMetadata {
@@ -190,8 +218,19 @@ pub struct SkyLayerMetadata {
     pub horizon_color: [f32; 4],
     /// Horizon point in screen pixels with y up, then the unit normal pointing into the sky.
     pub horizon: [f32; 4],
-    /// Blend width in pixels, globe transition, viewport height, and reversed sky depth.
+    /// Blend width (pixels, or radians on the globe sky), globe transition, viewport height
+    /// (negative for the globe sky), and reversed sky depth.
     pub blend: [f32; 4],
+    /// Inverse OpenGL-convention projection turning a clip position into a view-space ray.
+    pub inverse_projection: Mat4x4f32,
+    /// The eye's local zenith in view axes, then the elevation of its sea-level horizon in
+    /// radians (zero or negative).
+    pub up_and_horizon: [f32; 4],
+}
+
+impl SkyLayerMetadata {
+    /// Shader location of [`Self::up_and_horizon`]; the sky's other attributes take 8..=15.
+    const UP_AND_HORIZON_LOCATION: u32 = 7;
 }
 
 /// Shader filling the screen above the horizon with the sky, as GL JS `drawSky` does.
@@ -208,11 +247,15 @@ impl Shader for SkyShader {
             buffers: vec![VertexBufferLayout {
                 array_stride: std::mem::size_of::<SkyLayerMetadata>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: (0..4)
+                attributes: (0..9)
                     .map(|index| wgpu::VertexAttribute {
                         offset: index * wgpu::VertexFormat::Float32x4.size(),
                         format: wgpu::VertexFormat::Float32x4,
-                        shader_location: 8 + index as u32,
+                        shader_location: if index < 8 {
+                            8 + index as u32
+                        } else {
+                            SkyLayerMetadata::UP_AND_HORIZON_LOCATION
+                        },
                     })
                     .collect(),
             }],
@@ -252,7 +295,10 @@ impl Shader for AtmosphereShader {
 
     fn describe_fragment(&self) -> FragmentState {
         FragmentState {
-            source: include_str!("atmosphere.fragment.wgsl"),
+            source: concat!(
+                include_str!("atmosphere_scattering.wgsl.part"),
+                include_str!("atmosphere.fragment.wgsl")
+            ),
             entry_point: "main",
             targets: vec![Some(wgpu::ColorTargetState {
                 format: self.format,

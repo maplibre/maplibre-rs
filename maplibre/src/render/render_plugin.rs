@@ -4,29 +4,16 @@
 
 use super::*;
 
-/// Labels in the root graph, which drives the draw subgraph after its dependencies.
-pub mod main_graph {
-    /// Input-label namespace; the root graph requires no named external slots.
-    pub mod input {}
-    /// Root nodes used to order work before drawing.
-    pub mod node {
-        /// Empty dependency node that must run before the draw-subgraph driver.
-        pub const MAIN_PASS_DEPENDENCIES: &str = "main_pass_dependencies";
-        /// Driver that invokes the draw subgraph with the frame's render context.
-        pub const MAIN_PASS_DRIVER: &str = "main_pass_driver";
-    }
-}
-
-/// Labels for the subgraph that draws map layers and exports their depth.
+/// Names of the render passes that draw map layers and export their depth.
 pub mod draw_graph {
-    /// Name used to register and look up this subgraph in the root graph.
-    pub const NAME: &str = "draw";
-    /// Input-label namespace; the draw subgraph declares no external input slots.
-    pub mod input {}
-    /// Nodes ordered from opaque drawing through translucency to depth export.
+    /// Nodes ordered from opaque drawing through 3D scene entities and translucency to depth export.
     pub mod node {
         /// Draws tile masks and map-layer items into the frame attachments.
         pub const MAIN_PASS: &str = "main_pass";
+        /// Canonical 3D scene pass slot for dynamic 3D entities (e.g. glTF aircraft and ground
+        /// vehicles), ordered after `MAIN_PASS` (and `GLOBE_DAYLIGHT`) and before `OVERLAY_PASS`,
+        /// `DEPTH_PROBE_PASS`, `SUN_DEPTH_COPY`, `TRANSLUCENT_PASS`, and `DEPTH_COPY`.
+        pub const SCENE_3D_PASS: &str = "scene_3d_pass";
         /// Draws translucent items using the attachments populated by the main pass.
         pub const TRANSLUCENT_PASS: &str = "translucent_pass";
         /// Copies rendered depth to the optional host depth target.
@@ -55,47 +42,11 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
         schedule: &mut Schedule,
         _kernel: Rc<Kernel<E>>,
         world: &mut World,
-        graph: &mut RenderGraph,
-    ) {
+        renderer: &mut crate::render::Renderer,
+    ) -> Result<(), crate::plugin::PluginError> {
         let resources = &mut world.resources;
 
-        let mut draw_graph = RenderGraph::default();
-        // Draw nodes
-        draw_graph.add_node(draw_graph::node::MAIN_PASS, MainPassNode::new());
-        // Draw nodes
-        draw_graph.add_node(
-            draw_graph::node::TRANSLUCENT_PASS,
-            TranslucentPassNode::new(),
-        );
-        // Input node
-        let input_node_id = draw_graph.set_input(vec![]);
-        // Edges
-        draw_graph
-            .add_node_edge(input_node_id, draw_graph::node::MAIN_PASS)
-            .expect("main pass or draw node does not exist");
-        draw_graph
-            .add_node_edge(
-                draw_graph::node::MAIN_PASS,
-                draw_graph::node::TRANSLUCENT_PASS,
-            )
-            .expect("main pass or draw node does not exist");
-        draw_graph.add_node(draw_graph::node::DEPTH_COPY, DepthCopyNode);
-        draw_graph
-            .add_node_edge(
-                draw_graph::node::TRANSLUCENT_PASS,
-                draw_graph::node::DEPTH_COPY,
-            )
-            .expect("translucent pass or depth copy node does not exist");
-
-        graph.add_sub_graph(draw_graph::NAME, draw_graph);
-        graph.add_node(main_graph::node::MAIN_PASS_DEPENDENCIES, EmptyNode);
-        graph.add_node(main_graph::node::MAIN_PASS_DRIVER, MainPassDriverNode);
-        graph
-            .add_node_edge(
-                main_graph::node::MAIN_PASS_DEPENDENCIES,
-                main_graph::node::MAIN_PASS_DRIVER,
-            )
-            .expect("main pass driver or dependencies do not exist");
+        add_draw_passes(&mut renderer.render_graph)?;
 
         // render graph dependency
         resources.init::<RenderPhase<LayerItem>>();
@@ -110,36 +61,75 @@ impl<E: Environment> Plugin<E> for RenderPlugin {
         // masks
         resources.insert(Eventually::<MaskPipeline>::Uninitialized);
         resources.insert(Eventually::<DepthCopyPipeline>::Uninitialized);
+        resources.init::<super::ground::FrameGround>();
+        resources
+            .get_or_init_mut::<super::BeforeSubmitHooks>()
+            .register(super::gpu_timer::resolve_before_submit);
+        resources
+            .get_or_init_mut::<super::AfterSubmitCallbacks>()
+            .register(super::gpu_timer::map_after_submit);
 
-        // The frame input comes first: the request systems the plugins add to Extract must
+        // The frame input comes first: the request systems the plugins add to Request must
         // already see the frame's view.
         schedule.add_stage(
-            RenderStageLabel::Extract,
-            SystemStage::default().with_system(frame_input::frame_input_system),
-        );
+            RenderStageLabel::Input,
+            SystemStage::default()
+                .with_system(frame_input::frame_input_system)
+                .with_system(crate::context::camera_flight_system)
+                .with_system(crate::terrain::elevation::center_target_system),
+        )?;
+        schedule.add_stage(RenderStageLabel::Request, SystemStage::default())?;
         schedule.add_stage(
             RenderStageLabel::Prepare,
             SystemStage::default().with_system(SystemContainer::new(ResourceSystem)),
-        );
+        )?;
         schedule.add_stage(
             RenderStageLabel::Queue,
             SystemStage::default()
+                .with_system(crate::vector::upload_system::upload_system)
+                .with_system(crate::raster::upload_system::upload_system)
                 .with_system(tile_view_pattern_system)
                 .with_system(upload_system),
-        );
+        )?;
         schedule.add_stage(
             RenderStageLabel::PhaseSort,
             SystemStage::default().with_system(sort_phase_system),
-        );
+        )?;
         schedule.add_stage(
             RenderStageLabel::Render,
-            SystemStage::default().with_system(SystemContainer::new(GraphRunnerSystem)),
-        );
+            SystemStage::default()
+                .with_system(super::gpu_timer::gpu_timer_system)
+                .with_system(SystemContainer::new(GraphRunnerSystem)),
+        )?;
         schedule.add_stage(
             RenderStageLabel::Cleanup,
             SystemStage::default()
                 .with_system(cleanup_system)
                 .with_system(retention_system),
-        );
+        )?;
+        // A frame that fails part-way still clears its render phases, or the next frame
+        // draws its items twice.
+        schedule.run_after_failure(RenderStageLabel::Cleanup)?;
+        Ok(())
     }
+}
+
+/// Adds the main, scene, translucent and depth-copy passes in that order.
+fn add_draw_passes(graph: &mut RenderGraph) -> Result<(), RenderGraphError> {
+    graph.add_node(draw_graph::node::MAIN_PASS, MainPassNode::new())?;
+    graph.add_node(draw_graph::node::SCENE_3D_PASS, EmptyNode)?;
+    graph.add_node(
+        draw_graph::node::TRANSLUCENT_PASS,
+        TranslucentPassNode::new(),
+    )?;
+    graph.add_node(draw_graph::node::DEPTH_COPY, DepthCopyNode)?;
+    graph.add_node_edge(draw_graph::node::MAIN_PASS, draw_graph::node::SCENE_3D_PASS)?;
+    graph.add_node_edge(
+        draw_graph::node::SCENE_3D_PASS,
+        draw_graph::node::TRANSLUCENT_PASS,
+    )?;
+    graph.add_node_edge(
+        draw_graph::node::TRANSLUCENT_PASS,
+        draw_graph::node::DEPTH_COPY,
+    )
 }

@@ -7,13 +7,12 @@ use std::{
 };
 
 use bytemuck_derive::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
 use crate::{
     coords::WorldTileCoords,
     render::{
         resource::{MipmapGenerator, Texture},
-        settings::Msaa,
+        settings::{Msaa, TerrainDrapeMode},
     },
     terrain::{
         drape_cache::DrapeCache,
@@ -23,17 +22,23 @@ use crate::{
 
 mod bindings;
 mod drapes;
+mod edge_heights;
 mod elevation_textures;
+#[cfg(test)]
+mod tests;
 
 use elevation_textures::DemTexture;
 
 /// Edge length in pixels of one drape texture; twice the tile size, as GL JS `qualityFactor`.
 pub const DRAPE_SIZE: u32 = 2048;
+/// Smallest drape edge accepted; below it the ground is too coarse to read.
+pub const MIN_DRAPE_SIZE: u32 = 256;
 /// Byte stride between per-tile uniform blocks, the WebGPU dynamic offset alignment.
-pub const UNIFORM_STRIDE: u64 = 2560;
+pub const UNIFORM_STRIDE: u64 = 512;
 // A block that outgrows its stride would overwrite the next tile's; the stride is a
 // multiple of the 256-byte offset alignment every backend accepts.
 const _: () = assert!(std::mem::size_of::<TerrainTileUniforms>() as u64 <= UNIFORM_STRIDE);
+const _: () = assert!(std::mem::size_of::<TerrainTileUniforms>() == 512);
 /// Largest number of terrain tiles drawn in one frame.
 const UNIFORM_CAPACITY: u64 = 1024;
 
@@ -76,7 +81,20 @@ pub struct TerrainTileUniforms {
     pub surface_color: [f32; 4],
     /// Tile origin relative to the eye in metres, and metres per tile coordinate.
     pub fog_position: [f32; 4],
-    pub(crate) edge_heights: super::queue_system::edges::EdgeHeights,
+    /// Direction towards the sun in globe world axes, with w 1 while a host has set one; all
+    /// zero leaves every tile lit as day.
+    pub daylight: [f32; 4],
+    /// Sines of the solar elevations ending night and starting day, then the night brightness.
+    pub twilight: [f32; 4],
+    /// Direction towards the Moon in globe world axes, with w the light it adds overhead;
+    /// all zero without a host Moon.
+    pub moonlight: [f32; 4],
+    /// Procedural DEM relief controls: `[enabled, hypsometric, slope_shading, reference_alt_m]`.
+    pub procedural_relief: [f32; 4],
+    /// Procedural DEM grid & TAWS controls: `[grid_spacing_m, grid_opacity, taws_enabled, tile_span_m]`.
+    pub procedural_grid: [f32; 4],
+    /// Edge buffer index in `[0]`, and packed RGBA8 north/south polar cap colours in `[1]`/`[2]`.
+    pub edge_index: [u32; 4],
 }
 
 /// The fog of a frame, shared by every terrain tile, as GL JS `terrainUniformValues` takes it.
@@ -123,95 +141,101 @@ pub struct DrapeScratch {
 pub struct TerrainResources {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
-    mipmaps: MipmapGenerator,
+    mipmaps: Option<MipmapGenerator>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
     uniform_buffer: wgpu::Buffer,
     dem_textures: HashMap<WorldTileCoords, DemTexture>,
     empty_dem: Texture,
-    drapes: DrapeCache<Texture>,
+    drapes: DrapeCache<drapes::DrapeTexture>,
     drape_scratch: Option<DrapeScratch>,
     draws: Vec<TerrainDraw>,
     /// Bind groups by DEM and drape texture, kept across frames: creating one per tile per
     /// frame is a hundred a frame, and on Metal the memory behind them is returned only
     /// slowly, so the footprint climbs for as long as the map is looked at.
     bind_groups: HashMap<(wgpu::Texture, wgpu::Texture), Arc<wgpu::BindGroup>>,
+    edge_heights: edge_heights::EdgeHeightTexture,
     msaa: Msaa,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
+    drape_size: u32,
+    drape_mode: TerrainDrapeMode,
 }
 
 impl TerrainResources {
-    /// Bind group layout of group one: uniforms, DEM texture, drape texture, sampler.
-    pub fn bind_group_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
-        vec![
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(
-                        std::mem::size_of::<TerrainTileUniforms>() as u64
-                    ),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Texture {
-                    multisampled: false,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    multisampled: false,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ]
-    }
-
     /// Creates the shared mesh, sampler and uniform storage for an initialized pipeline.
     pub fn new(
         device: &wgpu::Device,
+        queue: &crate::render::upload_queue::UploadQueue,
         pipeline: wgpu::RenderPipeline,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         msaa: Msaa,
+        drape_size: u32,
     ) -> Self {
+        Self::new_with_mode(
+            device,
+            queue,
+            pipeline,
+            color_format,
+            depth_format,
+            msaa,
+            TerrainDrapeMode::Draped {
+                edge_px: drape_size,
+            },
+        )
+    }
+
+    /// Creates terrain resources configured for `drape_mode`, omitting `MipmapGenerator` and
+    /// drape allocations when [`TerrainDrapeMode::ProceduralRelief`] is active.
+    pub fn new_with_mode(
+        device: &wgpu::Device,
+        queue: &crate::render::upload_queue::UploadQueue,
+        pipeline: wgpu::RenderPipeline,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        msaa: Msaa,
+        drape_mode: TerrainDrapeMode,
+    ) -> Self {
+        let max_dim = device.limits().max_texture_dimension_2d.max(MIN_DRAPE_SIZE);
+        let (drape_size, drape_mode, mipmaps) = match drape_mode {
+            TerrainDrapeMode::Draped { edge_px } => {
+                let clamped = edge_px.clamp(MIN_DRAPE_SIZE, max_dim);
+                (
+                    clamped,
+                    TerrainDrapeMode::Draped { edge_px: clamped },
+                    Some(MipmapGenerator::new(device, color_format)),
+                )
+            }
+            TerrainDrapeMode::ProceduralRelief(style) => {
+                (0, TerrainDrapeMode::ProceduralRelief(style), None)
+            }
+        };
         let mesh = create_terrain_mesh(TERRAIN_MESH_SIZE);
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain mesh vertices"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain mesh indices"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let vertex_buffer = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("terrain mesh vertices"),
+                contents: bytemuck::cast_slice(&mesh.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            },
+        );
+        let index_buffer = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("terrain mesh indices"),
+                contents: bytemuck::cast_slice(&mesh.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain tile uniforms"),
             size: UNIFORM_STRIDE * UNIFORM_CAPACITY,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let edge_heights = edge_heights::EdgeHeightTexture::new(device);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -224,7 +248,6 @@ impl TerrainResources {
             anisotropy_clamp: 16,
             ..Default::default()
         });
-        let mipmaps = MipmapGenerator::new(device, color_format);
         // A fresh texture reads as zero, which decodes to sea level with a zero unpack vector.
         let empty_dem = Texture::new(
             Some("empty DEM"),
@@ -249,10 +272,49 @@ impl TerrainResources {
             drape_scratch: None,
             draws: Vec::new(),
             bind_groups: HashMap::new(),
+            edge_heights,
             msaa,
             color_format,
             depth_format,
+            drape_size,
+            drape_mode,
         }
+    }
+
+    /// Active terrain drape mode.
+    pub fn drape_mode(&self) -> TerrainDrapeMode {
+        self.drape_mode
+    }
+
+    /// Updates the active [`TerrainDrapeMode`], immediately releasing `DrapeScratch` and
+    /// `DrapeCache` textures when switching to [`TerrainDrapeMode::ProceduralRelief`] or resizing.
+    pub fn set_drape_mode(&mut self, device: &wgpu::Device, mode: TerrainDrapeMode) {
+        let max_dim = device.limits().max_texture_dimension_2d.max(MIN_DRAPE_SIZE);
+        match mode {
+            TerrainDrapeMode::ProceduralRelief(style) => {
+                self.drape_mode = TerrainDrapeMode::ProceduralRelief(style);
+                self.drape_size = 0;
+                self.drape_scratch = None;
+                self.drapes = DrapeCache::default();
+            }
+            TerrainDrapeMode::Draped { edge_px } => {
+                let clamped = edge_px.clamp(MIN_DRAPE_SIZE, max_dim);
+                if self.drape_size != clamped {
+                    self.drape_size = clamped;
+                    self.drape_scratch = None;
+                    self.drapes = DrapeCache::default();
+                }
+                self.drape_mode = TerrainDrapeMode::Draped { edge_px: clamped };
+                if self.mipmaps.is_none() {
+                    self.mipmaps = Some(MipmapGenerator::new(device, self.color_format));
+                }
+            }
+        }
+    }
+
+    /// Edge in pixels of each drape texture and of the drape pass's attachments.
+    pub fn drape_size(&self) -> u32 {
+        self.drape_size
     }
 
     /// Terrain render pipeline.
@@ -284,7 +346,7 @@ impl TerrainResources {
     pub fn texture_bytes(&self) -> (usize, usize) {
         let (held, free) = self.drape_counts();
         // Four bytes a texel, and a mip chain adds a third.
-        let drape = (DRAPE_SIZE as usize).pow(2) * 4 * 4 / 3;
+        let drape = (self.drape_size as usize).pow(2) * 4 * 4 / 3;
         let dem = self
             .dem_textures
             .values()
@@ -295,7 +357,10 @@ impl TerrainResources {
 
     /// Creates the scratch attachments used by every drape pass.
     pub fn ensure_scratch(&mut self, device: &wgpu::Device) {
-        if self.drape_scratch.is_some() {
+        if self.drape_scratch.is_some()
+            || self.drape_mode.is_procedural_relief()
+            || self.drape_size == 0
+        {
             return;
         }
         let color = self.msaa.is_multisampling().then(|| {
@@ -303,8 +368,8 @@ impl TerrainResources {
                 Some("drape multisampled color"),
                 device,
                 self.color_format,
-                DRAPE_SIZE,
-                DRAPE_SIZE,
+                self.drape_size,
+                self.drape_size,
                 self.msaa,
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
             )
@@ -313,8 +378,8 @@ impl TerrainResources {
             Some("drape depth stencil"),
             device,
             self.depth_format,
-            DRAPE_SIZE,
-            DRAPE_SIZE,
+            self.drape_size,
+            self.drape_size,
             self.msaa,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
@@ -330,12 +395,17 @@ impl TerrainResources {
     }
 
     /// Writes the per-tile uniform blocks and returns how many fit.
-    pub fn write_uniforms(&self, queue: &wgpu::Queue, uniforms: &[TerrainTileUniforms]) -> usize {
-        let count = uniforms.len().min(UNIFORM_CAPACITY as usize);
+    pub fn write_uniforms(
+        &self,
+        queue: &crate::render::upload_queue::UploadQueue,
+        uniforms: &[TerrainTileUniforms],
+    ) -> usize {
+        let capacity = (UNIFORM_CAPACITY as usize).min(self.edge_heights.capacity());
+        let count = uniforms.len().min(capacity);
         if count < uniforms.len() {
             tracing::warn!(
                 requested = uniforms.len(),
-                capacity = UNIFORM_CAPACITY,
+                capacity,
                 "more terrain tiles than uniform blocks; distant tiles are skipped"
             );
         }

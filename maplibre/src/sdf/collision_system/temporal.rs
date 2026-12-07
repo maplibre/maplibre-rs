@@ -30,12 +30,15 @@ pub(super) struct PlacementHistory {
     now: Duration,
     frame: u64,
     pub(super) fading: bool,
+    /// Where the repeats of labels along lines were placed on screen.
+    pub(super) repeats: super::repeat_spacing::RepeatSpacing,
 }
 impl PlacementHistory {
     pub(super) fn begin(&mut self, now: Duration) {
         self.now = now;
         self.frame = self.frame.wrapping_add(1);
         self.fading = false;
+        self.repeats.begin();
         self.states.retain(|_, states| {
             states.retain(|state| now.saturating_sub(state.last_seen) < Duration::from_secs(1));
             !states.is_empty()
@@ -51,6 +54,21 @@ impl PlacementHistory {
             })
             .is_some_and(|state| state.target.iter().any(|v| *v))
     }
+    /// Whether another tile's copy of the label already took it this frame, so this copy is
+    /// neither drawn nor found by a query. Asked before [`Self::opacity`] takes it.
+    pub(super) fn shown_elsewhere(&self, layer: &SymbolLayerData, feature: &Feature) -> bool {
+        let frame = self.frame;
+        self.states.get(&key(layer, feature)).is_some_and(|states| {
+            states
+                .iter()
+                .find(|state| {
+                    matches(state, layer.coords, feature)
+                        && !(state.claimed == frame && state.claimed_by == layer.coords)
+                })
+                .is_some_and(|state| state.claimed == frame)
+        })
+    }
+
     pub(super) fn opacity(
         &mut self,
         layer: &SymbolLayerData,

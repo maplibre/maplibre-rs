@@ -3,16 +3,19 @@
 use std::{collections::HashSet, sync::Arc};
 
 use super::group_tile::fetch_group_tile;
+
+mod provided;
 use crate::{
     coords::WorldTileCoords,
     environment::OffscreenKernel,
     io::{
         apc::{AsyncProcedureFuture, AttemptContext, Context, Input, ProcedureError, SendError},
+        cpu_work::run_cpu_bound_replying,
         source_client::{HttpClient, SourceClient},
         tile_retry::{RequestDisposition, RequestKind, TileRequestOutcome},
         tile_sources::{source_layer_groups, SourceLayerGroup, TileKind},
     },
-    sdf::assets::{load_symbol_assets, SymbolAtlas},
+    sdf::assets::{load_symbol_assets_awaiting, SymbolAssetConfig, SymbolAtlas},
     style::{layer::StyleLayer, Style},
     vector::{
         process_vector::process_vector_tile_with_assets,
@@ -27,18 +30,49 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
     kernel: K,
 ) -> AsyncProcedureFuture {
     Box::pin(async move {
-        let overscaled_zoom = input.overscaled_zoom();
-        let (coords, style, attempt) = input.into_tile_request();
+        let Input {
+            coords,
+            style,
+            attempt,
+            overscaled_zoom,
+            pixel_ratio,
+            only_sources,
+        } = input;
         let context = AttemptContext::new(context, attempt);
         let client = kernel.source_client();
+        // A request for a change to some sources' data leaves the tile's other sources as the
+        // tile shows them.
         let mut groups = source_layer_groups(&style, TileKind::Vector)
             .into_iter()
+            .filter(|group| {
+                only_sources.as_ref().is_none_or(|only| {
+                    group
+                        .source_name
+                        .as_ref()
+                        .is_some_and(|name| only.contains(name))
+                })
+            })
             .peekable();
         let mut failed = false;
         let mut retry = false;
+        let mut images = provided::TileImages::new(coords, Some(attempt), pixel_ratio);
         while let Some(group) = groups.next() {
-            let data = match fetch_group_tile(&client, coords, &group).await {
-                Ok(data) => data,
+            if group.has_nothing_at(coords) {
+                source_empty::<T, _>(coords, &group.layers, &context)
+                    .map_err(ProcedureError::Send)?;
+                continue;
+            }
+            let data: Arc<[u8]> = match fetch_group_tile(&client, coords, &group).await {
+                Ok(data) => data.into(),
+                // A source without a tile there has nothing to draw, as GL JS loads a vector
+                // tile that answered 404 empty: its layers are empty, and the tile's other
+                // sources are drawn as usual.
+                Err(error) if error.is_not_found() => {
+                    tracing::debug!(%coords, source = ?group.source_name, "no vector tile at the source; its layers are empty");
+                    source_empty::<T, _>(coords, &group.layers, &context)
+                        .map_err(ProcedureError::Send)?;
+                    continue;
+                }
                 Err(error) => {
                     tracing::warn!(%coords, source = ?group.source_name, error = %error.describe(), "vector tile unavailable");
                     failed = true;
@@ -49,17 +83,21 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
                 }
             };
             match process_source::<T, _, K::HttpClient>(
-                &data,
+                data,
                 coords,
                 &style,
                 &client,
                 &group,
                 context.clone(),
-                (groups.peek().is_none() && !failed, overscaled_zoom),
+                SourcePass {
+                    last_source: groups.peek().is_none() && !failed,
+                    overscaled_zoom,
+                    pixel_ratio,
+                },
             )
             .await
             {
-                Ok(()) => {}
+                Ok(symbols) => images.add(symbols),
                 Err(ProcessVectorError::SendError(source)) => {
                     return Err(ProcedureError::Send(source))
                 }
@@ -69,7 +107,9 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
                     tracing::warn!(%coords, source = ?group.source_name, error = %error, "symbol assets unavailable");
                     retry = true;
                 }
-                Err(error @ ProcessVectorError::Decoding { .. }) => {
+                Err(
+                    error @ (ProcessVectorError::Decoding { .. } | ProcessVectorError::CpuWork(_)),
+                ) => {
                     tracing::warn!(%coords, source = ?group.source_name, %error, "invalid vector tile");
                     failed = true;
                     source_failed::<T, _>(coords, &group.layers, &context)
@@ -77,11 +117,31 @@ pub fn fetch_vector_apc<K: OffscreenKernel, T: VectorTransferables, C: Context +
                 }
             }
         }
-        finish::<T, _>(&context, coords, attempt, failed, retry)
+        images
+            .report_first(&context)
+            .map_err(ProcedureError::Send)?;
+        finish::<T, _>(&context, coords, Some(attempt), failed, retry)?;
+        // The tile is complete and drawn; its labels are laid out again as images arrive.
+        images
+            .lay_out_again::<T, _, K::HttpClient>(&client, &style, context)
+            .await
+            .map_err(ProcedureError::Send)
     })
 }
 
-fn source_failed<T: VectorTransferables, C: Context>(
+/// How one source of a tile is processed.
+struct SourcePass {
+    /// Whether no other source follows, so this one completes the tile.
+    last_source: bool,
+    /// The zoom the tile is magnified to, or zero.
+    overscaled_zoom: u8,
+    /// Device pixels per layout pixel, which provided images are made for.
+    pixel_ratio: f32,
+}
+
+/// Reports every layer of a source as missing from the tile, which clears what an earlier
+/// generation drew there.
+fn source_empty<T: VectorTransferables, C: Context>(
     coords: WorldTileCoords,
     layers: &[StyleLayer],
     context: &C,
@@ -91,18 +151,32 @@ fn source_failed<T: VectorTransferables, C: Context>(
             context.send_back(T::LayerMissing::build_from(coords, source_layer.clone()))?;
         }
     }
+    Ok(())
+}
+
+fn source_failed<T: VectorTransferables, C: Context>(
+    coords: WorldTileCoords,
+    layers: &[StyleLayer],
+    context: &C,
+) -> Result<(), SendError> {
+    source_empty::<T, C>(coords, layers, context)?;
     context.send_back(T::TileTessellated::build_failed(coords, true))
 }
 
-async fn process_source<T: VectorTransferables, C: Context + Clone, H: HttpClient>(
-    data: &[u8],
+async fn process_source<T: VectorTransferables, C: Context + Clone + Send, H: HttpClient>(
+    data: Arc<[u8]>,
     coords: WorldTileCoords,
     style: &Style,
     client: &SourceClient<H>,
     group: &SourceLayerGroup,
     context: C,
-    (last_source, overscaled_zoom): (bool, u8),
-) -> Result<(), ProcessVectorError> {
+    pass: SourcePass,
+) -> Result<Option<provided::Symbols>, ProcessVectorError> {
+    let SourcePass {
+        last_source,
+        overscaled_zoom,
+        pixel_ratio,
+    } = pass;
     let projection = style
         .projection
         .as_ref()
@@ -114,43 +188,67 @@ async fn process_source<T: VectorTransferables, C: Context + Clone, H: HttpClien
         .iter()
         .cloned()
         .partition(|layer| layer.type_ == "symbol");
-    {
-        let mut processor = source_processor::<T, C>(context.clone(), last_source);
-        process_vector_tile_with_assets(
-            data,
-            VectorTileRequest {
-                coords,
-                layers: base,
-                projection: projection.clone(),
-                overscaled_zoom,
-            },
-            &mut processor,
-            Arc::new(SymbolAtlas::default()),
-        )?;
-    }
+    let request = VectorTileRequest {
+        coords,
+        layers: base,
+        projection: projection.clone(),
+        overscaled_zoom,
+    };
+    tessellate::<T, C>(
+        context.clone(),
+        last_source,
+        (data.clone(), request),
+        Arc::new(SymbolAtlas::default()),
+    )
+    .await?;
     if symbols.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let atlas = load_symbol_assets(
+    // The assets are asked for by the very layers the symbols are laid out with: this source's,
+    // as its tile is cut.
+    let assets = load_symbol_assets_awaiting(
         client,
-        style,
-        data,
+        SymbolAssetConfig {
+            pixel_ratio,
+            ..SymbolAssetConfig::of(style)
+        },
+        &symbols,
+        &data,
         f64::from(overscaled_zoom.max(u8::from(coords.z))),
     )
     .await
     .map_err(ProcessVectorError::SymbolAssets)?;
-    let mut processor = source_processor::<T, C>(context, last_source);
-    process_vector_tile_with_assets(
-        data,
-        VectorTileRequest {
-            coords,
-            layers: symbols,
-            projection,
-            overscaled_zoom,
-        },
-        &mut processor,
-        atlas,
-    )
+    let request = VectorTileRequest {
+        coords,
+        layers: symbols,
+        projection,
+        overscaled_zoom,
+    };
+    // Only a source still waiting for images keeps its tile and layers to lay out again.
+    let again = (!assets.awaiting.is_empty()).then(|| (data.clone(), request.clone()));
+    tessellate::<T, C>(context, last_source, (data, request), assets.atlas).await?;
+    Ok(Some(provided::Symbols {
+        again,
+        pixel_ratio,
+        provided: assets.provided,
+        awaiting: assets.awaiting,
+    }))
+}
+
+/// Decodes and tessellates the requested layers of one source's tile off the fetching threads,
+/// replying with their geometry as it is made.
+async fn tessellate<T: VectorTransferables, C: Context + Send>(
+    context: C,
+    last_source: bool,
+    (data, request): (Arc<[u8]>, VectorTileRequest),
+    atlas: Arc<SymbolAtlas>,
+) -> Result<(), ProcessVectorError> {
+    run_cpu_bound_replying(context, move |context| {
+        let mut processor = source_processor::<T, _>(context, last_source);
+        process_vector_tile_with_assets(&data, request, &mut processor, atlas)
+    })
+    .await
+    .map_err(ProcessVectorError::CpuWork)?
 }
 
 fn source_processor<T: VectorTransferables, C: Context>(

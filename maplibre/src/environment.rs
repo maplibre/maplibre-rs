@@ -7,10 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     io::{
         apc::AsyncProcedureCall,
-        scheduler::Scheduler,
         source_client::{HttpClient, SourceClient},
     },
-    sdf::assets::AssetCache,
+    sdf::assets::{AssetCache, ImageProviders},
     window::MapWindowConfig,
 };
 
@@ -22,9 +21,6 @@ pub trait Environment: 'static {
 
     /// Request/reply transport that runs procedures with the offscreen kernel.
     type AsyncProcedureCall: AsyncProcedureCall<Self::OffscreenKernelEnvironment>;
-
-    /// Executor available to systems running on the map thread.
-    type Scheduler: Scheduler;
 
     /// HTTP implementation used by this environment's source loader.
     type HttpClient: HttpClient;
@@ -44,6 +40,15 @@ pub struct OffscreenKernelConfig {
     /// with its own empty cache.
     #[serde(skip)]
     pub asset_cache: AssetCache,
+    /// The providers of images labels name and no sprite supplies, shared like the asset
+    /// cache. A worker that receives its configuration over a channel registers its own.
+    #[serde(skip)]
+    pub image_providers: ImageProviders,
+    /// The loader the map thread uses, so in-process workers fetch through the same one.
+    /// Like the asset cache it is not serialized: a worker in another process or a browser
+    /// worker builds its platform's own loader.
+    #[serde(skip)]
+    pub loader: Option<crate::io::resource_loader::SharedLoader>,
 }
 
 /// Worker-side services, independent of window and GPU ownership.

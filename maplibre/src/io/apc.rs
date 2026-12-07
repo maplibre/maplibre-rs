@@ -2,7 +2,8 @@
 
 use std::{
     any::{type_name, Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     fmt::Debug,
     future::Future,
     marker::PhantomData,
@@ -10,10 +11,12 @@ use std::{
     sync::{
         mpsc,
         mpsc::{Receiver, Sender},
+        Arc, Mutex, PoisonError,
     },
     vec::IntoIter,
 };
 
+use futures::future::{AbortHandle, Abortable, Aborted};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -113,52 +116,47 @@ impl IntoMessage for Message {
     }
 }
 
-/// Inputs for an [`AsyncProcedure`]
+/// A tile request for an [`AsyncProcedure`], carrying the map-owned attempt its results
+/// are matched by.
 #[derive(Clone, Serialize, Deserialize)]
-pub enum Input {
-    /// Requests source data and processing for a tile using the supplied style snapshot.
-    TileRequest {
-        /// Tile grid location requested from the worker.
-        coords: WorldTileCoords,
-        /// Style snapshot used to choose and process the tile's layers.
-        style: Style,
-    },
-    /// Requests a tile with a map-owned attempt token for final completion matching.
-    TrackedTileRequest {
-        /// Tile grid location requested from the worker.
-        coords: WorldTileCoords,
-        /// Style snapshot used to choose and process the tile's layers.
-        style: Style,
-        /// Identifier distinguishing requests when coordinates are evicted and reused.
-        attempt: u64,
-        /// The zoom a vector tile is drawn at when that is past its source's last zoom; zero
-        /// when it is drawn at its own zoom.
-        #[serde(default)]
-        overscaled_zoom: u8,
-    },
+pub struct Input {
+    /// Tile grid location requested from the worker.
+    pub coords: WorldTileCoords,
+    /// Style snapshot used to choose and process the tile's layers, shared by the requests
+    /// made from the same style. It is not serialized: a transport that serializes inputs
+    /// hands its workers the style once and sets it on each input they decode.
+    #[serde(skip)]
+    pub style: Arc<Style>,
+    /// Identifier distinguishing requests when coordinates are evicted and reused.
+    pub attempt: u64,
+    /// The zoom a vector tile is drawn at when that is past its source's last zoom; zero
+    /// when it is drawn at its own zoom.
+    #[serde(default)]
+    pub overscaled_zoom: u8,
+    /// Device pixels per layout pixel of the display, which generated images are made for.
+    #[serde(default = "one")]
+    pub pixel_ratio: f32,
+    /// The sources to process, when the request is for a change to their data alone: the
+    /// tile keeps what it shows of the others. `None` processes every source.
+    #[serde(default)]
+    pub only_sources: Option<Vec<String>>,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl Input {
-    /// Consumes a tile request and its optional completion token.
-    pub fn into_tile_request(self) -> (WorldTileCoords, Style, Option<u64>) {
-        match self {
-            Self::TileRequest { coords, style } => (coords, style, None),
-            Self::TrackedTileRequest {
-                coords,
-                style,
-                attempt,
-                ..
-            } => (coords, style, Some(attempt)),
-        }
-    }
-
-    /// The zoom the requested tile is magnified to, or zero when it is not magnified.
-    pub fn overscaled_zoom(&self) -> u8 {
-        match self {
-            Self::TileRequest { .. } => 0,
-            Self::TrackedTileRequest {
-                overscaled_zoom, ..
-            } => *overscaled_zoom,
+    /// Requests every source of a tile at its own zoom for a display of one pixel per
+    /// layout pixel.
+    pub fn new(coords: WorldTileCoords, style: impl Into<Arc<Style>>, attempt: u64) -> Self {
+        Self {
+            coords,
+            style: style.into(),
+            attempt,
+            overscaled_zoom: 0,
+            pixel_ratio: 1.0,
+            only_sources: None,
         }
     }
 }
@@ -173,7 +171,7 @@ pub enum SendError {
         operation: &'static str,
         /// Underlying channel or platform error.
         #[source]
-        source: Box<dyn std::error::Error>,
+        source: Box<dyn std::error::Error + Send>,
     },
     /// The result has a routing tag unsupported by this transport.
     #[error("worker transport does not support message tag {tag:?}")]
@@ -184,6 +182,9 @@ pub enum SendError {
     /// The result's payload is incompatible with the transport.
     #[error("worker result has an invalid payload")]
     Payload(#[from] MessageError),
+    /// The call the result belongs to was cancelled; the work producing it can stop.
+    #[error("the call this result belongs to was cancelled")]
+    Abandoned,
 }
 
 /// Allows sending messages from workers to back to the caller.
@@ -251,6 +252,25 @@ pub trait AsyncProcedureCall<K: OffscreenKernel>: 'static {
         input: Input,
         procedure: AsyncProcedure<K, Self::Context>,
     ) -> Result<(), CallError>;
+
+    /// Stops the tracked call with `attempt` if it is still running. A transport that cannot
+    /// reach its worker lets the call finish; the map ignores a result it gave up on.
+    fn cancel(&self, _attempt: u64) {}
+
+    /// Whether results arrived that no [`Self::receive`] has offered to its consumers yet, so
+    /// the next frame has something to apply. A transport that cannot tell answers `false`.
+    ///
+    /// Any receive counts as offering, which holds because every consumer receives in every
+    /// frame; ask between frames.
+    fn has_arrivals(&self) -> bool {
+        false
+    }
+
+    /// The image providers the workers ask, when they share this transport's memory. A
+    /// transport whose workers build their own configuration has none to offer here.
+    fn image_providers(&self) -> Option<&crate::sdf::assets::ImageProviders> {
+        None
+    }
 }
 
 /// Reply sender whose clones share the scheduler-backed APC's receiving channel.
@@ -277,9 +297,14 @@ impl Context for SchedulerContext {
 pub struct SchedulerAsyncProcedureCall<K: OffscreenKernel, S: Scheduler> {
     channel: (Sender<Message>, Receiver<Message>),
     buffer: RefCell<Vec<Message>>,
+    /// Messages [`AsyncProcedureCall::has_arrivals`] moved into `buffer` that no receive has
+    /// offered to a consumer since.
+    unoffered: Cell<bool>,
     scheduler: S,
     phantom_k: PhantomData<K>,
     offscreen_kernel_config: OffscreenKernelConfig,
+    /// Tracked calls still running, by attempt, so a cancelled one can be stopped.
+    running: Arc<Mutex<HashMap<u64, AbortHandle>>>,
 }
 
 impl<K: OffscreenKernel, S: Scheduler> SchedulerAsyncProcedureCall<K, S> {
@@ -288,10 +313,16 @@ impl<K: OffscreenKernel, S: Scheduler> SchedulerAsyncProcedureCall<K, S> {
         Self {
             channel: mpsc::channel(),
             buffer: RefCell::new(Vec::new()),
+            unoffered: Cell::new(false),
             phantom_k: PhantomData,
             scheduler,
             offscreen_kernel_config,
+            running: Arc::default(),
         }
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<u64, AbortHandle>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -300,6 +331,7 @@ impl<K: OffscreenKernel, S: Scheduler> AsyncProcedureCall<K> for SchedulerAsyncP
     type ReceiveIterator<F: FnMut(&Message) -> bool> = IntoIter<Message>;
 
     fn receive<F: FnMut(&Message) -> bool>(&self, mut filter: F) -> Self::ReceiveIterator<F> {
+        self.unoffered.set(false);
         let mut buffer = self.buffer.borrow_mut();
         // Partial and final tile completions must retain the worker's delivery order.
         let mut ret: Vec<_> = buffer.extract_if(.., |message| filter(message)).collect();
@@ -324,19 +356,53 @@ impl<K: OffscreenKernel, S: Scheduler> AsyncProcedureCall<K> for SchedulerAsyncP
     ) -> Result<(), CallError> {
         let sender = self.channel.0.clone();
         let offscreen_kernel_config = self.offscreen_kernel_config.clone();
+        let attempt = input.attempt;
+        let (abort, registration) = AbortHandle::new_pair();
+        self.running().insert(attempt, abort);
+        let running = self.running.clone();
 
-        self.scheduler
-            .schedule(move || async move {
-                tracing::debug!(thread = ?std::thread::current().name(), "processing worker call");
+        let scheduled = self.scheduler.schedule(move || async move {
+            tracing::debug!(thread = ?std::thread::current().name(), "processing worker call");
 
-                let kernel = K::create(offscreen_kernel_config);
-                // A result that cannot be delivered, because the map already shut down, must
-                // not take the worker thread down with it.
-                if let Err(error) = procedure(input, SchedulerContext { sender }, kernel).await {
-                    tracing::warn!(?error, "procedure failed");
-                }
-            })
-            .map_err(CallError::Schedule)
+            let kernel = K::create(offscreen_kernel_config);
+            // A result that cannot be delivered, because the map already shut down, must
+            // not take the worker thread down with it.
+            let call = procedure(input, SchedulerContext { sender }, kernel);
+            match Abortable::new(call, registration).await {
+                Ok(Err(error)) => tracing::warn!(?error, "procedure failed"),
+                Ok(Ok(())) => {}
+                Err(Aborted) => tracing::debug!(attempt, "cancelled worker call stopped"),
+            }
+            running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&attempt);
+        });
+        if scheduled.is_err() {
+            // A rejected factory never runs, so nothing else removes its entry.
+            self.running().remove(&attempt);
+        }
+        scheduled.map_err(CallError::Schedule)
+    }
+
+    fn has_arrivals(&self) -> bool {
+        // The receiver cannot be peeked; buffered messages keep their order ahead of the channel.
+        let mut buffer = self.buffer.borrow_mut();
+        while let Ok(message) = self.channel.1.try_recv() {
+            buffer.push(message);
+            self.unoffered.set(true);
+        }
+        self.unoffered.get()
+    }
+
+    fn cancel(&self, attempt: u64) {
+        if let Some(abort) = self.running().remove(&attempt) {
+            abort.abort();
+        }
+    }
+
+    fn image_providers(&self) -> Option<&crate::sdf::assets::ImageProviders> {
+        Some(&self.offscreen_kernel_config.image_providers)
     }
 }
 

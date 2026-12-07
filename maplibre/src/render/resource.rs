@@ -5,6 +5,8 @@
 pub use buffer::*;
 pub use mipmap::*;
 pub use pipeline::*;
+pub(crate) use pipeline_cache::create_bind_group_layout_cached;
+pub use pipeline_cache::SharedPipelines;
 pub use shader::*;
 pub(crate) use shared::share_gpu;
 pub use surface::*;
@@ -14,6 +16,7 @@ pub use tile_pipeline::*;
 mod buffer;
 mod mipmap;
 mod pipeline;
+mod pipeline_cache;
 mod shader;
 mod shared;
 mod surface;
@@ -27,8 +30,8 @@ pub trait Queue<B> {
     fn write_buffer(&self, buffer: &B, offset: wgpu::BufferAddress, data: &[u8]);
 }
 
-impl Queue<wgpu::Buffer> for wgpu::Queue {
+impl Queue<wgpu::Buffer> for super::upload_queue::UploadQueue {
     fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        self.write_buffer(buffer, offset, data)
+        super::upload_queue::UploadQueue::write_buffer(self, buffer, offset, data)
     }
 }

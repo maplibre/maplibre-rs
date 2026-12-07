@@ -33,6 +33,33 @@ pub(super) struct CollectedSymbol {
     pub vertical: Option<bool>,
     /// Whether the label is the second way of writing a text that has two.
     pub fallback: bool,
+    /// What makes the label a repeat of the others along lines, see [`repeat_key`].
+    pub repeat_key: Option<std::sync::Arc<str>>,
+}
+
+/// What makes two line labels repeats of each other: their text and the images they show,
+/// both those standing in the text as one placeholder each and the icon behind it, so the
+/// same number on an Interstate shield and on a US-route shield are different routes. A
+/// label without text, such as a one-way arrow, has no repeats to keep apart.
+pub(super) fn repeat_key(
+    paint: &SymbolPaint,
+    properties: &FeatureProperties,
+    zoom: f64,
+    atlas: &SymbolAtlas,
+) -> Option<String> {
+    let images = Some(&atlas.icons as &dyn crate::style::expression::ImageSet);
+    let mut key = paint.label_among(properties, zoom, images)?;
+    for section in paint.label_sections_among(properties, zoom, images) {
+        if let Some(image) = section.image {
+            key.push('\u{0}');
+            key.push_str(&image);
+        }
+    }
+    if let Some(icon) = paint.text_among_images("icon-image", properties, zoom, &atlas.icons) {
+        key.push('\u{1}');
+        key.push_str(&icon);
+    }
+    Some(key)
 }
 
 /// Where the labels of a geometry go when they do not follow a line, as GL JS places them:
@@ -74,7 +101,9 @@ pub(super) fn append(
     let start = buffer.indices.len();
     let first_vertex = buffer.vertices.len();
     let mut icon_padding = 0.0_f32;
-    let text = paint.label(&symbol.properties, zoom).unwrap_or_default();
+    let text = paint
+        .label_among(&symbol.properties, zoom, Some(&atlas.icons))
+        .unwrap_or_default();
     if let Some(icon) = paint
         .text_among_images("icon-image", &symbol.properties, zoom, &atlas.icons)
         .and_then(|name| atlas.icons.get(&name))
@@ -94,11 +123,14 @@ pub(super) fn append(
             paint.height_offset("icon", &symbol.properties, zoom)
         };
         let icon_size = paint.number("icon-size", &symbol.properties, zoom, 1.0);
+        // An image whose anchor is not its centre, such as a shield with a banner above its
+        // body, is moved so that the anchor stands where the centre would.
+        let recentre = [icon.metrics[0] / ratio, icon.metrics[1] / ratio];
         let placed = [
-            -width * fractions[0] + offset[0],
-            -height * fractions[1] + offset[1],
-            width * (1.0 - fractions[0]) + offset[0],
-            height * (1.0 - fractions[1]) + offset[1],
+            -width * fractions[0] + offset[0] - recentre[0],
+            -height * fractions[1] + offset[1] - recentre[1],
+            width * (1.0 - fractions[0]) + offset[0] - recentre[0],
+            height * (1.0 - fractions[1]) + offset[1] - recentre[1],
         ];
         let fitted = fit_to_text(paint, symbol, zoom, atlas, [width, height], offset);
         let shift = crate::sdf::translation::tile_translation(paint, "icon", zoom);
@@ -171,8 +203,9 @@ pub(super) fn append(
     }
     // Text collides by the box of its lines, not by the bitmaps of its glyphs, which reach
     // a few pixels beyond it.
-    // A label of images alone has no glyphs to measure, so its box is the layout's.
-    if parts[0].is_none() && symbol.line.is_none() {
+    // A label of images alone, such as a row of road shields along a road, has no glyphs to
+    // measure, so its box is the layout's.
+    if parts[0].is_none() {
         let image = buffer.vertices[first_vertex..]
             .iter()
             .find(|vertex| vertex.a_data[2] == 3);
@@ -211,6 +244,7 @@ pub(super) fn append(
         anchor_sets: laid.anchor_sets,
         text_colors: laid.colors,
         fallback: symbol.fallback,
+        repeat_key: symbol.repeat_key.clone(),
         str: text,
         line: symbol
             .line
@@ -220,6 +254,7 @@ pub(super) fn append(
                 polyline: polyline.clone(),
                 anchor_distance: *distance,
                 glyph_offsets,
+                image_sizes: laid.image_sizes,
                 first_glyph_index,
             }),
     });

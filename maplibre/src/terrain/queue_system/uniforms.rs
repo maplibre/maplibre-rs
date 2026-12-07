@@ -19,16 +19,33 @@ use crate::{
     },
 };
 mod globe;
-#[derive(Default)]
-pub(super) struct TerrainEyeFrame(pub Vec<(WorldTileCoords, TerrainTileUniforms)>);
+mod polar;
+#[derive(Clone, Default)]
+pub(crate) struct TerrainEyeFrame(pub Vec<(WorldTileCoords, TerrainTileUniforms)>);
 
 pub(super) fn replay(
     world: &mut World,
     style: &Style,
     view: &ViewState,
-    queue: &wgpu::Queue,
+    queue: &crate::render::upload_queue::UploadQueue,
 ) -> SystemResult {
     let fog = terrain_fog(style, view);
+    let lighting = world
+        .resources
+        .get::<crate::render::SceneLighting>()
+        .copied()
+        .unwrap_or_default();
+    let drape_mode = world
+        .resources
+        .get::<crate::render::settings::TerrainDrapeMode>()
+        .copied()
+        .or_else(
+            || match world.resources.get::<Eventually<TerrainResources>>() {
+                Some(Initialized(terrain)) => Some(terrain.drape_mode()),
+                _ => None,
+            },
+        )
+        .unwrap_or_default();
     let projection = view.gpu_view_projection();
     if let Some(frame) = world.resources.get_mut::<TerrainEyeFrame>() {
         for (coords, uniform) in &mut frame.0 {
@@ -41,7 +58,7 @@ pub(super) fn replay(
             uniform.fog_range = [fog.near, fog.far, fog.ground_blend, fog.horizon_blend];
             uniform.fog_opacity[0] = fog.opacity;
             uniform.fog_opacity[1] = f32::from(fog.globe);
-            surface_uniforms(uniform, *coords, style, view);
+            surface_uniforms(uniform, *coords, (style, lighting, drape_mode), view);
         }
     }
     if let (Some(frame), Some(Initialized(terrain))) = (
@@ -164,9 +181,14 @@ pub(super) fn tile_uniforms(
             f32::from(textures.drape.is_none()),
             0.0,
         ],
-        edge_heights: Default::default(),
+        edge_index: [0; 4],
         surface_color: [0.0; 4],
         fog_position: [0.0; 4],
+        daylight: [0.0; 4],
+        twilight: [0.0; 4],
+        moonlight: [0.0; 4],
+        procedural_relief: [0.0; 4],
+        procedural_grid: [0.0; 4],
     })
 }
 
@@ -207,13 +229,54 @@ pub(super) struct PreparedTerrain {
     pub(super) sources: Vec<TileSources>,
 }
 
+pub(super) struct SurfaceContext<'a> {
+    style: &'a Style,
+    view_state: &'a ViewState,
+    dem: &'a DemSource,
+    skirts: crate::terrain::TerrainSkirts,
+    lighting: crate::render::SceneLighting,
+    paint_zoom: f64,
+}
+
+/// Captures style, view, DEM and host lighting inputs for preparing terrain tile uniforms.
+pub(super) fn surface_context<'a>(
+    world: &World,
+    style: &'a Style,
+    view_state: &'a ViewState,
+    dem: &'a DemSource,
+) -> SurfaceContext<'a> {
+    let skirts = world.resources.get::<crate::terrain::TerrainSkirts>();
+    let lighting = world
+        .resources
+        .get::<crate::render::SceneLighting>()
+        .copied()
+        .unwrap_or_default();
+    let paint_zoom =
+        crate::vector::upload_system::paint::current_zoom(world, view_state.style_zoom().value());
+    SurfaceContext {
+        style,
+        view_state,
+        dem,
+        skirts: skirts.copied().unwrap_or_default(),
+        lighting,
+        paint_zoom,
+    }
+}
+
 pub(super) fn prepare_tiles(
     targets: (&[TargetSpec], &[Option<WorldTileCoords>]),
-    style: &Style,
-    view_state: &ViewState,
     terrain: &TerrainResources,
-    (dem, skirts): (&DemSource, crate::terrain::TerrainSkirts),
+    tiles: &crate::tcs::tiles::Tiles,
+    ctx: SurfaceContext<'_>,
 ) -> PreparedTerrain {
+    let SurfaceContext {
+        style,
+        view_state,
+        dem,
+        skirts,
+        lighting,
+        paint_zoom,
+    } = ctx;
     let (specs, drape_sources) = targets;
     let zoom = view_state.zoom();
     let gpu_view_projection = view_state.gpu_view_projection();
@@ -248,7 +311,15 @@ pub(super) fn prepare_tiles(
         ) else {
             continue;
         };
-        surface_uniforms(&mut block, spec.coords, style, view_state);
+        let [north_cap, south_cap] =
+            polar::cap_colors(spec.coords, drape_source, style, tiles, paint_zoom);
+        block.edge_index = [0, north_cap, south_cap, 0];
+        surface_uniforms(
+            &mut block,
+            spec.coords,
+            (style, lighting, terrain.drape_mode()),
+            view_state,
+        );
         uniforms.push(block);
         sources.push((dem_coords, spec.coords, drape_source));
     }
@@ -299,10 +370,17 @@ pub(super) fn with_world_copies(
 fn surface_uniforms(
     block: &mut TerrainTileUniforms,
     coords: WorldTileCoords,
-    style: &Style,
+    (style, lighting, drape_mode): (
+        &Style,
+        crate::render::SceneLighting,
+        crate::render::settings::TerrainDrapeMode,
+    ),
     view: &ViewState,
 ) {
     globe::set_uniforms(block, coords, view);
+    block.daylight = lighting.daylight_uniform();
+    block.twilight = lighting.twilight;
+    block.moonlight = lighting.moonlight;
     let color = super::background_clear_color(style);
     block.surface_color = [
         color.r as f32,
@@ -313,4 +391,29 @@ fn surface_uniforms(
     block.relief_strength = if view.has_external_view() { 0.45 } else { 0.0 };
     block.fog_opacity[3] = f32::from(view.has_external_view());
     block.fog_position = view.eye_fog_position(coords).unwrap_or([0.0; 4]);
+    match drape_mode {
+        crate::render::settings::TerrainDrapeMode::ProceduralRelief(relief) => {
+            let tiles_across = 2_f64.powi(i32::from(u8::from(coords.z)));
+            let merc_u =
+                std::f64::consts::PI * (1.0 - 2.0 * ((f64::from(coords.y) + 0.5) / tiles_across));
+            let tile_span_m =
+                (view.body().circumference_meters() / tiles_across / merc_u.cosh()).max(1.0) as f32;
+            block.procedural_relief = [
+                1.0,
+                f32::from(relief.hypsometric),
+                relief.slope_shading,
+                relief.reference_altitude_meters.unwrap_or(0.0),
+            ];
+            block.procedural_grid = [
+                relief.grid_spacing_meters,
+                relief.grid_opacity,
+                f32::from(relief.reference_altitude_meters.is_some()),
+                tile_span_m,
+            ];
+        }
+        crate::render::settings::TerrainDrapeMode::Draped { .. } => {
+            block.procedural_relief = [0.0; 4];
+            block.procedural_grid = [0.0; 4];
+        }
+    }
 }

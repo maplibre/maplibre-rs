@@ -25,6 +25,24 @@ pub enum WebError {
     /// Any other Error
     #[error("JavaScript error: {0}")]
     GenericError(Cow<'static, str>),
+    /// The kernel configuration sent to the tile workers could not be encoded.
+    #[error("encoding the tile workers' kernel configuration failed")]
+    KernelConfigEncoding(#[source] serde_json::Error),
+    /// A tile worker received a kernel configuration it cannot decode.
+    #[error("decoding the tile worker's kernel configuration failed")]
+    KernelConfigDecoding(#[source] serde_json::Error),
+    /// A tile worker received a second kernel configuration.
+    #[error("the tile worker already has a kernel configuration")]
+    KernelConfigAlreadySet,
+    /// A tile worker received a style it cannot decode.
+    #[error("decoding the tile worker's style failed")]
+    StyleDecoding(#[source] serde_json::Error),
+    /// A call names a style revision the tile worker no longer keeps.
+    #[error("the tile worker has no style revision {0}")]
+    StyleRevisionMissing(u64),
+    /// A worker message arrived while the map was reading earlier ones.
+    #[error("worker results are being received; the message cannot be stored")]
+    ReceivedBusy,
 }
 
 impl From<JsValue> for WebError {

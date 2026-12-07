@@ -15,13 +15,21 @@ struct VertexOutput {
 
 @group(2) @binding(0) var scene_depth: texture_2d<f32>;
 
-fn anchor_visibility(clip: vec4<f32>, viewport: vec2<f32>) -> f32 {
+// What a posed glyph's `pose.w` holds before its rise in metres is added; 0 means no pose.
+const POSED_GLYPH: f32 = 65536.0;
+
+fn anchor_visibility(clip: vec4<f32>) -> f32 {
     if clip.w <= 0.0 { return 0.0; }
-    let screen = (clip.xy / clip.w * vec2<f32>(0.5,-0.5) + vec2<f32>(0.5)) * viewport;
-    let pixel = clamp(vec2<i32>(screen),vec2<i32>(0),vec2<i32>(textureDimensions(scene_depth))-vec2<i32>(1));
+    // The snapshot holds one texel per device pixel of the whole target, which on a denser
+    // display is not the viewport's layout pixel.
+    let size = vec2<i32>(textureDimensions(scene_depth));
+    let screen = (clip.xy / clip.w * vec2<f32>(0.5,-0.5) + vec2<f32>(0.5)) * vec2<f32>(size);
+    let pixel = vec2<i32>(floor(screen));
+    // An anchor off the target has no depth of its own to be judged by; the edge holds other ground.
+    if any(pixel < vec2<i32>(0)) || any(pixel >= size) { return 1.0; }
     // A pixel covers a footprint; the farthest adjacent sample avoids self-occluding a ground anchor.
     var surface = textureLoad(scene_depth,pixel,0).r;
-    let limit = vec2<i32>(textureDimensions(scene_depth))-vec2<i32>(1);
+    let limit = size-vec2<i32>(1);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             surface = min(surface,textureLoad(scene_depth,clamp(pixel+vec2<i32>(x,y),vec2<i32>(0),limit),0).r);
@@ -49,7 +57,8 @@ fn main(
     @location(11) viewport_height: f32,
     @location(12) feature: vec2<f32>,
     // For a glyph placed along a line: the offset of its centre from the vertex anchor in tile
-    // units, its direction, and 1 when it has such a pose.
+    // units, its direction, and POSED_GLYPH plus how far the ground under it rises above the
+    // ground under the label's anchor, in metres.
     @location(14) pose: vec4<f32>,
     // Fill colour, halo colour, and size, halo width, halo blur and opacity of this feature.
     @location(10) style_fill: vec4<f32>,
@@ -62,15 +71,23 @@ fn main(
     let metrics = style_metrics;
     let alignment = select(symbol.icon_layout, symbol.text_layout, is_text);
     let anchor = vec2<f32>(a_pos_offset.xy) + select(vec2<f32>(0.0), pose.xy, has_pose);
-    let elevation = feature.y * alignment.w + bitcast<f32>(a_pixeloffset.z);
+    let label_elevation = feature.y * alignment.w + bitcast<f32>(a_pixeloffset.z);
+    // A glyph along a line lies on the ground under it, so a label climbing a slope lies on it.
+    let elevation = label_elevation + select(0.0, pose.w - POSED_GLYPH, has_pose) * alignment.w;
     let transform = mat4x4<f32>(translate1, translate2, translate3, translate4);
     let projected = project_tile_position_3d(vec3<f32>(anchor, elevation), transform, tile_mercator_coords);
-    let distance_ratio = select(projection.transition_and_padding.y / max(projected.clip_position.w, 1e-6),
-        projected.clip_position.w / max(projection.transition_and_padding.y, 1e-6), alignment.x > 0.5);
-    // A tracked eye changes direction independently of map zoom. Viewport labels
+    // Every glyph of a label takes the size its anchor's depth gives, as GL JS sizes them, so
+    // a label along a receding line keeps one size and the spacing placement gave it.
+    let label_clip = select(projected.clip_position, project_tile_position_3d(
+        vec3<f32>(vec2<f32>(a_pos_offset.xy), label_elevation), transform, tile_mercator_coords).clip_position,
+        has_pose);
+    let label_w = label_clip.w;
+    let distance_ratio = select(projection.transition_and_padding.y / max(label_w, 1e-6),
+        label_w / max(projection.transition_and_padding.y, 1e-6), alignment.x > 0.5);
+    // A free or tracked eye changes direction independently of map zoom. Viewport labels
     // retain their angular size; map-aligned text gets perspective from its geometry.
     let perspective_ratio = select(clamp(0.5 + 0.5 * distance_ratio, 0.0, 4.0),
-        1.0, projection.transition_and_padding.w > 0.5);
+        1.0, projection.globe_circle.z > 0.5 || projection.transition_and_padding.w > 0.5);
     let size = metrics.x * perspective_ratio;
     let scale = select(size, size / 24.0, is_text);
     var world_angle = 0.0;
@@ -89,8 +106,13 @@ fn main(
     let anchor_angle = select(0.0, bitcast<f32>(a_pixeloffset.w), alignment.y > 0.5);
     var angle = alignment.z + select(anchor_angle, pose.z, has_pose);
     if alignment.y > 0.5 {
-        let tangent = project_tile_position_3d(vec3<f32>(anchor + vec2<f32>(cos(angle), sin(angle)) * 16.0, elevation), transform, tile_mercator_coords).clip_position;
-        let delta = (tangent.xy / tangent.w - projected.clip_position.xy / projected.clip_position.w)
+        // The screen direction of the line: its analytic tangent carried through the
+        // perspective divide. Subtracting two projected points a few metres apart loses the
+        // direction to f32 rounding in a close view of the globe.
+        let clip = projected.clip_position;
+        let tangent = project_tile_tangent_3d(vec3<f32>(anchor, elevation),
+            vec2<f32>(cos(angle), sin(angle)), transform, tile_mercator_coords);
+        let delta = (tangent.xy * clip.w - clip.xy * tangent.w) / (clip.w * clip.w)
             * vec2<f32>(viewport_width, -viewport_height);
         if alignment.x < 0.5 { angle = atan2(delta.y, delta.x); }
         let keep_upright = select(symbol.placement.w, symbol.placement.z, is_text);
@@ -131,7 +153,9 @@ fn main(
         let depth_radius = abs(x.w - projected.clip_position.w) + abs(y.w - projected.clip_position.w);
         near_visibility = select(0.0,1.0,projected.clip_position.w - depth_radius > 0.0);
     }
-    let visibility = feature.x * metrics.w * near_visibility * anchor_visibility(projected.clip_position,vec2<f32>(viewport_width,viewport_height));
+    // A label is hidden or faded as a whole, judged at its anchor as GL JS judges it, so ground
+    // under one glyph never takes part of a word and glyphs do not flicker one by one.
+    let visibility = feature.x * metrics.w * near_visibility * anchor_visibility(label_clip);
     // Hidden geometry must not cross the eye plane and produce unbounded clipped triangles.
     if visibility <= 0.0 || projected.clip_position.w <= 0.0 { position = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
     return VertexOutput(vec2<f32>(a_data.xy) / symbol.atlas.xy, a_data.z, size,

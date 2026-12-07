@@ -2,7 +2,7 @@
 
 #![deny(missing_docs)]
 
-use std::{borrow::Cow, collections::HashMap};
+use std::sync::Arc;
 
 use downcast_rs::{impl_downcast, Downcast};
 use thiserror::Error;
@@ -10,10 +10,7 @@ use thiserror::Error;
 use crate::{
     context::MapContext,
     define_label,
-    tcs::system::{
-        heap::live_bytes, stage::SystemStage, timings::FrameTimings, IntoSystemContainer,
-        SystemError,
-    },
+    tcs::system::{stage::SystemStage, timings, IntoSystemContainer, SystemError},
 };
 
 /// A stage that succeeds without reading or changing the frame context.
@@ -21,77 +18,6 @@ pub struct NopStage;
 
 impl Stage for NopStage {
     fn run(&mut self, _context: &mut MapContext) -> StageResult {
-        Ok(())
-    }
-}
-
-/// Defines a sequence of default-constructible stages, run in declaration order.
-/// The first error stops execution and is returned without rolling back earlier stages.
-///
-/// ```
-/// #![deny(missing_docs)]
-/// //! An application frame composed from two schedules.
-/// maplibre::multi_stage!(FrameStages,
-///     first: maplibre::schedule::Schedule,
-///     second: maplibre::schedule::Schedule
-/// );
-/// # fn main() { let _stages = FrameStages::default(); }
-/// ```
-#[macro_export]
-macro_rules! multi_stage {
-    ($multi_stage:ident, $($stage:ident: $stage_ty:ty),*) => {
-        /// Runs its stages in declaration order and returns the first error.
-        pub struct $multi_stage {
-            $($stage: $stage_ty),*
-        }
-
-        impl $crate::schedule::Stage for $multi_stage {
-            fn run(
-                &mut self,
-                context: &mut $crate::context::MapContext,
-            ) -> $crate::schedule::StageResult {
-                $($crate::schedule::Stage::run(&mut self.$stage, context)?;)*
-                Ok(())
-            }
-        }
-
-        impl ::core::default::Default for $multi_stage {
-            fn default() -> Self {
-                $multi_stage {
-                     $($stage: <$stage_ty as ::core::default::Default>::default()),*
-                }
-            }
-        }
-    };
-}
-
-/// Runs a fixed-size array of stages in order, stopping at the first error.
-pub struct MultiStage<const I: usize, S>
-where
-    S: Stage,
-{
-    stages: [S; I],
-}
-
-impl<const I: usize, S> MultiStage<I, S>
-where
-    S: Stage,
-{
-    /// Takes ownership of stages in their execution order.
-    pub fn new(stages: [S; I]) -> Self {
-        Self { stages }
-    }
-}
-
-impl<const I: usize, S> Stage for MultiStage<I, S>
-where
-    S: Stage,
-{
-    fn run(&mut self, context: &mut MapContext) -> StageResult {
-        for stage in self.stages.iter_mut() {
-            stage.run(context)?
-        }
-
         Ok(())
     }
 }
@@ -107,6 +33,20 @@ pub enum StageError {
     System(#[from] SystemError),
 }
 
+/// A stage could not be added, found or extended.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleError {
+    /// A stage with this label already exists.
+    #[error("stage {0} already exists")]
+    DuplicateStage(String),
+    /// No stage has this label.
+    #[error("stage {0} does not exist")]
+    MissingStage(String),
+    /// Systems can only be added to a `SystemStage`, and this stage is absent or another kind.
+    #[error("stage {0} does not exist or does not run systems")]
+    NotASystemStage(String),
+}
+
 /// Completion status of a stage; an error prevents subsequent stages from running.
 pub type StageResult = Result<(), StageError>;
 
@@ -120,12 +60,31 @@ pub trait Stage: Downcast {
 impl_downcast!(Stage);
 
 /// Owns labeled stages and runs them in insertion order against one mutable frame context.
-/// A stage error stops that run without rolling back earlier stages. Schedules can be nested
-/// because they also implement [`Stage`].
+/// A stage error skips the later stages, except those marked with
+/// [`Schedule::run_after_failure`], without rolling back earlier stages; the first error is
+/// returned. Schedules can be nested because they also implement [`Stage`].
 #[derive(Default)]
 pub struct Schedule {
-    stages: HashMap<BoxedStageLabel, Box<dyn Stage>>,
-    stage_order: Vec<BoxedStageLabel>,
+    entries: Vec<Entry>,
+}
+
+struct Entry {
+    label: BoxedStageLabel,
+    /// The label's name in frame timings, formatted once when the stage is added.
+    name: Arc<str>,
+    stage: Box<dyn Stage>,
+    after_failure: bool,
+}
+
+impl Entry {
+    fn new(label: BoxedStageLabel, stage: Box<dyn Stage>) -> Self {
+        Self {
+            name: format!("{label:?}").into(),
+            label,
+            stage,
+            after_failure: false,
+        }
+    }
 }
 
 impl Schedule {
@@ -137,28 +96,23 @@ impl Schedule {
     /// # use maplibre::schedule::{Schedule, NopStage};
     /// #
     /// # let mut schedule = Schedule::default();
-    /// schedule.add_stage("my_stage", NopStage);
+    /// schedule.add_stage("my_stage", NopStage)?;
+    /// # Ok::<(), maplibre::schedule::ScheduleError>(())
     /// ```
-    ///
-    /// # Panics
-    /// Panics if the label is already registered.
-    pub fn add_stage<S: Stage>(&mut self, label: impl StageLabel, stage: S) -> &mut Self {
-        let label: Box<dyn StageLabel> = Box::new(label);
-        self.stage_order.push(label.clone());
-        let prev = self.stages.insert(label.clone(), Box::new(stage));
-        assert!(prev.is_none(), "Stage already exists: {label:?}.");
-        self
+    pub fn add_stage<S: Stage>(
+        &mut self,
+        label: impl StageLabel,
+        stage: S,
+    ) -> Result<&mut Self, ScheduleError> {
+        let index = self.entries.len();
+        self.insert(index, Box::new(label), Box::new(stage))
     }
 
     /// Drops the stage with `label` and removes it from the execution order.
-    ///
-    /// # Panics
-    /// Panics if the label is absent.
-    pub fn remove_stage(&mut self, label: impl StageLabel) -> &mut Self {
-        let remove: Box<dyn StageLabel> = Box::new(label);
-        self.stages.remove(&remove).expect("stage not found");
-        self.stage_order.retain(|label| label != &remove);
-        self
+    pub fn remove_stage(&mut self, label: impl StageLabel) -> Result<&mut Self, ScheduleError> {
+        let index = self.existing(&label)?;
+        self.entries.remove(index);
+        Ok(self)
     }
 
     /// Adds the given `stage` immediately after the `target` stage.
@@ -169,32 +123,18 @@ impl Schedule {
     /// # use maplibre::schedule::{Schedule, NopStage};
     /// #
     /// # let mut schedule = Schedule::default();
-    /// # schedule.add_stage("target_stage", NopStage);
-    /// schedule.add_stage_after("target_stage", "my_stage", NopStage);
+    /// # schedule.add_stage("target_stage", NopStage)?;
+    /// schedule.add_stage_after("target_stage", "my_stage", NopStage)?;
+    /// # Ok::<(), maplibre::schedule::ScheduleError>(())
     /// ```
-    ///
-    /// # Panics
-    /// Panics if the target is absent or the new label is already registered.
     pub fn add_stage_after<S: Stage>(
         &mut self,
         target: impl StageLabel,
         label: impl StageLabel,
         stage: S,
-    ) -> &mut Self {
-        let label: Box<dyn StageLabel> = Box::new(label);
-        let target = &target as &dyn StageLabel;
-        let target_index = self
-            .stage_order
-            .iter()
-            .enumerate()
-            .find(|(_i, stage_label)| &***stage_label == target)
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| panic!("Target stage does not exist: {target:?}."));
-
-        self.stage_order.insert(target_index + 1, label.clone());
-        let prev = self.stages.insert(label.clone(), Box::new(stage));
-        assert!(prev.is_none(), "Stage already exists: {label:?}.");
-        self
+    ) -> Result<&mut Self, ScheduleError> {
+        let index = self.existing(&target)? + 1;
+        self.insert(index, Box::new(label), Box::new(stage))
     }
 
     /// Adds the given `stage` immediately before the `target` stage.
@@ -205,69 +145,36 @@ impl Schedule {
     /// # use maplibre::schedule::{Schedule, NopStage};
     /// #
     /// # let mut schedule = Schedule::default();
-    /// # schedule.add_stage("target_stage", NopStage);
-    /// #
-    /// schedule.add_stage_before("target_stage", "my_stage", NopStage);
+    /// # schedule.add_stage("target_stage", NopStage)?;
+    /// schedule.add_stage_before("target_stage", "my_stage", NopStage)?;
+    /// # Ok::<(), maplibre::schedule::ScheduleError>(())
     /// ```
-    ///
-    /// # Panics
-    /// Panics if the target is absent or the new label is already registered.
     pub fn add_stage_before<S: Stage>(
         &mut self,
         target: impl StageLabel,
         label: impl StageLabel,
         stage: S,
-    ) -> &mut Self {
-        let label: Box<dyn StageLabel> = Box::new(label);
-        let target = &target as &dyn StageLabel;
-        let target_index = self
-            .stage_order
-            .iter()
-            .enumerate()
-            .find(|(_i, stage_label)| &***stage_label == target)
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| panic!("Target stage does not exist: {target:?}."));
-
-        self.stage_order.insert(target_index, label.clone());
-        let prev = self.stages.insert(label.clone(), Box::new(stage));
-        assert!(prev.is_none(), "Stage already exists: {label:?}.");
-        self
+    ) -> Result<&mut Self, ScheduleError> {
+        let index = self.existing(&target)?;
+        self.insert(index, Box::new(label), Box::new(stage))
     }
 
-    /// Fetches the [`Stage`] of type `T` marked with `label`, then executes the provided
-    /// `func` passing the fetched stage to it as an argument.
-    ///
-    /// The `func` argument should be a function or a closure that accepts a mutable reference
-    /// to a struct implementing `Stage` and returns the same type. That means that it should
-    /// also assume that the stage has already been fetched successfully.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # use maplibre::schedule::{Schedule, NopStage};
-    /// # let mut schedule = Schedule::default();
-    ///
-    /// # schedule.add_stage("my_stage", NopStage);
-    /// #
-    /// schedule.stage("my_stage", |stage: &mut NopStage| {
-    ///     // modify stage
-    ///     stage
-    /// });
-    /// ```
-    ///
-    /// # Panics
-    ///
-    /// Panics if `label` refers to a non-existing stage, or if it's not of type `T`.
-    pub fn stage<T: Stage, F: FnOnce(&mut T) -> &mut T>(
+    fn insert(
         &mut self,
-        label: impl StageLabel,
-        func: F,
-    ) -> &mut Self {
-        let stage = self.get_stage_mut::<T>(&label).unwrap_or_else(move || {
-            panic!("stage '{label:?}' does not exist or is the wrong type")
-        });
-        func(stage);
-        self
+        index: usize,
+        label: BoxedStageLabel,
+        stage: Box<dyn Stage>,
+    ) -> Result<&mut Self, ScheduleError> {
+        if self.position(&*label).is_some() {
+            return Err(ScheduleError::DuplicateStage(format!("{label:?}")));
+        }
+        self.entries.insert(index, Entry::new(label, stage));
+        Ok(self)
+    }
+
+    fn existing(&self, label: &dyn StageLabel) -> Result<usize, ScheduleError> {
+        self.position(label)
+            .ok_or_else(|| ScheduleError::MissingStage(format!("{label:?}")))
     }
 
     /// Returns a shared reference to the stage identified by `label`, if it exists.
@@ -280,14 +187,15 @@ impl Schedule {
     /// # use maplibre::schedule::{Schedule, NopStage};
     /// #
     /// # let mut schedule = Schedule::default();
-    /// # schedule.add_stage("my_stage", NopStage);
+    /// # schedule.add_stage("my_stage", NopStage).expect("new stage");
     /// #
     /// let stage = schedule.get_stage::<NopStage>(&"my_stage").unwrap();
     /// ```
     pub fn get_stage<T: Stage>(&self, label: &dyn StageLabel) -> Option<&T> {
-        self.stages
-            .get(label)
-            .and_then(|stage| stage.downcast_ref::<T>())
+        self.entries
+            .iter()
+            .find(|entry| &*entry.label == label)
+            .and_then(|entry| entry.stage.downcast_ref::<T>())
     }
 
     /// Returns a unique, mutable reference to the stage identified by `label`, if it exists.
@@ -300,62 +208,81 @@ impl Schedule {
     /// # use maplibre::schedule::{Schedule, NopStage};
     /// #
     /// # let mut schedule = Schedule::default();
-    /// # schedule.add_stage("my_stage", NopStage);
+    /// # schedule.add_stage("my_stage", NopStage).expect("new stage");
     /// #
     /// let stage = schedule.get_stage_mut::<NopStage>(&"my_stage").unwrap();
     /// ```
     pub fn get_stage_mut<T: Stage>(&mut self, label: &dyn StageLabel) -> Option<&mut T> {
-        self.stages
-            .get_mut(label)
-            .and_then(|stage| stage.downcast_mut::<T>())
+        self.entries
+            .iter_mut()
+            .find(|entry| &*entry.label == label)
+            .and_then(|entry| entry.stage.downcast_mut::<T>())
     }
 
-    /// Executes stages in order until one fails; completed mutations remain in the context.
+    /// Executes stages in order; after a failure only stages marked with
+    /// [`Self::run_after_failure`] run. Completed mutations remain in the context.
     pub fn run_once(&mut self, context: &mut MapContext) -> StageResult {
         self.run_stages(context, |_| true)
     }
 
-    /// Runs the selected stages, preserving their declared order.
+    /// Runs the selected stages, preserving their declared order, and records each stage's
+    /// time in the [`timings::FrameTimings`].
     pub(crate) fn run_stages(
         &mut self,
         context: &mut MapContext,
         include: impl Fn(&dyn StageLabel) -> bool,
     ) -> StageResult {
-        for label in &self.stage_order {
-            if !include(&**label) {
+        let mut failure = None;
+        for entry in &mut self.entries {
+            if !include(&*entry.label) {
+                continue;
+            }
+            // After a failure only the stages that release the frame's state still run, so
+            // the next frame starts clean.
+            if failure.is_some() && !entry.after_failure {
                 continue;
             }
             #[cfg(feature = "trace")]
-            let _stage_span = tracing::info_span!("stage", name = ?label).entered();
-            let stage = self.stages.get_mut(label).unwrap(); // TODO: Remove unwrap
-            let started = instant::Instant::now();
-            let heap_before = live_bytes();
-            stage.run(context)?;
-            let spent = started.elapsed();
-            let grown = live_bytes() - heap_before;
-            let timings = context.world.resources.get_or_init_mut::<FrameTimings>();
-            timings.record(Cow::Owned(format!("stage {label:?}")), spent);
-            timings.record_growth(Cow::Owned(format!("stage {label:?}")), grown);
+            let _stage_span = tracing::info_span!("stage", name = entry.name.as_ref()).entered();
+            let (result, spent) =
+                timings::measure(context, &entry.name, |context| entry.stage.run(context));
+            timings::stage_finished(&mut context.world, entry.name.clone(), spent);
+            if let Err(error) = result {
+                if failure.is_none() {
+                    failure = Some(error);
+                } else {
+                    tracing::error!(%error, stage = entry.name.as_ref(), "stage failed after an earlier failure");
+                }
+            }
         }
-        context
-            .world
-            .resources
-            .get_or_init_mut::<FrameTimings>()
-            .end_frame();
-        Ok(())
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn position(&self, label: &dyn StageLabel) -> Option<usize> {
+        self.entries.iter().position(|entry| &*entry.label == label)
+    }
+
+    /// Marks the stage with `label` to run even when an earlier stage of the same update
+    /// failed, for stages that release per-frame state.
+    pub fn run_after_failure(
+        &mut self,
+        label: impl StageLabel,
+    ) -> Result<&mut Self, ScheduleError> {
+        let index = self.existing(&label)?;
+        self.entries[index].after_failure = true;
+        Ok(self)
     }
 
     /// Drops all stages and their labels without changing the frame context.
     pub fn clear(&mut self) {
-        self.stage_order.clear();
-        self.stages.clear();
+        self.entries.clear();
     }
 
     /// Iterates over all of schedule's stages and their labels, in execution order.
     pub fn iter_stages(&self) -> impl Iterator<Item = (&dyn StageLabel, &dyn Stage)> {
-        self.stage_order
+        self.entries
             .iter()
-            .map(move |label| (&**label, &*self.stages[label]))
+            .map(|entry| (&*entry.label, &*entry.stage))
     }
 
     /// Adds a system to the [`Stage`] identified by `stage_label`.
@@ -369,26 +296,23 @@ impl Schedule {
     /// # use maplibre::tcs::system::SystemError;
     /// #
     /// # let mut schedule = Schedule::default();
-    /// # schedule.add_stage("my_stage", SystemStage::default());
+    /// # schedule.add_stage("my_stage", SystemStage::default())?;
     /// # fn my_system(context: &mut MapContext) -> Result<(), SystemError> { Ok(()) }
     /// #
-    /// schedule.add_system_to_stage("my_stage", my_system);
+    /// schedule.add_system_to_stage("my_stage", my_system)?;
+    /// # Ok::<(), maplibre::schedule::ScheduleError>(())
     /// ```
     ///
-    /// # Panics
-    /// Panics if the label is absent or names a stage other than `SystemStage`.
     pub fn add_system_to_stage(
         &mut self,
         stage_label: impl StageLabel,
         system: impl IntoSystemContainer,
-    ) -> &mut Self {
+    ) -> Result<&mut Self, ScheduleError> {
         let stage = self
             .get_stage_mut::<SystemStage>(&stage_label)
-            .unwrap_or_else(move || {
-                panic!("Stage '{stage_label:?}' does not exist or is not a SystemStage")
-            });
+            .ok_or_else(|| ScheduleError::NotASystemStage(format!("{stage_label:?}")))?;
         stage.add_system(system);
-        self
+        Ok(self)
     }
 }
 

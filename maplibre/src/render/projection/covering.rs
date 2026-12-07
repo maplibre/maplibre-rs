@@ -9,8 +9,8 @@ use crate::{
         globe::{
             covering::{TileElevationProvider, TileElevationRange},
             covering_tiles::{
-                covering_tiles_with_history, elevation_for_tile_culling, GlobeCoveringOptions,
-                SourceZoomRange, ZoomRounding,
+                covering_tiles_with_history, elevation_for_tile_culling, lod::LodContext, FarPlane,
+                GlobeCoveringOptions, SourceZoomRange, ZoomRounding,
             },
         },
         lod_history::LodHistory,
@@ -48,6 +48,11 @@ pub struct CoveringRequest {
     pub rounding: ZoomRounding,
     /// Levels the source serves.
     pub zoom_range: SourceZoomRange,
+    /// Whether the tiles carry the terrain surface. Its silhouette against the sky runs
+    /// across the line of sight, so a free-globe pose draws it at the detail its screen
+    /// resolves out to the ground beyond its horizon; textures lie on the ground and
+    /// foreshorten with it, so other requests keep GL JS's levels.
+    pub surface: bool,
 }
 
 impl CoveringRequest {
@@ -58,6 +63,7 @@ impl CoveringRequest {
             requested_zoom: zoom,
             rounding: ZoomRounding::Floor,
             zoom_range: SourceZoomRange::default(),
+            surface: false,
         }
     }
 
@@ -76,6 +82,7 @@ impl CoveringRequest {
             requested_zoom: zoom + (TILE_SIZE / tile_size).log2(),
             rounding: ZoomRounding::Round,
             zoom_range,
+            surface: false,
         }
     }
 }
@@ -100,6 +107,7 @@ impl CoveringRequest {
             requested_zoom,
             rounding: ZoomRounding::Floor,
             zoom_range,
+            surface: true,
         }
     }
 }
@@ -112,12 +120,17 @@ pub fn terrain_region(
     dem_tile_size: u32,
     padding: ViewStatePadding,
 ) -> Result<Option<ViewRegion>, ProjectionStateError> {
-    covering_region(
+    let history = world
+        .resources
+        .get::<FrameLodHistory>()
+        .map(|history| &history.terrain);
+    covering_region_with_history(
         style,
         view_state,
         world,
         CoveringRequest::terrain(view_state.zoom().value(), f64::from(dem_tile_size)),
         padding,
+        history,
     )
 }
 
@@ -251,7 +264,6 @@ fn covering_region_with_history(
     padding: ViewStatePadding,
     history: Option<&LodHistory>,
 ) -> Result<Option<ViewRegion>, ProjectionStateError> {
-    let history = history.filter(|_| view_state.has_external_view());
     if !request.zoom_range.serves(request.level) {
         return Ok(None);
     }
@@ -318,7 +330,29 @@ fn globe_view_region(
         max_meters: elevation_for_tile_culling(&camera, view_state.center_elevation()),
     };
     let elevation = tile_elevation(style, world, fallback);
-    let tiles = covering_tiles_with_history(&camera, options, elevation.as_ref(), history)
+    // Both free-globe poses and host-supplied external views stand where the eye is placed,
+    // often near the ground and looking toward the horizon or distant mountains.
+    let pose = view_state.pose_view().is_some() || view_state.has_external_view();
+    let reach = if pose && request.surface {
+        let level_offset = request.requested_zoom - view_state.zoom().value();
+        let lod = if let Some(focal) = view_state.external_lod_focal_pixels() {
+            LodContext::screen_resolution_focal(
+                &camera,
+                focal,
+                level_offset,
+                nadir_ground_elevation(style, world, &camera),
+            )
+        } else {
+            LodContext::screen_resolution(&camera, view_state.height(), level_offset)
+        };
+        (lod, FarPlane::HighestGround)
+    } else {
+        (
+            LodContext::new(&camera, request.requested_zoom),
+            FarPlane::Horizon,
+        )
+    };
+    let tiles = covering_tiles_with_history(&camera, options, reach, elevation.as_ref(), history)
         .map_err(|source| ProjectionStateError::GlobeCovering { source })?;
     Ok(Some(ViewRegion::from_tiles(tiles, visible_level, 512)))
 }
@@ -367,80 +401,33 @@ fn tile_elevation<'a>(
     }
 }
 
-/// Selects Mercator tiles: the ground-plane bounding box for flat views, or frustum culling
-/// with distance-based zoom once terrain is on or the pitch exceeds GL JS's constant-zoom limit.
-fn mercator_view_region(
+fn nadir_ground_elevation(
     style: &Style,
-    view_state: &ViewState,
     world: &World,
-    request: CoveringRequest,
-    padding: ViewStatePadding,
-    history: Option<&LodHistory>,
-) -> Result<Option<ViewRegion>, ProjectionStateError> {
-    let visible_level = request.level;
-    let pitch_degrees = view_state.camera().get_pitch().0.to_degrees().abs();
-    let fov_degrees = view_state.field_of_view().0.to_degrees();
-    let needs_frustum = view_state.has_external_view()
-        || style.terrain.is_some()
-        || pitch_degrees > max_constant_zoom_pitch(fov_degrees);
-    if !needs_frustum {
-        return Ok(view_state.create_view_region(visible_level, padding));
-    }
-    let elevation = tile_elevation(
-        style,
-        world,
-        mercator_elevation_range(view_state, pitch_degrees, fov_degrees),
-    );
-    let tiles = mercator_covering_tiles(
-        view_state,
-        MercatorCoveringOptions {
-            zoom: visible_level,
-            requested_zoom: request.requested_zoom,
-            variable_zoom: true,
-            rounding: request.rounding,
-            zoom_range: request.zoom_range,
-            padding: match padding {
-                ViewStatePadding::Loose => 1,
-                ViewStatePadding::Tight => 0,
-            },
-            world_copies: if !view_state.has_external_view() {
-                3
-            } else {
-                0
-            },
-            max_tiles: 512,
-        },
-        elevation.as_ref(),
-        history,
-    )
-    .map_err(|source| ProjectionStateError::MercatorCovering { source })?;
-    Ok(Some(ViewRegion::from_tiles(tiles, visible_level, 512)))
+    camera: &crate::projection::globe::camera::GlobeCameraState,
+) -> f64 {
+    let Some(index) = world
+        .resources
+        .get::<TerrainCoverageIndex>()
+        .filter(|_| style.terrain.is_some())
+    else {
+        return 0.0;
+    };
+    let nadir = crate::projection::globe::unit_sphere_to_lat_lon(camera.camera_position());
+    let x = nadir.longitude / 360.0 + 0.5;
+    let y = (1.0 - nadir.latitude.to_radians().tan().asinh() / std::f64::consts::PI) * 0.5;
+    index
+        .loaded_ground_cached(
+            &world.tiles,
+            x,
+            y,
+            crate::terrain::coverage::DemDetail::Finest,
+        )
+        .unwrap_or(0.0)
 }
 
-/// Pitch above which GL JS varies zoom per tile: 78.5 degrees minus half the field of view,
-/// clamped to 60 degrees.
-pub(super) fn max_constant_zoom_pitch(fov_degrees: f64) -> f64 {
-    (78.5 - fov_degrees / 2.0).clamp(0.0, 60.0)
-}
-
-/// Elevation range of the tile boxes without terrain: the center elevation plus GL JS's
-/// feature-height allowance near the horizon.
-pub(super) fn mercator_elevation_range(
-    view_state: &ViewState,
-    pitch_degrees: f64,
-    fov_degrees: f64,
-) -> TileElevationRange {
-    let bottom_edge_above_horizontal =
-        MAX_MERCATOR_HORIZON_DEGREES - pitch_degrees - fov_degrees * 0.5;
-    let proximity = ((TILE_CULLING_HORIZON_ONSET_DEGREES - bottom_edge_above_horizontal)
-        / TILE_CULLING_HORIZON_ONSET_DEGREES)
-        .clamp(0.0, 1.0);
-    let elevation = view_state.center_elevation() + proximity * ASSUMED_MAX_FEATURE_HEIGHT_METERS;
-    TileElevationRange {
-        min_meters: elevation.min(0.0),
-        max_meters: elevation.max(0.0),
-    }
-}
-
+mod mercator;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+use mercator::mercator_view_region;

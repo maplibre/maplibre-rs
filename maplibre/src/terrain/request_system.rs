@@ -11,12 +11,14 @@ use crate::{
             AsyncProcedureCall, AsyncProcedureFuture, AttemptContext, Context, Input,
             ProcedureError,
         },
+        frame_style::FrameStyle,
         tile_backpressure::request_budget,
         tile_retry::{self, RequestDisposition, RequestKind, TileRequestOutcome},
         tile_sources::missing_tile_fallback,
     },
     kernel::Kernel,
     render::view_state::ViewStatePadding,
+    style::Style,
     tcs::{
         system::{System, SystemError, SystemResult},
         tiles::Tiles,
@@ -114,18 +116,29 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
+        tile_retry::stop_cancelled(world, self.kernel.apc());
         let Some(dem) = dem_source(style) else {
             return Ok(());
         };
-        let Some(view_region) = crate::render::projection::terrain_region(
-            style,
-            view_state,
-            world,
-            dem.tile_size,
-            ViewStatePadding::Tight,
-        )?
-        else {
-            return Ok(());
+        let multi = world
+            .resources
+            .get::<crate::render::eye_covering::MultiViewExtractCovering>()
+            .filter(|m| m.active)
+            .cloned();
+        let terrain_tiles = if let Some(multi) = &multi {
+            multi.terrain_tiles.clone()
+        } else {
+            let Some(view_region) = crate::render::projection::terrain_region(
+                style,
+                view_state,
+                world,
+                dem.tile_size,
+                ViewStatePadding::Tight,
+            )?
+            else {
+                return Ok(());
+            };
+            view_region.iter().collect()
         };
 
         let mut requested = HashSet::new();
@@ -141,7 +154,7 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             .map(|requests| requests.0.clone())
             .unwrap_or_default();
         let mut wanted = request_order(
-            view_region.iter().chain(drapes),
+            terrain_tiles.into_iter().chain(drapes),
             &world.tiles,
             dem.minzoom,
             dem.maxzoom,
@@ -152,6 +165,7 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             dem.minzoom,
             dem.maxzoom,
         ));
+        let mut frame_style = FrameStyle::new(style);
         for coords in wanted {
             if coords.build_quad_key().is_none() || !requested.insert(coords) {
                 continue;
@@ -163,11 +177,19 @@ impl<E: Environment, T: DemTransferables> System for RequestSystem<E, T> {
             }
             // The rest wait for a later frame, once tiles in flight have landed.
             if budget == 0 {
-                break;
+                continue;
             }
             budget -= 1;
-            self.request(coords, style, world)?;
+            // One rejected tile must not cost the frame its other tiles.
+            if let Err(error) = self.request(coords, &mut frame_style, world) {
+                tracing::warn!(%error, "tile request rejected; a later frame requests the tile again");
+                crate::render::frame_signals::keep_animating(world);
+            }
         }
+        if let Some(multi) = &multi {
+            requested.extend(multi.skipped_wanted_dem.iter().copied());
+        }
+        tile_retry::want(world, RequestKind::Dem, &requested);
 
         Ok(())
     }
@@ -177,7 +199,7 @@ impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
     fn request(
         &self,
         coords: WorldTileCoords,
-        style: &crate::style::Style,
+        style: &mut FrameStyle,
         world: &mut crate::tcs::world::World,
     ) -> SystemResult {
         let exists = world.tiles.query::<&DemTileComponent>(coords).is_some();
@@ -188,12 +210,7 @@ impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
         self.kernel
             .apc()
             .call(
-                Input::TrackedTileRequest {
-                    attempt,
-                    coords,
-                    style: style.clone(),
-                    overscaled_zoom: 0,
-                },
+                Input::new(coords, style.share(Style::clone), attempt),
                 fetch_dem_apc::<E::OffscreenKernelEnvironment, T, _>,
             )
             .map_err(|source| SystemError::TileRequest {
@@ -204,7 +221,7 @@ impl<E: Environment, T: DemTransferables> RequestSystem<E, T> {
         if !exists {
             tile.insert(DemTileComponent::Pending);
         }
-        tile_retry::started(world, coords, RequestKind::Dem, attempt);
+        tile_retry::started(world, coords, RequestKind::Dem, attempt, None);
         tracing::debug!(%coords, "DEM tile request accepted");
         Ok(())
     }
@@ -217,38 +234,62 @@ pub fn fetch_dem_apc<K: OffscreenKernel, T: DemTransferables, C: Context + Clone
     kernel: K,
 ) -> AsyncProcedureFuture {
     Box::pin(async move {
-        let (coords, style, attempt) = input.into_tile_request();
+        let Input {
+            coords,
+            style,
+            attempt,
+            ..
+        } = input;
         let context = AttemptContext::new(context, attempt);
         let Some(dem) = dem_source(&style) else {
             return Ok(());
         };
+        let client = kernel.source_client();
         let mut retry = false;
-        let image = match kernel.source_client().fetch(&coords, &dem.source).await {
-            Ok(data) => match image::load_from_memory(&data) {
-                Ok(image) => Some(image.to_rgba8()),
-                Err(error) => {
-                    tracing::warn!(%coords, source = %dem.name, %error, "DEM tile is not an image");
-                    None
-                }
-            },
-            Err(error) if error.is_not_found() => {
+        use crate::{projection::body::Body, sdf::assets::tiles::CachedTileFailure};
+        let circumference = Body::EARTH.circumference_meters();
+        let loaded = match client
+            .assets()
+            .load_dem_tile(&client, &dem.source, &coords, dem.unpack, circumference)
+            .await
+        {
+            Ok(entry) => Some(entry),
+            Err(CachedTileFailure::NotFound) => {
                 tracing::debug!(%coords, source = %dem.name, "no DEM tile at the source; flat");
                 None
             }
-            Err(error) => {
-                retry = error.is_retryable();
-                tracing::error!(
-                    %coords,
-                    source = %dem.name,
-                    error = %error.describe(),
-                    "DEM tile fetch failed"
-                );
+            Err(CachedTileFailure::Decode(error)) => {
+                tracing::warn!(%coords, source = %dem.name, %error, "DEM tile is not an image");
+                None
+            }
+            Err(CachedTileFailure::Transport { retryable, message }) => {
+                retry = retryable;
+                if retryable {
+                    tracing::warn!(
+                        %coords,
+                        source = %dem.name,
+                        error = %message,
+                        "DEM tile fetch failed"
+                    );
+                } else {
+                    tracing::error!(
+                        %coords,
+                        source = %dem.name,
+                        error = %message,
+                        "DEM tile fetch failed"
+                    );
+                }
                 None
             }
         };
-        match image {
-            Some(image) => context
-                .send_back(T::LayerDem::build_from(coords, image))
+        match loaded {
+            Some(entry) => context
+                .send_back(T::LayerDem::build_from_cached_dem(
+                    coords,
+                    std::sync::Arc::clone(&entry.tile),
+                    entry.circumference_meters,
+                    std::sync::Arc::clone(&entry.image),
+                ))
                 .map_err(ProcedureError::Send),
             None => context
                 .send_back(T::LayerDemMissing::build_from(coords))
@@ -258,7 +299,7 @@ pub fn fetch_dem_apc<K: OffscreenKernel, T: DemTransferables, C: Context + Clone
             .send_back(TileRequestOutcome {
                 coords,
                 kind: RequestKind::Dem,
-                attempt,
+                attempt: Some(attempt),
                 disposition: if retry {
                     RequestDisposition::Retry
                 } else {

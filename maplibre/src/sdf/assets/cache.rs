@@ -10,7 +10,7 @@ use std::{
     any::Any,
     collections::HashMap,
     future::{poll_fn, Future},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard, PoisonError},
     task::{Poll, Waker},
 };
 
@@ -70,6 +70,8 @@ struct Shared {
     state: Mutex<State>,
     budget_bytes: usize,
     negative_ttl: Duration,
+    dem_decodes: AtomicUsize,
+    raster_decodes: AtomicUsize,
 }
 
 impl std::fmt::Debug for Shared {
@@ -144,6 +146,8 @@ impl AssetCache {
             state: Mutex::new(State::default()),
             budget_bytes,
             negative_ttl,
+            dem_decodes: AtomicUsize::new(0),
+            raster_decodes: AtomicUsize::new(0),
         }))
     }
 
@@ -236,6 +240,23 @@ impl AssetCache {
                     };
                 }
             }
+        }
+    }
+
+    /// The asset under `key` if it is loaded, without loading it or waiting for a load.
+    pub(crate) fn peek<T: Any + Send + Sync>(&self, key: &str) -> Option<Arc<T>> {
+        let mut state = self.lock();
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+        match state.entries.get_mut(key) {
+            Some(Entry {
+                slot: Slot::Ready { value, .. },
+                last_used,
+            }) => {
+                *last_used = tick;
+                value.clone().downcast::<T>().ok()
+            }
+            _ => None,
         }
     }
 
@@ -442,6 +463,8 @@ fn decode_glyphs(bytes: &[u8], source: &str) -> Result<(Glyphs, usize), AssetFai
         .sum();
     Ok((glyphs, bytes))
 }
+
+pub(crate) mod tiles;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

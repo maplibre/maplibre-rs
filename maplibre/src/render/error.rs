@@ -18,7 +18,7 @@ pub enum RenderError {
     /// A presentation surface could not be created from the host handles.
     #[error("error during surface creation")]
     CreateSurfaceError(#[from] wgpu::CreateSurfaceError),
-    /// A graph node or connection did not satisfy the graph's contract.
+    /// The render passes could not be added, ordered or resolved.
     #[error("error in render graph")]
     Graph(#[from] RenderGraphError),
     /// The adapter could not create a device with the requested features and limits.

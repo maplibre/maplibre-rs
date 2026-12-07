@@ -80,8 +80,19 @@ pub fn retention_system(
     if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
         return Ok(());
     }
-    let drawn = drawn_tiles(world).len();
-    let in_use = tiles_in_use(world, style, view_state);
+    let floor = world
+        .resources
+        .get::<crate::render::eye_covering::SlotResidencyFloor>()
+        .cloned();
+    let drawn = drawn_tiles(world)
+        .len()
+        .max(floor.as_ref().map_or(0, |floor| floor.drawn_count));
+    let mut in_use = tiles_in_use(world, style, view_state);
+    if let Some(floor) = &floor {
+        in_use.extend(floor.retained_tiles.iter().copied());
+        in_use.extend(floor.retained_drapes.iter().copied());
+    }
+    drop_cancelled(world, &in_use);
     let evicted = evict_stale_tiles(world, &in_use, drawn);
     if !evicted.is_empty() {
         tracing::debug!(count = evicted.len(), "evicted tiles that left the view");
@@ -114,7 +125,9 @@ fn summarize_gpu_objects(world: &World, renderer: &crate::render::Renderer) {
     tracing::info!(
         buffers = hub.buffers.num_allocated,
         textures = hub.textures.num_allocated,
+        textures_live = hub.textures.num_kept_from_user,
         texture_views = hub.texture_views.num_allocated,
+        views_live = hub.texture_views.num_kept_from_user,
         bind_groups = hub.bind_groups.num_allocated,
         samplers = hub.samplers.num_allocated,
         command_buffers = hub.command_buffers.num_allocated,
@@ -192,7 +205,7 @@ fn summarize_residency(world: &World, drawn: usize, in_use: usize, settled: bool
         };
     tracing::info!(
         tiles,
-        pending = crate::io::tile_backpressure::tiles_in_flight(&world.tiles),
+        pending = crate::io::tile_backpressure::tiles_in_flight(world),
         settled,
         geometry_mb = bytes >> 20,
         index_mb = index_bytes >> 20,
@@ -256,6 +269,16 @@ pub(crate) fn tiles_in_use(
         }
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "cannot select the requested tiles to keep"),
+    }
+    if let Ok(regions) = crate::render::projection::raster_source_regions(
+        style,
+        view_state,
+        world,
+        ViewStatePadding::Loose,
+    ) {
+        for (_, tiles) in regions {
+            in_use.extend(tiles);
+        }
     }
     if let Some(requests) = world
         .resources
@@ -369,6 +392,26 @@ pub(crate) fn evict_beyond(
         retention.last_used.remove(coords);
     }
     evicted
+}
+
+/// Drops the tiles whose requests no one wants any more, freeing their slots for tiles in view.
+fn drop_cancelled(world: &mut World, in_use: &HashSet<WorldTileCoords>) {
+    let cancelled = crate::io::tile_retry::cancel_unwanted(world, in_use);
+    if cancelled.is_empty() {
+        return;
+    }
+    tracing::debug!(
+        count = cancelled.len(),
+        "cancelled requests for tiles out of view"
+    );
+    let retention = world.resources.get_or_init_mut::<TileRetention>();
+    for coords in &cancelled {
+        retention.last_used.remove(coords);
+    }
+    for coords in &cancelled {
+        world.tiles.remove(*coords);
+    }
+    drop_gpu_data(world, &cancelled);
 }
 
 fn drop_gpu_data(world: &mut World, evicted: &[WorldTileCoords]) {

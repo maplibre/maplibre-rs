@@ -1,11 +1,25 @@
 //! Evaluated symbol layout and paint shared by glyph preparation and rendering.
+
+pub(crate) mod compiled_cache;
+pub use compiled_cache::CompiledProperties;
+
 use crate::style::{
     expression::FeatureProperties,
-    layer::{StyleProperty, SymbolPaint, TextField},
+    layer::{SymbolPaint, TextField},
+    property::{CompiledProperty, PropertyValue},
 };
 
 impl SymbolPaint {
-    /// Evaluates a numeric symbol property.
+    /// Returns the compiled property `name` if defined, parsing and caching it on demand.
+    pub fn compiled_property<T>(&self, name: &str) -> Option<CompiledProperty<T>>
+    where
+        T: PropertyValue + Send + Sync + 'static,
+    {
+        let source = self.properties.get(name)?;
+        self.compiled.get(name, source)
+    }
+
+    /// Evaluates a numeric symbol property using pre-compiled expression.
     pub fn number(
         &self,
         name: &str,
@@ -13,29 +27,41 @@ impl SymbolPaint {
         zoom: f64,
         fallback: f32,
     ) -> f32 {
-        self.properties
-            .get(name)
-            .and_then(|value| StyleProperty::<f32>::parse(value).evaluate_for(properties, zoom))
+        self.compiled_property::<f32>(name)
+            .and_then(|prop| prop.evaluate_for(properties, zoom))
             .filter(|value| value.is_finite())
             .unwrap_or(fallback)
     }
 
-    /// Evaluates a string or token template property.
+    /// Evaluates a string or token template property using pre-compiled expression.
     pub fn text(&self, name: &str, properties: &FeatureProperties, zoom: f64) -> Option<String> {
-        let field = if name == "text-field" {
-            self.text_field.clone()
-        } else {
-            self.properties
-                .get(name)
-                .map(StyleProperty::<TextField>::parse)
-        };
-        field
-            .and_then(|value| value.evaluate_for(properties, zoom))
+        if name == "text-field" {
+            return self.field(properties, zoom, None).map(|field| field.0);
+        }
+        self.compiled_property::<TextField>(name)
+            .and_then(|prop| prop.evaluate_for(properties, zoom))
             .map(|text| text.0)
     }
 
-    /// Evaluates a string or token template property that may name images, which `image`
-    /// expressions in it are checked against.
+    /// The text field, evaluated against `images` when given: what an `image` in it resolves
+    /// to, and so what a `coalesce` around it chooses, depends on the images the map holds.
+    fn field(
+        &self,
+        properties: &FeatureProperties,
+        zoom: f64,
+        images: Option<&dyn crate::style::expression::ImageSet>,
+    ) -> Option<TextField> {
+        let property = self.text_field.as_ref()?;
+        let context = crate::style::expression::EvaluationContext {
+            available_images: images,
+            ..crate::style::expression::EvaluationContext::for_feature(zoom, properties)
+        };
+        property.evaluate(&context).map(|text| text.0)
+    }
+
+    /// Evaluates the image property `name`, such as `icon-image`, against the images the map
+    /// holds: what an `image` expression in it resolves to, and so what a `coalesce` around it
+    /// chooses, depends on them.
     pub fn text_among_images(
         &self,
         name: &str,
@@ -43,37 +69,22 @@ impl SymbolPaint {
         zoom: f64,
         images: &dyn crate::style::expression::ImageSet,
     ) -> Option<String> {
-        let property = self
-            .properties
-            .get(name)
-            .map(StyleProperty::<TextField>::parse)?;
+        let property = self.compiled_property::<crate::style::layer::ImageName>(name)?;
         let context = crate::style::expression::EvaluationContext {
             available_images: Some(images),
             ..crate::style::expression::EvaluationContext::for_feature(zoom, properties)
         };
-        property.evaluate(&context).map(|text| text.0)
-    }
-
-    /// The names of the images the layer's `icon-image` can ask for with `image` expressions.
-    pub fn icon_image_names(&self) -> Vec<String> {
-        fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
-            let Some(items) = value.as_array() else {
-                return;
-            };
-            if let [serde_json::Value::String(operator), serde_json::Value::String(name)] =
-                items.as_slice()
-            {
-                if operator == "image" {
-                    names.push(name.clone());
-                }
+        match property {
+            CompiledProperty::Constant(name) => Some(name.0),
+            CompiledProperty::CameraFunction(curve) => {
+                let val = curve.expression().evaluate(&context).ok()?;
+                crate::style::layer::ImageName::from_value(&val).map(|name| name.0)
             }
-            items.iter().for_each(|item| collect(item, names));
+            CompiledProperty::DataDriven(expr) | CompiledProperty::Composite(expr) => {
+                let val = expr.evaluate(&context).ok()?;
+                crate::style::layer::ImageName::from_value(&val).map(|name| name.0)
+            }
         }
-        let mut names = Vec::new();
-        if let Some(value) = self.properties.get("icon-image") {
-            collect(value, &mut names);
-        }
-        names
     }
 
     /// Whether shared symbol height is evaluated during placement rather than tile layout.
@@ -119,7 +130,18 @@ impl SymbolPaint {
 
     /// Text transformed before both glyph requests and layout.
     pub fn label(&self, properties: &FeatureProperties, zoom: f64) -> Option<String> {
-        let (text, _) = self.shaped_field(properties, zoom)?;
+        self.label_among(properties, zoom, None)
+    }
+
+    /// [`Self::label`] with the images the map holds, which decide what an `image` in the
+    /// field resolves to.
+    pub fn label_among(
+        &self,
+        properties: &FeatureProperties,
+        zoom: f64,
+        images: Option<&dyn crate::style::expression::ImageSet>,
+    ) -> Option<String> {
+        let (text, _) = self.shaped_field(properties, zoom, images)?;
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_string())
     }
@@ -131,8 +153,9 @@ impl SymbolPaint {
         &self,
         properties: &FeatureProperties,
         zoom: f64,
+        images: Option<&dyn crate::style::expression::ImageSet>,
     ) -> Option<(String, Vec<crate::style::property::TextSection>)> {
-        let text = self.text("text-field", properties, zoom)?;
+        let TextField(text, sections) = self.field(properties, zoom, images)?;
         let text = match self
             .properties
             .get("text-transform")
@@ -149,12 +172,6 @@ impl SymbolPaint {
                 text
             }
         };
-        let sections = self
-            .text_field
-            .as_ref()
-            .and_then(|field| field.evaluate_for(properties, zoom))
-            .map(|field| field.1)
-            .unwrap_or_default();
         let total: usize = sections.iter().map(|section| section.length).sum();
         // A case change that alters the length of the text leaves no way to tell which
         // characters belong to which section.
@@ -184,7 +201,17 @@ impl SymbolPaint {
         properties: &FeatureProperties,
         zoom: f64,
     ) -> Vec<crate::style::property::TextSection> {
-        let Some((text, sections)) = self.shaped_field(properties, zoom) else {
+        self.label_sections_among(properties, zoom, None)
+    }
+
+    /// [`Self::label_sections`] with the images the map holds.
+    pub fn label_sections_among(
+        &self,
+        properties: &FeatureProperties,
+        zoom: f64,
+        images: Option<&dyn crate::style::expression::ImageSet>,
+    ) -> Vec<crate::style::property::TextSection> {
+        let Some((text, sections)) = self.shaped_field(properties, zoom, images) else {
             return Vec::new();
         };
         if sections.is_empty() || text.trim().is_empty() {

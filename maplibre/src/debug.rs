@@ -14,7 +14,6 @@ use crate::{
     plugin::Plugin,
     render::{
         eventually::Eventually,
-        graph::RenderGraph,
         render_phase::{Draw, PhaseItem, RenderPhase},
         tile_view_pattern::TileShape,
         RenderStageLabel,
@@ -33,8 +32,6 @@ mod resource_system;
 
 /// Labels for the "draw" graph
 mod draw_graph {
-    pub const NAME: &str = "draw";
-    // Labels for non-input nodes
     pub mod node {
         pub const DEBUG_PASS: &str = "debug_pass";
     }
@@ -77,26 +74,31 @@ impl<E: Environment> Plugin<E> for DebugPlugin {
         schedule: &mut Schedule,
         _kernel: Rc<Kernel<E>>,
         world: &mut World,
-        graph: &mut RenderGraph,
-    ) {
+        renderer: &mut crate::render::Renderer,
+    ) -> Result<(), crate::plugin::PluginError> {
         let resources = &mut world.resources;
 
-        let draw_graph = graph.get_sub_graph_mut(draw_graph::NAME).unwrap();
-        draw_graph.add_node(draw_graph::node::DEBUG_PASS, DebugPassNode::new());
-
-        // FIXME: remove this dependency to translucent pass
-        draw_graph
-            .add_node_edge("translucent_pass", draw_graph::node::DEBUG_PASS)
-            .unwrap();
+        let draw_graph = &mut renderer.render_graph;
+        let edges = [
+            draw_graph.add_node(draw_graph::node::DEBUG_PASS, DebugPassNode::new()),
+            draw_graph.add_node_edge(
+                crate::render::draw_graph::node::TRANSLUCENT_PASS,
+                draw_graph::node::DEBUG_PASS,
+            ),
+        ];
+        for edge in edges {
+            edge?;
+        }
 
         resources.init::<RenderPhase<TileDebugItem>>();
         resources.insert(Eventually::<DebugPipeline>::Uninitialized);
 
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system);
-        schedule.add_system_to_stage(RenderStageLabel::Cleanup, cleanup_system);
+        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Cleanup, cleanup_system)?;
 
         resources.insert(FPSMeter::new());
-        schedule.add_system_to_stage(RenderStageLabel::Cleanup, fps_system);
+        schedule.add_system_to_stage(RenderStageLabel::Cleanup, fps_system)?;
+        Ok(())
     }
 }

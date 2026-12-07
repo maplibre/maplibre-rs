@@ -4,10 +4,9 @@ use std::{cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc, time::Durati
 
 use image::RgbaImage;
 
-use crate::vector::transferables::LayerIndexed;
 use crate::{
     context::MapContext,
-    coords::{LatLon, WorldCoords, WorldTileCoords, Zoom},
+    coords::{WorldCoords, WorldTileCoords, Zoom},
     headless::environment::HeadlessEnvironment,
     io::{
         apc::{Context, IntoMessage, Message, SendError},
@@ -25,34 +24,55 @@ use crate::{
         view_state::{ViewState, ViewStatePadding},
         Renderer,
     },
-    schedule::{Schedule, Stage},
+    schedule::Schedule,
     sdf::SymbolLayersDataComponent,
     style::{layer::StyleLayer, Style},
     tcs::world::World,
-    terrain::{backfill_neighbours, dem::DemTile, source::dem_source, DemTileComponent, LoadedDem},
+    terrain::{backfill_neighbours, source::dem_source},
     vector::{
-        transferables::SymbolLayerTessellated, AvailableVectorLayerBucket, VectorLayerBucket,
-        VectorLayerBucketComponent,
+        transferables::{LayerIndexed, SymbolLayerTessellated},
+        AvailableVectorLayerBucket, VectorLayerBucket, VectorLayerBucketComponent,
     },
 };
 
+mod camera;
+mod dem;
 mod error;
+#[cfg(test)]
+mod injected_loader;
+mod labels;
+pub mod multi_view;
 pub use error::HeadlessMapOperationError;
-
 mod processed;
+mod provided_images;
 mod raster;
+pub mod readback;
 pub mod reference;
+mod signals;
 mod style;
+#[cfg(test)]
+mod symbol_worker;
 mod symbols;
+mod targets;
 #[cfg(test)]
 mod terrain_coverage;
+mod terrain_patch;
+#[cfg(all(test))]
+mod vertical_perspective;
 mod xr;
 
+pub use multi_view::{
+    CoveringPolicy, MultiViewError, MultiViewFrame, SlotView, ViewSlotConfig, ViewSlotEntry,
+    ViewSlotId,
+};
 pub use processed::{
     process_geojson_layers, process_geojson_layers_with_atlas, process_tile_layers,
     process_tile_layers_with_atlas, ProcessedLayers, SymbolLayer, VectorLayer,
 };
+pub use terrain_patch::TerrainPatchSnapshot;
 pub use xr::XrFrameError;
+
+pub use crate::io::tile_json::resolve_tile_json_sources;
 
 /// A headless frame advances the frame clock by a nominal 60 Hz interval, so animated
 /// properties progress the same way in every run.
@@ -68,6 +88,10 @@ pub struct HeadlessMap {
 impl HeadlessMap {
     /// Initializes the view from the style and builds plugins in their supplied order.
     /// The renderer and host kernel must already be initialized.
+    ///
+    /// Sources that name a TileJSON `url` draw nothing until it is resolved; await
+    /// [`resolve_tile_json_sources`] with the kernel's [`Kernel::source_client`] first. It needs
+    /// no blocking executor, so a browser host awaits it in its async startup.
     pub fn new(
         mut style: Style,
         mut renderer: Renderer,
@@ -85,12 +109,9 @@ impl HeadlessMap {
         let kernel = Rc::new(kernel);
 
         for plugin in &plugins {
-            plugin.build(
-                &mut schedule,
-                kernel.clone(),
-                &mut world,
-                &mut renderer.render_graph,
-            );
+            plugin
+                .build(&mut schedule, kernel.clone(), &mut world, &mut renderer)
+                .map_err(MapError::Plugin)?;
         }
 
         Ok(Self {
@@ -144,19 +165,14 @@ impl HeadlessMap {
     ) -> Result<(), HeadlessMapOperationError> {
         let context = &mut self.map_context;
         let unpack = dem_source(&context.style).map(|dem| dem.unpack);
+        let circumference = context.view_state.body().circumference_meters();
         let tiles = &mut context.world.tiles;
         let mut dem_coords = Vec::new();
         for (coords, image) in dem_tiles {
             let Some(unpack) = unpack else {
                 break;
             };
-            let component = match DemTile::from_image(&image, unpack) {
-                Ok(tile) => DemTileComponent::Loaded(LoadedDem::new(tile)),
-                Err(error) => {
-                    tracing::warn!(%coords, %error, "DEM tile image is unusable");
-                    DemTileComponent::Missing
-                }
-            };
+            let component = dem::dem_component(coords, &image, unpack, circumference);
             tiles
                 .spawn_mut(coords)
                 .ok_or(HeadlessMapOperationError::InvalidTile { coords })?
@@ -166,7 +182,7 @@ impl HeadlessMap {
         for coords in dem_coords {
             backfill_neighbours(tiles, coords);
         }
-        if let Err(error) = self.schedule.run(context) {
+        if let Err(error) = crate::render::frame::run_frame(&mut self.schedule, context) {
             tracing::warn!(?error, "terrain index warm-up frame failed");
         }
         Ok(())
@@ -279,8 +295,7 @@ impl HeadlessMap {
                 .resources
                 .get_or_init_mut::<FrameInput>()
                 .advance(HEADLESS_FRAME_INTERVAL);
-            self.schedule
-                .run(&mut self.map_context)
+            crate::render::frame::run_frame(&mut self.schedule, &mut self.map_context)
                 .map_err(|source| HeadlessMapOperationError::Schedule { source })?;
         }
         Ok(())
@@ -291,8 +306,7 @@ impl HeadlessMap {
     /// A map built without the headless plugin keeps its request systems, so this is the
     /// frame step of a host that renders into the offscreen texture continuously.
     pub fn run_frame(&mut self) -> Result<(), HeadlessMapOperationError> {
-        self.schedule
-            .run(&mut self.map_context)
+        crate::render::frame::run_frame(&mut self.schedule, &mut self.map_context)
             .map_err(|source| HeadlessMapOperationError::Schedule { source })
     }
 
@@ -314,38 +328,16 @@ impl HeadlessMap {
         self.map_context.query_rendered_features(geometry, options)
     }
 
-    /// Symbols accepted by placement under a point or box, narrowed by layers and a filter.
-    pub fn query_rendered_symbols_in(
-        &self,
-        geometry: crate::sdf::query::QueryGeometry,
-        options: &crate::sdf::query::QueryOptions,
-    ) -> Result<Vec<crate::sdf::query::RenderedSymbol>, crate::sdf::query::QueryError> {
-        crate::sdf::query::query_rendered_symbols_in(
-            &self.map_context.world,
-            &self.map_context.style,
-            geometry,
-            options,
-        )
-    }
-
-    /// Symbols accepted by placement at a screen point, optionally restricted to style layers.
-    pub fn query_rendered_symbols(
-        &self,
-        point: [f64; 2],
-        layers: Option<&[&str]>,
-    ) -> Vec<crate::sdf::query::RenderedSymbol> {
-        crate::sdf::query::query_rendered_symbols(
-            &self.map_context.world,
-            &self.map_context.style,
-            point,
-            layers,
-        )
-    }
-
     /// The map's world, for tests that read what a frame left behind.
     #[cfg(test)]
     pub(crate) fn world(&self) -> &crate::tcs::world::World {
         &self.map_context.world
+    }
+
+    /// The map's frame state, for what a host reads of it, such as the ground under a place
+    /// ([`MapContext::loaded_ground_cached`], [`MapContext::drawn_ground_cached`]).
+    pub fn context(&self) -> &MapContext {
+        &self.map_context
     }
 
     /// The view the map renders from.
@@ -359,18 +351,22 @@ impl HeadlessMap {
         &mut self.map_context.world
     }
 
+    /// The renderer, for tests that look at its attachments.
+    #[cfg(test)]
+    pub(crate) fn renderer(&self) -> &crate::render::Renderer {
+        &self.map_context.renderer
+    }
+
+    /// The queue the map's own uploads are counted through.
+    #[cfg(test)]
+    pub(crate) fn upload_queue(&self) -> &crate::render::upload_queue::UploadQueue {
+        &self.map_context.renderer.queue
+    }
+
     /// Moves the camera between frames, as a host gesture would.
     #[cfg(test)]
     pub(crate) fn view_state_mut(&mut self) -> &mut ViewState {
         &mut self.map_context.view_state
-    }
-
-    /// The texture the offscreen head renders into, in the surface format.
-    pub fn head_texture(&self) -> Option<&wgpu::Texture> {
-        match self.map_context.renderer.resources.surface.head() {
-            crate::render::resource::Head::Headless(head) => Some(head.texture()),
-            crate::render::resource::Head::Headed(_) => None,
-        }
     }
 
     /// The device the renderer draws with.
@@ -378,9 +374,10 @@ impl HeadlessMap {
         &self.map_context.renderer.device
     }
 
-    /// The queue the renderer submits to.
+    /// The queue the renderer submits to. What a host writes through it is its own upload,
+    /// not counted in the map's frame statistics.
     pub fn queue(&self) -> &wgpu::Queue {
-        &self.map_context.renderer.queue
+        self.map_context.renderer.queue.inner()
     }
 
     /// Tells the map how much memory the host still has, or `None` when it cannot tell, so
@@ -399,19 +396,12 @@ impl HeadlessMap {
         let context = &mut self.map_context;
         let physical = context.renderer.state().surface().size();
         context.view_state.resize(physical.to_logical(ratio));
+        crate::sdf::provided::set_pixel_ratio(&mut context.world, ratio);
     }
 
     /// Pads the viewport, which moves the apparent center the camera looks through.
     pub fn set_padding(&mut self, padding: crate::render::camera::EdgeInsets) {
         self.map_context.view_state.set_edge_insets(padding);
-    }
-
-    /// Puts the camera's center at `meters` above sea level and holds it there, so terrain under
-    /// the center does not move it.
-    pub fn pin_center_elevation(&mut self, meters: f64) {
-        let view_state = &mut self.map_context.view_state;
-        view_state.set_center_elevation(meters);
-        view_state.freeze_center_elevation();
     }
 
     /// What the render passes recorded since the last call: draws, and the state changes they
@@ -429,11 +419,13 @@ impl HeadlessMap {
     /// replace them as GL JS does during `raster-fade-duration`.
     pub fn set_raster_cross_fade(&mut self, fade: crate::raster::cross_fade::RasterCrossFade) {
         self.map_context.world.resources.insert(fade);
+        crate::render::frame_signals::mark_dirty(&mut self.map_context.world);
     }
 
     /// Whether terrain tiles hang skirts below their edges, as GL JS `terrainSkirtLength`.
     pub fn set_terrain_skirts(&mut self, skirts: crate::terrain::TerrainSkirts) {
         self.map_context.world.resources.insert(skirts);
+        crate::render::frame_signals::mark_dirty(&mut self.map_context.world);
     }
 
     /// Raises the pitch limit and re-applies the style's pitch, which the default limit clamps.
@@ -580,8 +572,8 @@ fn initial_view_state(window_size: crate::window::PhysicalSize, style: &Style) -
         (f64::from(window_size.height()) / crate::coords::TILE_SIZE).log2()
     };
     let zoom = Zoom::new(style.zoom.unwrap_or_default().max(lowest_zoom));
-    let center = style.center.unwrap_or_default();
-    let mut center = WorldCoords::from_lat_lon(LatLon::new(center[1], center[0]), zoom);
+    let mut center =
+        WorldCoords::from_lat_lon(crate::map::camera::clamped_style_center(style), zoom);
     if !globe {
         // The view may not show past the poles of a flat world, as GL JS constrains the centre.
         let world = crate::coords::TILE_SIZE * 2_f64.powf(zoom.value());
@@ -595,12 +587,9 @@ fn initial_view_state(window_size: crate::window::PhysicalSize, style: &Style) -
         center,
         zoom,
         cgmath::Deg(style.pitch.unwrap_or_default()),
-        style
-            .vertical_field_of_view
-            .map_or(cgmath::Rad(0.6435011087932844), |degrees| {
-                cgmath::Rad::from(cgmath::Deg(degrees))
-            }),
+        cgmath::Rad(0.6435011087932844),
     );
+    view_state.take_style_center(style);
     view_state
         .camera_mut()
         .set_bearing(cgmath::Deg(style.bearing.unwrap_or_default()));

@@ -5,7 +5,6 @@ use thiserror::Error;
 mod motion;
 
 use crate::{
-    coords::{LatLon, WorldCoords, Zoom, TILE_SIZE},
     headless::map::HeadlessMap,
     projection::ProjectionType,
     render::{
@@ -17,7 +16,6 @@ use crate::{
         RenderStageLabel,
     },
     schedule::StageError,
-    terrain::coverage::TerrainCoverageIndex,
 };
 
 /// Why a frame for a head-mounted display could not be drawn.
@@ -50,9 +48,17 @@ pub enum XrFrameError {
 }
 
 impl HeadlessMap {
-    /// Resize the render attachments and viewport without discarding supplied tiles.
+    /// Resize the render attachments and viewport without discarding supplied tiles. The
+    /// display keeps the pixel ratio [`Self::set_pixel_ratio`] gave it, so the viewport is the
+    /// new size in layout pixels.
     pub fn resize(&mut self, size: crate::window::PhysicalSize) {
-        self.map_context.resize(size, 1.0);
+        let ratio = self
+            .map_context
+            .world
+            .resources
+            .get::<crate::sdf::provided::DisplayPixelRatio>()
+            .map_or(1.0, |ratio| f64::from(ratio.0));
+        self.map_context.resize(size, ratio);
     }
 
     /// Draws every eye of the frame into its own target, from the placement the host chose.
@@ -88,14 +94,24 @@ impl HeadlessMap {
             }
             resources.eye_depth_target = eye.target.depth;
             let result = if index == 0 {
-                self.schedule.run_once(&mut self.map_context)
+                crate::render::frame::run_frame(&mut self.schedule, &mut self.map_context)
             } else {
+                // Later eyes apply their own view; the camera advanced and the tiles were
+                // requested once, for the first eye.
                 frame_input_system(&mut self.map_context)
                     .map_err(StageError::from)
                     .and_then(|()| {
-                        self.schedule.run_stages(&mut self.map_context, |label| {
-                            label != &RenderStageLabel::Extract as &dyn crate::schedule::StageLabel
-                        })
+                        crate::render::frame::run_stages(
+                            &mut self.schedule,
+                            &mut self.map_context,
+                            |label| {
+                                label
+                                    != &RenderStageLabel::Input as &dyn crate::schedule::StageLabel
+                                    && label
+                                        != &RenderStageLabel::Request
+                                            as &dyn crate::schedule::StageLabel
+                            },
+                        )
                     })
             };
             let resources = &mut self.map_context.renderer.resources;
@@ -229,30 +245,6 @@ impl HeadlessMap {
             placement: placement.copied(),
         });
     }
-
-    /// Terrain elevation in metres at a location, from the DEM tiles loaded so far; `None`
-    /// without terrain or before a tile covering the location arrived. A host stands its
-    /// scene on it, so a height above the anchor is a height above the ground.
-    pub fn terrain_elevation_at(&self, position: LatLon) -> Option<f64> {
-        let world = &self.map_context.world;
-        let index = world.resources.get::<TerrainCoverageIndex>()?;
-        let mercator = WorldCoords::from_lat_lon(position, Zoom::new(0.0));
-        index.elevation_cached(&world.tiles, mercator.x / TILE_SIZE, mercator.y / TILE_SIZE)
-    }
-
-    /// Samples the last rendered terrain surface at normalized Mercator coordinates.
-    /// A loaded DEM elsewhere in the cache does not make a fallback surface valid.
-    pub fn rendered_terrain_sample_cached(
-        &self,
-        mercator_xy: [f64; 2],
-    ) -> Option<crate::terrain::TerrainSample> {
-        if !mercator_xy.iter().all(|value| value.is_finite()) {
-            return None;
-        }
-        let world = &self.map_context.world;
-        let index = world.resources.get::<TerrainCoverageIndex>()?;
-        Some(index.sample(&world.tiles, mercator_xy[0], mercator_xy[1]))
-    }
 }
 
 #[cfg(test)]
@@ -277,3 +269,7 @@ mod surface;
 #[cfg(test)]
 #[path = "xr/poles/tests.rs"]
 mod poles;
+
+#[cfg(test)]
+#[path = "xr/drape_sources/tests.rs"]
+mod drape_sources;

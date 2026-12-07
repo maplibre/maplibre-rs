@@ -5,16 +5,16 @@
 //! a render. [`ReferenceTarget`] owns the depth attachment, draws the view, and
 //! reads it back. Depth is the distance along the optical axis in metres.
 
-mod readback;
-
 use std::time::Duration;
 
 use cgmath::{Matrix4, SquareMatrix};
-pub use readback::{read as read_texture, read_blocking as read_texture_blocking, ReadbackError};
 use thiserror::Error;
 
+pub use super::readback::{
+    read as read_texture, read_blocking as read_texture_blocking, ReadbackError,
+};
 use crate::{
-    headless::map::{xr::XrFrameError, HeadlessMap},
+    headless::map::{readback, xr::XrFrameError, HeadlessMap},
     render::{
         camera::EyeFrustum,
         view_state::ExternalAnchor,
@@ -224,10 +224,12 @@ impl ReferenceTarget {
 
     fn assemble(&self, rgba: Vec<u8>, depth: &[u8]) -> ReferenceRender {
         let depth_m = depth
-            .chunks_exact(4)
-            .zip(rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks::<4>().0.iter())
             .map(|(raw, colour)| {
-                let raw = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let raw = f32::from_le_bytes(*raw);
                 if colour[3] == 255 {
                     optical_depth_m(raw)
                 } else {

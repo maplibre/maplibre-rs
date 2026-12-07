@@ -29,8 +29,8 @@ use crate::{
     render::{
         error::RenderError,
         eventually::Eventually,
-        graph::{EmptyNode, RenderGraph},
-        main_pass::{MainPassDriverNode, MainPassNode},
+        graph::{EmptyNode, RenderGraph, RenderGraphError},
+        main_pass::MainPassNode,
         resource::{share_gpu, Head, Surface, Texture, TextureView},
         settings::{RendererSettings, WgpuSettings},
         systems::{
@@ -50,7 +50,7 @@ use crate::{
 pub(crate) mod depth_copy;
 pub mod graph;
 pub mod resource;
-mod systems;
+pub(crate) mod systems;
 
 mod graph_runner;
 mod main_pass;
@@ -67,17 +67,32 @@ pub mod memory_budget;
 pub(crate) use systems::retention_system::drawn_tiles;
 #[cfg(feature = "headless")]
 pub(crate) use systems::retention_system::RetainLoadedTiles;
+pub mod after_submit;
+pub mod frame;
 pub mod frame_input;
+pub mod frame_signals;
+pub mod frame_trace;
+pub mod gpu_timer;
+pub mod ground;
+#[cfg(feature = "headless")]
+pub mod host_gpu;
+pub mod pass_hooks;
+pub mod placement_3d;
 pub mod projection;
 pub mod render_commands;
 pub mod render_phase;
+pub mod scene_lighting;
 pub mod settings;
 pub mod tile_mesh;
 pub mod tile_view_pattern;
 pub mod tracked_pass;
+pub mod upload_queue;
 pub mod view_state;
 pub mod xr;
 
+pub use after_submit::*;
+pub use pass_hooks::*;
+pub use scene_lighting::*;
 pub use shaders::ShaderVertex;
 
 use crate::{
@@ -96,27 +111,31 @@ pub(crate) const INDEX_FORMAT: wgpu::IndexFormat = wgpu::IndexFormat::Uint32; //
 /// The labels of the default App rendering stages.
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
 pub enum RenderStageLabel {
-    /// Extract data from the world.
-    Extract,
+    /// Applies the host's frame input and advances camera animation, so every later system
+    /// sees the frame's view.
+    Input,
 
-    /// Prepare render resources from the extracted data for the GPU.
-    /// For example during this phase textures are created, buffers are allocated and written.
+    /// Requests the tiles the view needs and applies the worker results that arrived. A map
+    /// that is handed its tiles, such as a headless one, has no request stage.
+    Request,
+
+    /// Creates or resizes GPU resources, such as pipelines and frame attachments, and writes
+    /// the frame's uniforms.
     Prepare,
 
-    /// Queues [PhaseItems](render_phase::PhaseItem) that depend on
-    /// [`Prepare`](RenderStageLabel::Prepare) data and queue up draw calls to run during the
-    /// [`Render`](RenderStageLabel::Render) stage.
-    /// For example data is uploaded to the GPU in this stage.
+    /// Uploads tile data and queues the [`PhaseItems`](render_phase::PhaseItem) the
+    /// [`Render`](RenderStageLabel::Render) stage draws.
     Queue,
 
-    /// Sort the [`RenderPhases`](crate::render::render_phase::RenderPhase) here.
+    /// Sorts the [`RenderPhases`](crate::render::render_phase::RenderPhase) and reads GPU
+    /// timings that came back from earlier frames.
     PhaseSort,
 
-    /// Actual rendering happens here.
-    /// In most cases, only the render backend should insert resources here.
+    /// Records, submits and presents the frame.
     Render,
 
-    /// Cleanup render resources here.
+    /// Clears the frame's render phases and evicts tiles that left the view; it runs even when
+    /// an earlier stage failed.
     Cleanup,
 }
 
@@ -140,6 +159,9 @@ pub struct RenderResources {
     /// A host's `Depth32Float` texture the frame's depth is copied into after everything is
     /// drawn, for a compositor that reprojects the frame.
     pub eye_depth_target: Option<wgpu::TextureView>,
+    /// Persistent single-sample `Depth32Float` texture populated via `DEPTH_COPY` when
+    /// [`RendererSettings::depth_readout`] is enabled on an offscreen target.
+    pub depth_readout_texture: Eventually<Texture>,
 }
 
 #[deny(missing_docs)]
@@ -151,6 +173,7 @@ impl RenderResources {
             depth_texture: Default::default(),
             multisampling_texture: Default::default(),
             eye_depth_target: None,
+            depth_readout_texture: Default::default(),
             surface,
         }
     }
@@ -183,8 +206,8 @@ pub struct Renderer {
     pub instance: wgpu::Instance,
     /// Shared device ownership allows offscreen capture to retain it while a readback is pending.
     pub device: Arc<wgpu::Device>,
-    /// Queue for buffer uploads and encoded frame submissions.
-    pub queue: wgpu::Queue,
+    /// Queue for buffer uploads and encoded frame submissions, counting the bytes uploaded.
+    pub queue: upload_queue::UploadQueue,
     /// Selected adapter, used to inspect backend capabilities and format support.
     pub adapter: wgpu::Adapter,
 
@@ -196,8 +219,10 @@ pub struct Renderer {
 
     /// Presentation state and attachments shared by graph nodes.
     pub resources: RenderResources,
-    /// Pass dependencies and subgraphs executed by the render stage.
+    /// The render passes and their order, recorded by the render stage.
     pub render_graph: RenderGraph,
+    /// Optional cross-instance shader and render-pipeline cache on this device.
+    pub shared_pipelines: Option<resource::SharedPipelines>,
 }
 
 #[deny(missing_docs)]
@@ -247,13 +272,21 @@ impl Renderer {
         Ok(Self {
             instance,
             device: share_gpu(device),
-            queue,
+            queue: upload_queue::UploadQueue::new(queue),
             adapter,
             wgpu_settings,
             settings,
             resources: RenderResources::new(surface),
             render_graph: Default::default(),
+            shared_pipelines: None,
         })
+    }
+
+    /// Attaches a cross-instance [`resource::SharedPipelines`] cache so pipelines compiled during
+    /// this renderer's schedule runs are shared across maps on the same device.
+    pub fn with_shared_pipelines(mut self, pipelines: resource::SharedPipelines) -> Self {
+        self.shared_pipelines = Some(pipelines);
+        self
     }
 
     /// Requests an adapter/device and allocates an offscreen target at the supplied window size.
@@ -293,12 +326,13 @@ impl Renderer {
         Ok(Self {
             instance,
             device: share_gpu(device),
-            queue,
+            queue: upload_queue::UploadQueue::new(queue),
             adapter,
             wgpu_settings,
             settings,
             resources: RenderResources::new(surface),
             render_graph: Default::default(),
+            shared_pipelines: None,
         })
     }
 
@@ -344,6 +378,13 @@ impl Renderer {
         if let Some(constrained_limits) = settings.constrained_limits.as_ref() {
             limits = limits.or_worse_values_from(constrained_limits);
         }
+        // Default limits a device falls short of, such as simulator GPUs with
+        // 15 inter-stage variables, are lowered to what it offers, so the map still starts and
+        // only a pipeline needing more fails, naming the limit. Limits a host asked for are
+        // kept, and a device that cannot meet them is an error.
+        if settings.limits == wgpu::Limits::default() {
+            limits = limits.or_worse_values_from(&adapter.limits());
+        }
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -367,7 +408,7 @@ impl Renderer {
         &self.device
     }
     /// Borrows the queue used by the renderer for uploads and submissions.
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub fn queue(&self) -> &upload_queue::UploadQueue {
         &self.queue
     }
     /// Borrows frame attachments and presentation state without acquiring a new frame.
@@ -383,5 +424,6 @@ impl Renderer {
 mod render_plugin;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-pub use render_plugin::{draw_graph, main_graph, MaskPipeline, RenderPlugin};
+pub use placement_3d::{AltitudeReference, Orientation3d, Placement3d, ViewSlotMask};
+pub use render_plugin::{draw_graph, MaskPipeline, RenderPlugin};
 pub(crate) mod tile_memory;

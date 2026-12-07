@@ -1,6 +1,6 @@
 use crate::{
     render::{
-        graph::{Node, NodeRunError, RenderContext, RenderGraphContext, SlotInfo},
+        graph::{Node, RenderContext},
         resource::Head,
         RenderResources,
     },
@@ -14,21 +14,15 @@ use crate::{
 pub struct CopySurfaceBufferNode;
 
 impl Node for CopySurfaceBufferNode {
-    fn input(&self) -> Vec<SlotInfo> {
-        vec![]
-    }
-
-    fn update(&mut self, _state: &mut RenderResources) {}
-
     fn run(
         &self,
-        _graph: &mut RenderGraphContext,
         RenderContext {
-            command_encoder, ..
+            device,
+            command_encoder,
         }: &mut RenderContext,
         state: &RenderResources,
         _world: &World,
-    ) -> Result<(), NodeRunError> {
+    ) {
         let surface = state.surface();
         match surface.head() {
             Head::Headed(_) => {}
@@ -37,7 +31,7 @@ impl Node for CopySurfaceBufferNode {
                 command_encoder.copy_texture_to_buffer(
                     buffered_texture.copy_texture(),
                     wgpu::TexelCopyBufferInfo {
-                        buffer: buffered_texture.buffer(),
+                        buffer: buffered_texture.ensure_buffer(device),
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(buffered_texture.bytes_per_row()),
@@ -52,7 +46,5 @@ impl Node for CopySurfaceBufferNode {
                 );
             }
         }
-
-        Ok(())
     }
 }

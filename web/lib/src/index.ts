@@ -1,7 +1,7 @@
 import * as maplibre from "./wasm/maplibre"
 import {initializeWasm} from "./wasm-instance.mjs";
 import {Spector} from "spectorjs"
-import {checkRequirements, checkWasmFeatures} from "./browser";
+import {checkRequirements, checkWasmFeatures, ensureWebGpuCompatibility} from "./browser";
 import {preventDefaultTouchActions} from "./canvas";
 // @ts-ignore esbuild plugin is handling this
 import MultithreadedPoolWorker from './multithreaded/multithreaded-pool.worker.js';
@@ -10,8 +10,15 @@ import PoolWorker from './singlethreaded/pool.worker.js';
 
 /**
  * Starts the map. `styleJson` is a MapLibre style document; without it the built-in style is used.
+ *
+ * `imageProviderModules` are URLs of JavaScript modules that make the images labels name, such
+ * as road shields. The tile workers of a single-threaded build import each one and call its
+ * default export with `{registerImageProvider(namespace, generation, draw)}`, where `draw`
+ * is `(id, pixelRatio) => image | Promise<image>` and an image is `{width, height, data,
+ * pixelRatio?, anchor?}`, `null` or `{status: "absent" | "unavailable" | "failed"}`. A
+ * multithreaded build shares one registry with Rust providers instead.
  */
-export const startMapLibre = async (wasmPath: string | undefined, workerPath: string | undefined, styleJson?: string) => {
+export const startMapLibre = async (wasmPath: string | undefined, workerPath: string | undefined, styleJson?: string, imageProviderModules: string[] = []) => {
     await checkWasmFeatures()
 
     let message = checkRequirements();
@@ -26,10 +33,17 @@ export const startMapLibre = async (wasmPath: string | undefined, workerPath: st
         spector.displayUI()
     }
 
+    if (!WEBGL) {
+        ensureWebGpuCompatibility();
+    }
+
     preventDefaultTouchActions();
     await initializeWasm(wasmPath, undefined);
 
     if (MULTITHREADED) {
+        if (imageProviderModules.length > 0) {
+            console.warn("JavaScript image providers need a single-threaded build; register Rust providers through image_providers() instead.")
+        }
         await maplibre.run_maplibre(() => {
             return workerPath ? new Worker(workerPath, {
                 type: 'module',
@@ -40,6 +54,14 @@ export const startMapLibre = async (wasmPath: string | undefined, workerPath: st
             let worker: Worker = workerPath ? new Worker(workerPath, {
                 type: 'module',
             }) : PoolWorker();  // Setting a "name" for this webworker is not yet supported, because it needs support from esbuild-plugin-inline-worker
+
+            if (imageProviderModules.length > 0) {
+                // Workers do not share the page's base URL, so they get absolute ones.
+                worker.postMessage({
+                    type: 'image_provider_modules',
+                    urls: imageProviderModules.map(url => new URL(url, location.href).href),
+                })
+            }
 
             // Handle messages coming back from the Worker
             worker.onmessage = (message: MessageEvent<[tag: number, buffer: ArrayBuffer]>) => {

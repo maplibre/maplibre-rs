@@ -35,6 +35,8 @@ pub struct SymbolFeature {
     text_colors: Vec<([usize; 2], [f32; 4])>,
     #[serde(default)]
     fallback: bool,
+    #[serde(default)]
+    repeat_key: Option<String>,
 }
 
 /// The line a label follows, in a form that survives the worker boundary.
@@ -43,6 +45,8 @@ pub struct LineLabelWire {
     polyline: Vec<[f32; 2]>,
     anchor_distance: f32,
     glyph_offsets: Vec<f32>,
+    #[serde(default)]
+    image_sizes: Vec<[f32; 2]>,
     first_glyph_index: usize,
 }
 
@@ -81,10 +85,12 @@ impl From<&Feature> for SymbolFeature {
                 .map(|(range, color)| ([range.start, range.end], *color))
                 .collect(),
             fallback: feature.fallback,
+            repeat_key: feature.repeat_key.as_deref().map(str::to_owned),
             line: feature.line.as_ref().map(|line| LineLabelWire {
                 polyline: line.polyline.to_vec(),
                 anchor_distance: line.anchor_distance,
                 glyph_offsets: line.glyph_offsets.clone(),
+                image_sizes: line.image_sizes.clone(),
                 first_glyph_index: line.first_glyph_index,
             }),
         }
@@ -121,10 +127,12 @@ impl From<SymbolFeature> for Feature {
                 .map(|(range, color)| (range[0]..range[1], color))
                 .collect(),
             fallback: feature.fallback,
+            repeat_key: feature.repeat_key.map(std::sync::Arc::from),
             line: feature.line.map(|line| crate::sdf::LineLabel {
                 polyline: line.polyline.into(),
                 anchor_distance: line.anchor_distance,
                 glyph_offsets: line.glyph_offsets,
+                image_sizes: line.image_sizes,
                 first_glyph_index: line.first_glyph_index,
             }),
         }

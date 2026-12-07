@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use geozero::mvt::tile::{Feature, GeomType, Layer, Value as MvtValue};
 use serde_json::Value;
 
-use super::{IndexedFeature, Point, EXTENT};
+use super::{Geometry, IndexedFeature, Point, EXTENT};
 use crate::style::source::GEOJSON_LAYER;
 
 const MOVE_TO: u32 = 1;
@@ -113,9 +113,9 @@ impl TileEncoder {
     pub(super) fn feature(
         &mut self,
         source: &IndexedFeature,
+        geometry: &Geometry,
         to_tile: &impl Fn(&Point) -> (i32, i32),
     ) {
-        let geometry = &source.geometry;
         if !geometry.points.is_empty() {
             let mut commands = Vec::new();
             let mut cursor = (0, 0);
@@ -142,13 +142,21 @@ impl TileEncoder {
                 if points.len() > 1 && points.first() == points.last() {
                     points.pop();
                 }
-                if points.len() < 3 {
+                // A ring the grid flattens to a line or a point encloses nothing, and a reader
+                // takes a ring without area for a hole; without its exterior ring a polygon has
+                // no holes either.
+                let area = if points.len() < 3 {
+                    0
+                } else {
+                    signed_area(&points)
+                };
+                if area == 0 {
                     if ring_index == 0 {
                         break;
                     }
                     continue;
                 }
-                if (signed_area(&points) > 0) != (ring_index == 0) {
+                if (area > 0) != (ring_index == 0) {
                     points.reverse();
                 }
                 path(&mut polygons, &mut cursor, &points, true);

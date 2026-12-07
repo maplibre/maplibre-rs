@@ -29,6 +29,9 @@ pub enum ProcessRasterError {
     /// The caller could not receive the decoded image.
     #[error("sending raster result failed")]
     Send(#[source] SendError),
+    /// Decoding did not run to completion.
+    #[error("processing raster tile failed")]
+    CpuWork(#[source] crate::io::cpu_work::CpuWorkError),
 }
 
 /// Grid location associated with one source image.
@@ -72,6 +75,17 @@ impl<T: RasterTransferables, C: Context> ProcessRasterContext<T, C> {
 }
 
 impl<T: RasterTransferables, C: Context> ProcessRasterContext<T, C> {
+    /// Delivers an already-decoded RGBA8 image for `(coords, source)`.
+    #[allow(dead_code)]
+    pub fn finish_decoded(
+        &mut self,
+        coords: &WorldTileCoords,
+        source: RasterSourceId,
+        image_data: RgbaImage,
+    ) -> Result<(), ProcessRasterError> {
+        self.layer_raster_finished(coords, source, image_data)
+    }
+
     fn layer_raster_finished(
         &mut self,
         coords: &WorldTileCoords,

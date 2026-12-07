@@ -13,12 +13,7 @@ use crate::{
     environment::Environment,
     kernel::Kernel,
     plugin::Plugin,
-    render::{
-        draw_graph,
-        eventually::Eventually,
-        graph::{NodeLabel, RenderGraph},
-        RenderStageLabel,
-    },
+    render::{draw_graph, eventually::Eventually, RenderStageLabel},
     schedule::Schedule,
     tcs::world::World,
 };
@@ -44,35 +39,25 @@ impl<E: Environment> Plugin<E> for HeatmapPlugin {
         schedule: &mut Schedule,
         _kernel: Rc<Kernel<E>>,
         world: &mut World,
-        graph: &mut RenderGraph,
-    ) {
+        renderer: &mut crate::render::Renderer,
+    ) -> Result<(), crate::plugin::PluginError> {
         world
             .resources
             .insert(Eventually::<HeatmapResources>::Uninitialized);
         world.resources.init::<HeatmapDensityPhase>();
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system);
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, prepare_system::prepare_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system::queue_system);
+        schedule
+            .add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Prepare, prepare_system::prepare_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system::queue_system)?;
 
-        let Some(draw_graph) = graph.get_sub_graph_mut(draw_graph::NAME) else {
-            tracing::error!("draw graph is missing; heatmaps will not be drawn");
-            return;
-        };
-        draw_graph.add_node(density_pass::DENSITY_PASS, density_pass::DensityPassNode);
-        let input = draw_graph.input_node().map(|node| node.id);
+        let draw_graph = &mut renderer.render_graph;
         let edges = [
-            input.map(|input| {
-                draw_graph.add_node_edge(NodeLabel::Id(input), density_pass::DENSITY_PASS)
-            }),
-            Some(draw_graph.add_node_edge(density_pass::DENSITY_PASS, draw_graph::node::MAIN_PASS)),
+            draw_graph.add_node(density_pass::DENSITY_PASS, density_pass::DensityPassNode),
+            draw_graph.add_node_edge(density_pass::DENSITY_PASS, draw_graph::node::MAIN_PASS),
         ];
-        for edge in edges.into_iter().flatten() {
-            if let Err(error) = edge {
-                tracing::error!(
-                    ?error,
-                    "unable to order the density pass before the main pass"
-                );
-            }
+        for edge in edges {
+            edge?;
         }
+        Ok(())
     }
 }

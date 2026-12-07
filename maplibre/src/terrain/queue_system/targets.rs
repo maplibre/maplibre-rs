@@ -1,7 +1,14 @@
 //! Selects terrain textures and records their independent surface meshes.
 use super::*;
 
-pub(super) fn target_specs(
+pub(crate) fn uses_uniform_texture_covering(view_state: &ViewState) -> bool {
+    use cgmath::InnerSpace;
+    view_state.external_globe_eye().is_some_and(|eye| {
+        (eye.position.magnitude() - 1.0) * view_state.body().radius_meters >= 60_000.0
+    })
+}
+
+pub(crate) fn target_specs(
     style: &Style,
     view_state: &ViewState,
     world: &mut World,
@@ -53,7 +60,9 @@ pub(super) fn target_specs(
             &view_region.iter().collect::<Vec<_>>(),
             memory.drape_textures_allowed(),
         )
-    } else if view_state.has_external_view() {
+    } else if view_state.has_external_view() || view_state.pose_view().is_some() {
+        // An eye's screen-resolution covering reaches its horizon in more tiles than the
+        // textures allow; the surfaces keep every tile, so only the drapes coarsen.
         covering::for_frame(
             world,
             view_region.iter().collect(),
@@ -74,6 +83,57 @@ pub(super) fn target_specs(
         world,
         view_state.style_zoom().value(),
     ))
+}
+
+/// Selects pure 3D DEM surface tiles for [`crate::render::settings::TerrainDrapeMode::ProceduralRelief`]
+/// without computing 2D drape targets or prefetching draped source tiles.
+pub(crate) fn procedural_specs(
+    style: &Style,
+    view_state: &ViewState,
+    world: &mut World,
+) -> Result<Vec<TargetSpec>, SystemError> {
+    let Some(dem) = crate::terrain::source::dem_source(style) else {
+        return Ok(Vec::new());
+    };
+    let view_region = crate::render::projection::terrain_region(
+        style,
+        view_state,
+        world,
+        dem.tile_size,
+        crate::render::view_state::ViewStatePadding::Tight,
+    )
+    .map_err(|error| {
+        tracing::error!(%error, "unable to select procedural terrain tiles");
+        SystemError::Setup
+    })?;
+    let Some(view_region) = view_region else {
+        return Ok(Vec::new());
+    };
+    let tiles: Vec<_> = view_region.iter().collect();
+    world
+        .resources
+        .insert(surface_covering::SurfaceTiles(tiles.clone()));
+    world
+        .resources
+        .insert(surface_covering::SurfaceCopies::of(view_region.copies()));
+    world
+        .resources
+        .get_or_init_mut::<cohort::TextureCohort>()
+        .enabled = false;
+    world
+        .resources
+        .insert(crate::terrain::request_system::DrapePrefetchRequests::default());
+    world
+        .resources
+        .insert(crate::terrain::request_system::DrapeRequests::default());
+    Ok(tiles
+        .into_iter()
+        .map(|coords| TargetSpec {
+            coords,
+            shapes: Vec::new(),
+            absent_sources: Vec::new(),
+        })
+        .collect())
 }
 
 /// The key GL JS draws terrain tiles by, smallest first: `coveringTiles`' squared distance

@@ -1,16 +1,16 @@
-//! Executes the [`RenderGraph`] current render graph.
+//! Records, submits and presents the frame.
 
-use std::{borrow::Cow, error::Error};
-
-use log::error;
+use std::borrow::Cow;
 
 use crate::{
     context::MapContext,
-    render::{eventually::Eventually::Initialized, graph_runner::RenderGraphRunner, Renderer},
+    render::{
+        error::RenderError, eventually::Eventually::Initialized, graph_runner::run_graph, Renderer,
+    },
     tcs::system::{System, SystemError, SystemResult},
 };
 
-/// Updates the [`RenderGraph`] with all of its nodes and then runs it to render the entire frame.
+/// Records the frame's render passes, submits them and presents the frame.
 #[derive(Default)]
 pub struct GraphRunnerSystem;
 
@@ -34,25 +34,8 @@ impl System for GraphRunnerSystem {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        render_graph.update(state);
-
-        if let Err(e) = RenderGraphRunner::run(render_graph, device, queue, state, world) {
-            error!("Error running render graph:");
-            {
-                let mut src: &dyn Error = &e;
-                loop {
-                    error!("> {src}");
-                    match src.source() {
-                        Some(s) => src = s,
-                        None => break,
-                    }
-                }
-            }
-
-            // TODO: Replace panic with a graceful exit in the event loop
-            // if e.should_exit() { *control_flow = ControlFlow::Exit; }
-            panic!("Error running render graph: {e:?}");
-        }
+        render_graph.prepare().map_err(RenderError::Graph)?;
+        run_graph(render_graph, device, queue, state, world).map_err(RenderError::Graph)?;
 
         {
             let _span = tracing::info_span!("present_frames").entered();

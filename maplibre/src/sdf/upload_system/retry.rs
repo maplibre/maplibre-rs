@@ -34,12 +34,9 @@ async fn context() -> MapContext {
     ];
     let kernel = Rc::new(kernel);
     for plugin in plugins {
-        plugin.build(
-            &mut schedule,
-            kernel.clone(),
-            &mut world,
-            &mut renderer.render_graph,
-        );
+        plugin
+            .build(&mut schedule, kernel.clone(), &mut world, &mut renderer)
+            .expect("plugin");
     }
     let style: Style =
         serde_json::from_value(serde_json::json!({"version":8,"sources":{},"layers":[{
@@ -111,6 +108,7 @@ fn layer(count: usize, atlas: Arc<SymbolAtlas>, text: &str) -> SymbolLayerData {
             anchor_sets: Vec::new(),
             text_colors: Vec::new(),
             fallback: false,
+            repeat_key: None,
             str: text.into(),
             line: None,
         }],
@@ -144,9 +142,8 @@ fn upload(context: &mut MapContext, zoom: f32) {
             pipeline: &pipeline.combined,
         },
         &mut context.world.tiles,
-        &context.style,
-        &[WorldTileCoords::default()],
-        zoom,
+        (&context.style, &[WorldTileCoords::default()], zoom),
+        &mut FrameUploads::default(),
     );
 }
 

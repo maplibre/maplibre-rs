@@ -11,6 +11,8 @@ use crate::{
             AsyncProcedureCall, AsyncProcedureFuture, AttemptContext, Context, Input,
             ProcedureError,
         },
+        cpu_work::run_cpu_bound_replying,
+        frame_style::FrameStyle,
         source_type::SourceType,
         tile_backpressure::request_budget,
         tile_retry::{self, RequestDisposition, RequestKind, TileRequestOutcome},
@@ -25,6 +27,7 @@ use crate::{
         RasterLayersDataComponent, RasterSourceId,
     },
     render::{projection::raster_source_regions, view_state::ViewStatePadding},
+    style::Style,
     tcs::system::{System, SystemError, SystemResult},
 };
 
@@ -56,10 +59,20 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
+        tile_retry::stop_cancelled(world, self.kernel.apc());
         // Missing ancestors and deferred tiles must progress while the camera is stationary.
         // Each raster source covers the view at its own tile size and rounding, as GL JS's
         // per-source tile managers do; the tiles of every source are requested together.
-        let regions = raster_source_regions(style, view_state, world, ViewStatePadding::Loose)?;
+        let multi = world
+            .resources
+            .get::<crate::render::eye_covering::MultiViewExtractCovering>()
+            .filter(|m| m.active)
+            .cloned();
+        let regions = if let Some(multi) = &multi {
+            multi.raster_regions.clone()
+        } else {
+            raster_source_regions(style, view_state, world, ViewStatePadding::Loose)?
+        };
         let mut requested = HashSet::new();
         let mut budget = request_budget(world);
         let wanted = wanted_tiles(regions, style, world);
@@ -67,6 +80,7 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             .into_iter()
             .map(|group| RasterSourceId::new(group.source_name))
             .collect();
+        let mut frame_style = FrameStyle::new(style);
         for coords in wanted {
             if !requested.insert(coords) {
                 continue;
@@ -90,12 +104,20 @@ impl<E: Environment, T: RasterTransferables> System for RequestSystem<E, T> {
             }
             // The rest wait for a later frame, once tiles in flight have landed.
             if budget == 0 {
-                break;
+                continue;
             }
             budget -= 1;
 
-            self.request(coords, style, world)?;
+            // One rejected tile must not cost the frame its other tiles.
+            if let Err(error) = self.request(coords, &mut frame_style, world) {
+                tracing::warn!(%error, "tile request rejected; a later frame requests the tile again");
+                crate::render::frame_signals::keep_animating(world);
+            }
         }
+        if let Some(multi) = &multi {
+            requested.extend(multi.skipped_wanted_raster.iter().copied());
+        }
+        tile_retry::want(world, RequestKind::Raster, &requested);
 
         Ok(())
     }
@@ -106,7 +128,12 @@ pub fn fetch_raster_apc<K: OffscreenKernel, T: RasterTransferables, C: Context +
     kernel: K,
 ) -> AsyncProcedureFuture {
     Box::pin(async move {
-        let (coords, style, attempt) = input.into_tile_request();
+        let Input {
+            coords,
+            style,
+            attempt,
+            ..
+        } = input;
         let context = AttemptContext::new(context, attempt);
 
         let client = kernel.source_client();
@@ -123,39 +150,108 @@ pub fn fetch_raster_apc<K: OffscreenKernel, T: RasterTransferables, C: Context +
                 .await?;
                 continue;
             }
-            match client.fetch(&coords, &group.source).await {
-                Ok(data) => {
-                    let mut process_context = ProcessRasterContext::<T, _>::new(context.clone());
-                    match process_raster_tile(
-                        &data,
-                        RasterTileRequest {
-                            coords,
-                            source: RasterSourceId::new(group.source_name.clone()),
-                        },
-                        &mut process_context,
-                    ) {
-                        Ok(()) => {}
-                        Err(ProcessRasterError::Send(source)) => {
-                            return Err(ProcedureError::Send(source))
-                        }
-                        Err(ProcessRasterError::Decoding { source }) => {
-                            tracing::warn!(%coords, source = ?group.source_name, error = %source, "invalid raster tile");
-                            context
-                                .send_back(T::LayerRasterMissing::build_from(
-                                    coords,
-                                    RasterSourceId::new(group.source_name.clone()),
-                                ))
-                                .map_err(ProcedureError::Send)?;
+            if group.source.format(&coords).is_some() {
+                use crate::sdf::assets::tiles::CachedTileFailure;
+                match client
+                    .assets()
+                    .load_raster_tile(&client, &group.source, &coords)
+                    .await
+                {
+                    Ok(rgba) => {
+                        let source = RasterSourceId::new(group.source_name.clone());
+                        // The shared image is copied into the reply, which is a full pass over
+                        // its pixels.
+                        let delivered = run_cpu_bound_replying(context.clone(), move |context| {
+                            ProcessRasterContext::<T, _>::new(context).finish_decoded(
+                                &coords,
+                                source,
+                                (*rgba).clone(),
+                            )
+                        })
+                        .await;
+                        match delivered {
+                            Ok(Err(ProcessRasterError::Send(source))) => {
+                                return Err(ProcedureError::Send(source))
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%coords, source = ?group.source_name, %error, "raster tile not delivered");
+                                context
+                                    .send_back(T::LayerRasterMissing::build_from(
+                                        coords,
+                                        RasterSourceId::new(group.source_name.clone()),
+                                    ))
+                                    .map_err(ProcedureError::Send)?;
+                            }
                         }
                     }
+                    Err(CachedTileFailure::Decode(error)) => {
+                        tracing::warn!(%coords, source = ?group.source_name, %error, "invalid raster tile");
+                        context
+                            .send_back(T::LayerRasterMissing::build_from(
+                                coords,
+                                RasterSourceId::new(group.source_name.clone()),
+                            ))
+                            .map_err(ProcedureError::Send)?;
+                    }
+                    Err(CachedTileFailure::NotFound) => {
+                        tracing::debug!(
+                            %coords,
+                            source = ?group.source_name,
+                            "no raster tile at the source; the layer is empty"
+                        );
+                        context
+                            .send_back(<T as RasterTransferables>::LayerRasterMissing::build_from(
+                                coords,
+                                RasterSourceId::new(group.source_name.clone()),
+                            ))
+                            .map_err(ProcedureError::Send)?;
+                    }
+                    Err(CachedTileFailure::Transport { retryable, message }) => {
+                        retry |= retryable;
+                        if retryable {
+                            tracing::warn!(
+                                %coords,
+                                source = ?group.source_name,
+                                error = %message,
+                                "raster tile fetch failed"
+                            );
+                        } else {
+                            tracing::error!(
+                                %coords,
+                                source = ?group.source_name,
+                                error = %message,
+                                "raster tile fetch failed"
+                            );
+                        }
+                        context
+                            .send_back(<T as RasterTransferables>::LayerRasterMissing::build_from(
+                                coords,
+                                RasterSourceId::new(group.source_name.clone()),
+                            ))
+                            .map_err(ProcedureError::Send)?;
+                    }
                 }
+                continue;
+            }
+
+            let data = match client.fetch(&coords, &group.source).await {
+                Ok(data) => data,
                 Err(error) => {
-                    retry |= error.is_retryable();
+                    let retryable = error.is_retryable();
+                    retry |= retryable;
                     if error.is_not_found() {
                         tracing::debug!(
                             %coords,
                             source = ?group.source_name,
                             "no raster tile at the source; the layer is empty"
+                        );
+                    } else if retryable {
+                        tracing::warn!(
+                            %coords,
+                            source = ?group.source_name,
+                            error = %error.describe(),
+                            "raster tile fetch failed"
                         );
                     } else {
                         tracing::error!(
@@ -172,6 +268,33 @@ pub fn fetch_raster_apc<K: OffscreenKernel, T: RasterTransferables, C: Context +
                             RasterSourceId::new(group.source_name.clone()),
                         ))
                         .map_err(ProcedureError::Send)?;
+                    continue;
+                }
+            };
+            let request = RasterTileRequest {
+                coords,
+                source: RasterSourceId::new(group.source_name.clone()),
+            };
+            let processed = run_cpu_bound_replying(context.clone(), move |context| {
+                let mut process_context = ProcessRasterContext::<T, _>::new(context);
+                process_raster_tile(&data, request, &mut process_context)
+            })
+            .await
+            .map_err(ProcessRasterError::CpuWork)
+            .and_then(|processed| processed);
+            match processed {
+                Ok(()) => {}
+                Err(ProcessRasterError::Send(source)) => return Err(ProcedureError::Send(source)),
+                Err(
+                    error @ (ProcessRasterError::Decoding { .. } | ProcessRasterError::CpuWork(_)),
+                ) => {
+                    tracing::warn!(%coords, source = ?group.source_name, %error, "invalid raster tile");
+                    context
+                        .send_back(T::LayerRasterMissing::build_from(
+                            coords,
+                            RasterSourceId::new(group.source_name.clone()),
+                        ))
+                        .map_err(ProcedureError::Send)?;
                 }
             }
         }
@@ -180,7 +303,7 @@ pub fn fetch_raster_apc<K: OffscreenKernel, T: RasterTransferables, C: Context +
             .send_back(TileRequestOutcome {
                 coords,
                 kind: RequestKind::Raster,
-                attempt,
+                attempt: Some(attempt),
                 disposition: if retry {
                     RequestDisposition::Retry
                 } else {
@@ -228,7 +351,7 @@ impl<E: Environment, T: RasterTransferables> RequestSystem<E, T> {
     fn request(
         &self,
         coords: crate::coords::WorldTileCoords,
-        style: &crate::style::Style,
+        style: &mut FrameStyle,
         world: &mut crate::tcs::world::World,
     ) -> SystemResult {
         let exists = world
@@ -242,12 +365,7 @@ impl<E: Environment, T: RasterTransferables> RequestSystem<E, T> {
         self.kernel
             .apc()
             .call(
-                Input::TrackedTileRequest {
-                    attempt,
-                    coords,
-                    style: style.clone(),
-                    overscaled_zoom: 0,
-                },
+                Input::new(coords, style.share(Style::clone), attempt),
                 fetch_raster_apc::<E::OffscreenKernelEnvironment, T, _>,
             )
             .map_err(|source| SystemError::TileRequest {
@@ -258,7 +376,7 @@ impl<E: Environment, T: RasterTransferables> RequestSystem<E, T> {
         if !exists {
             tile.insert(RasterLayersDataComponent::default());
         }
-        tile_retry::started(world, coords, RequestKind::Raster, attempt);
+        tile_retry::started(world, coords, RequestKind::Raster, attempt, None);
         tracing::debug!(%coords, "raster tile request accepted");
         Ok(())
     }

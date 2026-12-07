@@ -5,14 +5,14 @@
 use crate::{
     environment::Environment,
     io::source_client::{HttpSourceClient, SourceClient},
+    sdf::assets::AssetCache,
 };
 
-/// Owns the window factory, executor, worker transport and source loader selected by [`Environment`].
+/// Owns the window factory, worker transport and source loader selected by [`Environment`].
 /// Maps share the kernel with their plugins for the lifetime of those services.
 pub struct Kernel<E: Environment> {
     map_window_config: E::MapWindowConfig,
     apc: E::AsyncProcedureCall,
-    scheduler: E::Scheduler,
     source_client: SourceClient<E::HttpClient>,
 }
 
@@ -25,11 +25,6 @@ impl<E: Environment> Kernel<E> {
     /// Worker request and reply transport for this map.
     pub fn apc(&self) -> &E::AsyncProcedureCall {
         &self.apc
-    }
-
-    /// Executor for asynchronous tasks submitted by map systems.
-    pub fn scheduler(&self) -> &E::Scheduler {
-        &self.scheduler
     }
 
     /// Source loader used by the map's calling thread.
@@ -47,20 +42,17 @@ pub enum KernelBuildError {
     /// No worker request and reply transport was supplied.
     #[error("kernel requires an asynchronous procedure call transport")]
     MissingAsyncProcedureCall,
-    /// No asynchronous executor was supplied.
-    #[error("kernel requires a scheduler")]
-    MissingScheduler,
     /// No HTTP implementation was supplied.
     #[error("kernel requires an HTTP client")]
     MissingHttpClient,
 }
 
-/// Collects the four required host services before constructing a [`Kernel`].
+/// Collects the three required host services before constructing a [`Kernel`].
 pub struct KernelBuilder<E: Environment> {
     map_window_config: Option<E::MapWindowConfig>,
     apc: Option<E::AsyncProcedureCall>,
-    scheduler: Option<E::Scheduler>,
     http_client: Option<E::HttpClient>,
+    asset_cache: Option<AssetCache>,
 }
 
 impl<E: Environment> Default for KernelBuilder<E> {
@@ -70,25 +62,25 @@ impl<E: Environment> Default for KernelBuilder<E> {
 }
 
 impl<E: Environment> KernelBuilder<E> {
-    /// Starts with no services; all four `with_*` methods are required before [`Self::build`].
+    /// Starts with no services; the window, transport and HTTP `with_*` methods are required before [`Self::build`].
     pub fn new() -> Self {
         Self {
-            scheduler: None,
             apc: None,
             http_client: None,
             map_window_config: None,
+            asset_cache: None,
         }
+    }
+
+    /// Shares `asset_cache` with the map thread's [`SourceClient`].
+    pub fn with_asset_cache(mut self, asset_cache: AssetCache) -> Self {
+        self.asset_cache = Some(asset_cache);
+        self
     }
 
     /// Sets the window factory, replacing any configuration already supplied.
     pub fn with_map_window_config(mut self, map_window_config: E::MapWindowConfig) -> Self {
         self.map_window_config = Some(map_window_config);
-        self
-    }
-
-    /// Sets the executor, replacing any scheduler already supplied.
-    pub fn with_scheduler(mut self, scheduler: E::Scheduler) -> Self {
-        self.scheduler = Some(scheduler);
         self
     }
 
@@ -105,20 +97,25 @@ impl<E: Environment> KernelBuilder<E> {
     }
 
     /// Consumes the services without creating a window or submitting work.
-    /// Returns the first missing dependency in window, transport, scheduler, HTTP order.
+    /// Returns the first missing dependency in window, transport, HTTP order.
     pub fn build(self) -> Result<Kernel<E>, KernelBuildError> {
+        let map_window_config = self
+            .map_window_config
+            .ok_or(KernelBuildError::MissingWindowConfig)?;
+        let apc = self
+            .apc
+            .ok_or(KernelBuildError::MissingAsyncProcedureCall)?;
+        let http_client = self
+            .http_client
+            .ok_or(KernelBuildError::MissingHttpClient)?;
+        let mut source_client = SourceClient::new(HttpSourceClient::new(http_client));
+        if let Some(asset_cache) = self.asset_cache {
+            source_client = source_client.with_asset_cache(asset_cache);
+        }
         Ok(Kernel {
-            map_window_config: self
-                .map_window_config
-                .ok_or(KernelBuildError::MissingWindowConfig)?,
-            apc: self
-                .apc
-                .ok_or(KernelBuildError::MissingAsyncProcedureCall)?,
-            scheduler: self.scheduler.ok_or(KernelBuildError::MissingScheduler)?,
-            source_client: SourceClient::new(HttpSourceClient::new(
-                self.http_client
-                    .ok_or(KernelBuildError::MissingHttpClient)?,
-            )),
+            map_window_config,
+            apc,
+            source_client,
         })
     }
 }

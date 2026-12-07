@@ -16,9 +16,7 @@ use maplibre::{
     kernel::{Kernel, KernelBuilder},
     map::Map,
     plugin::Plugin,
-    render::{
-        builder::RendererBuilder, graph::RenderGraph, resource::Head, settings::WgpuSettings,
-    },
+    render::{builder::RendererBuilder, resource::Head, settings::WgpuSettings},
     schedule::{Schedule, Stage, StageResult},
     tcs::world::World,
 };
@@ -100,7 +98,6 @@ impl Scheduler for BrowserScheduler {
     }
 }
 type Environment = WinitEnvironment<
-    BrowserScheduler,
     GateClient,
     WHATWGOffscreenKernelEnvironment,
     SchedulerAsyncProcedureCall<WHATWGOffscreenKernelEnvironment, BrowserScheduler>,
@@ -144,7 +141,6 @@ fn map_with_plugins(
     let kernel = KernelBuilder::new()
         .with_map_window_config(config)
         .with_http_client(client)
-        .with_scheduler(BrowserScheduler)
         .with_apc(SchedulerAsyncProcedureCall::new(
             BrowserScheduler,
             OffscreenKernelConfig {
@@ -182,9 +178,10 @@ impl Plugin<Environment> for ReadyPlugin {
         _: &mut Schedule,
         _: Rc<Kernel<Environment>>,
         _: &mut World,
-        _: &mut RenderGraph,
-    ) {
+        _: &mut maplibre::render::Renderer,
+    ) -> Result<(), maplibre::plugin::PluginError> {
         self.ready.set(true);
+        Ok(())
     }
 }
 
@@ -206,8 +203,8 @@ impl Plugin<Environment> for PresentPlugin {
         schedule: &mut Schedule,
         _: Rc<Kernel<Environment>>,
         _: &mut World,
-        _: &mut RenderGraph,
-    ) {
+        _: &mut maplibre::render::Renderer,
+    ) -> Result<(), maplibre::plugin::PluginError> {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         schedule.add_stage(
@@ -216,7 +213,8 @@ impl Plugin<Environment> for PresentPlugin {
                 proxy: self.proxy.clone(),
                 generation,
             },
-        );
+        )?;
+        Ok(())
     }
 }
 struct Present {

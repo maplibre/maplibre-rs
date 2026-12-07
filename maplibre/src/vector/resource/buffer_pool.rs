@@ -138,6 +138,11 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Whether the pool holds non-zero vertex and index backing capacity.
+    pub fn has_capacity(&self) -> bool {
+        self.vertices.inner_size > 0 && self.indices.inner_size > 0
+    }
+
     /// Releases GPU geometry when the tile data and its glyph atlas leave the CPU cache.
     pub fn remove_tile(&mut self, coords: WorldTileCoords) {
         self.pattern_runs.retain(|(tile, _), _| *tile != coords);
@@ -248,6 +253,14 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
         self.revision
     }
 
+    /// Returns `true` when all backing sub-allocation capacities are zero.
+    pub fn is_empty(&self) -> bool {
+        self.vertices.inner_size == 0
+            && self.indices.inner_size == 0
+            && self.layer_metadata.inner_size == 0
+            && self.feature_metadata.inner_size == 0
+    }
+
     pub fn get_loaded_style_layers_at(&self, coords: WorldTileCoords) -> Option<HashSet<&str>> {
         self.index.get_layers(coords).map(|layers| {
             layers
@@ -312,6 +325,28 @@ impl<Q: Queue<B>, B, V: Pod, I: Pod, TM: Pod, FM: Pod> BufferPool<Q, B, V, I, TM
             &self.feature_metadata.inner,
             entry.buffer_feature_metadata.start,
             &bytemuck::cast_slice(feature_metadata)[0..aligned_feature_metadata_bytes as usize],
+        );
+    }
+
+    /// Rewrites a layer's indices in place, as when its labels are drawn in a new order; the
+    /// count must be the one it was uploaded with.
+    pub fn update_indices(&self, queue: &Q, entry: &IndexEntry, indices: &[I]) {
+        let bytes = std::mem::size_of_val(indices) as wgpu::BufferAddress;
+        let allocated = entry.buffer_indices.end - entry.buffer_indices.start;
+        if bytes > allocated || !bytes.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+            tracing::error!(
+                coords = %entry.coords,
+                layer = %entry.style_layer.id,
+                allocated,
+                offered = bytes,
+                "index update skipped: it does not fit the allocation"
+            );
+            return;
+        }
+        queue.write_buffer(
+            &self.indices.inner,
+            entry.buffer_indices.start,
+            bytemuck::cast_slice(indices),
         );
     }
 

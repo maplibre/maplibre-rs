@@ -27,6 +27,8 @@ fn camera(center: LatLon, zoom: f64) -> GlobeCameraState {
         roll_degrees: 0.0,
         center_offset: Point2::new(0.0, 0.0),
         body: Body::EARTH,
+        target_elevation_meters: 0.0,
+        radius_pixels: None,
     })
     .unwrap_or_else(|error| panic!("camera must be valid: {error}"))
 }
@@ -120,4 +122,19 @@ fn on_sphere_grab_uses_requested_anchor() {
         .unwrap_or_else(|| panic!("center drag must produce a pan update"));
 
     assert_ne!(dragged.center.longitude, centered.center.longitude);
+}
+
+#[test]
+fn polar_anchor_clamps_latitude_to_mercator_limit_with_bounded_zoom_adjustment() {
+    let update = pan_center_to_anchor(
+        LatLon::new(75.0, 85.0),
+        0.0,
+        LatLon::new(90.0, 85.0),
+        LatLon::new(75.0, 85.0),
+    );
+
+    assert!(update.center.latitude <= super::MAX_VALID_LATITUDE);
+    assert!((update.center.latitude - super::MAX_VALID_LATITUDE).abs() < 1e-9);
+    assert!(update.zoom_adjustment.is_finite());
+    assert!(update.zoom_adjustment > -2.0);
 }

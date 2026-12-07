@@ -32,12 +32,27 @@ pub struct CollisionSystem {
     placed_view: Option<(cgmath::Matrix4<f64>, (f64, f64))>,
     history: temporal::PlacementHistory,
     uploaded: HashMap<(WorldTileCoords, String), (u64, u64)>,
+    draw_sort: draw_sort::DrawSort,
+    /// Revision of the host's label obstacles the last placement kept clear.
+    obstacles: u64,
+}
+
+/// World-level counter recording how many times [`CollisionSystem`] has executed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollisionStats {
+    /// Total non-short-circuited [`CollisionSystem`] ticks on this world.
+    pub runs: u32,
 }
 
 impl CollisionSystem {
     /// Starts with no placement history or uploaded metadata fingerprints.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of times placement checks have executed on this system instance.
+    pub fn runs(&self) -> u32 {
+        self.runs
     }
 }
 
@@ -69,10 +84,14 @@ impl System for CollisionSystem {
             ..
         }: &mut MapContext,
     ) -> SystemResult {
-        if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+        if renderer.settings.symbol_pools.is_empty()
+            || crate::render::eye_covering::EyeInFrame::reuses_content(world)
+        {
             return Ok(());
         }
         self.runs = self.runs.wrapping_add(1);
+        let stats = world.resources.get_or_init_mut::<CollisionStats>();
+        stats.runs = stats.runs.wrapping_add(1);
         let seen: HashSet<_> = world
             .resources
             .get::<super::covering::SymbolCovering>()
@@ -95,10 +114,30 @@ impl System for CollisionSystem {
                 .flatten()
                 .all(|value| value.is_finite())
             && self.placed_view.as_ref() != Some(&view);
-        if !new_content && !moved && !self.history.fading && !self.runs.is_multiple_of(8) {
+        let obstacles = world
+            .resources
+            .get::<super::obstacles::LabelObstacles>()
+            .map_or(0, super::obstacles::LabelObstacles::revision);
+        let obstructed = obstacles != self.obstacles;
+        if !new_content
+            && !moved
+            && !obstructed
+            && !self.history.fading
+            && !self.runs.is_multiple_of(8)
+        {
             return Ok(());
         }
+        self.obstacles = obstacles;
         self.placed_view = Some(view);
+        self.draw_sort.follow_bearing(
+            world,
+            &renderer.queue,
+            (
+                view_state.camera().get_bearing().0,
+                view_state.style_zoom().value(),
+            ),
+            &layers,
+        );
         layers.sort_by_key(|(index, layer, _)| {
             (
                 std::cmp::Reverse(*index),
@@ -127,11 +166,21 @@ impl System for CollisionSystem {
         );
         self.uploaded.retain(|(coords, _), _| seen.contains(coords));
         world.resources.insert(placed);
+        world.resources.insert(super::query::PlacementBearing(
+            view_state.camera().get_bearing().0,
+        ));
+        // Labels still fading in or out change the next frame.
+        if self.history.fading {
+            crate::render::frame_signals::keep_animating(world);
+        }
         Ok(())
     }
 }
 
+mod draw_sort;
+mod family;
 mod layer_pass;
+mod repeat_spacing;
 mod rules;
 mod temporal;
 
@@ -167,6 +216,20 @@ fn visible_layers<'a>(
     layers
 }
 
+/// The collision grid of a `width` by `height` view, holding the host's obstacles before any
+/// label, so labels are placed around them.
+fn obstructed_grid(
+    width: f64,
+    height: f64,
+    obstacles: Option<&super::obstacles::LabelObstacles>,
+) -> CollisionGrid {
+    let mut grid = CollisionGrid::new(width, height);
+    for &rect in obstacles.map_or(&[][..], super::obstacles::LabelObstacles::boxes) {
+        grid.insert_as(rect, false);
+    }
+    grid
+}
+
 fn allocation(world: &crate::tcs::world::World, coords: WorldTileCoords, id: &str) -> Option<u64> {
     let Initialized(pool) = world.resources.get::<Eventually<SymbolBufferPool>>()? else {
         return None;
@@ -185,10 +248,14 @@ impl CollisionSystem {
         style: &crate::style::Style,
         view_state: &crate::render::view_state::ViewState,
         projection: &crate::render::projection::ShaderProjectionData,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         layers: Vec<VisibleLayer<'_>>,
     ) -> PlacedSymbols {
-        let mut boxes = CollisionGrid::new(view_state.width(), view_state.height());
+        let mut boxes = obstructed_grid(
+            view_state.width(),
+            view_state.height(),
+            world.resources.get::<super::obstacles::LabelObstacles>(),
+        );
         let mut updates = Vec::new();
         let mut placed = PlacedSymbols::default();
         let mut groups: Vec<(
@@ -206,14 +273,31 @@ impl CollisionSystem {
                 _ => groups.push((index, paint, vec![layer])),
             }
         }
+        // A layer GL JS would group with a lower one is placed by it, after the pass.
+        let leaders = family::leaders(style);
+        let present: HashSet<&str> = groups
+            .iter()
+            .map(|(_, _, members)| members[0].style_layer_id.as_str())
+            .collect();
+        let mut outcomes = HashMap::new();
+        let mut mirrored = Vec::new();
+        let mut placed_layers = Vec::new();
         for (_, paint, members) in groups {
+            let id = members[0].style_layer_id.clone();
+            if let Some(leader) = leaders
+                .get(&id)
+                .filter(|leader| **leader != id && present.contains(leader.as_str()))
+            {
+                mirrored.push((leader.clone(), paint, members));
+                continue;
+            }
             let limits = style
                 .layers
                 .iter()
-                .find(|style| style.id == members[0].style_layer_id)
+                .find(|style| style.id == id)
                 .map(|layer| [layer.minzoom.unwrap_or(0.0), layer.maxzoom.unwrap_or(24.0)])
                 .unwrap_or([0.0, 24.0]);
-            let metadata = place_layer(
+            let (metadata, outcome) = place_layer(
                 world,
                 view_state,
                 projection,
@@ -222,6 +306,24 @@ impl CollisionSystem {
                 limits,
                 (&mut boxes, &mut placed, &mut self.history),
             );
+            if leaders.get(&id) == Some(&id) {
+                outcomes.insert(id, (members.clone(), outcome));
+            }
+            placed_layers.push((members, metadata));
+        }
+        for (leader, paint, members) in mirrored {
+            let Some((leader_members, outcome)) = outcomes.get(&leader) else {
+                continue;
+            };
+            let metadata = family::mirror(
+                (leader_members, outcome),
+                &members,
+                (paint, view_state.style_zoom().value()),
+                &mut placed,
+            );
+            placed_layers.push((members, metadata));
+        }
+        for (members, metadata) in placed_layers {
             for (layer, metadata) in members.into_iter().zip(metadata) {
                 let key = (layer.coords, layer.style_layer_id.clone());
                 let Some(generation) = allocation(world, layer.coords, &layer.style_layer_id)

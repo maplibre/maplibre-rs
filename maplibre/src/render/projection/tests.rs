@@ -9,9 +9,9 @@ use crate::{
 
 #[test]
 fn shader_projection_data_has_uniform_safe_layout() {
-    assert_eq!(size_of::<ShaderProjectionData>(), 112);
+    assert_eq!(size_of::<ShaderProjectionData>(), 160);
     assert_eq!(align_of::<ShaderProjectionData>(), 4);
-    assert_eq!(size_of::<ShaderTileMetadata>(), 104);
+    assert_eq!(size_of::<ShaderTileMetadata>(), 120);
 }
 
 #[test]
@@ -172,7 +172,8 @@ async fn projection_aware_tile_pipelines_compile() {
         .request_device(&wgpu::DeviceDescriptor::default())
         .await
         .expect("GPU device should be available");
-    let projection = super::ProjectionGpuResources::new(&device);
+    let queue = crate::render::upload_queue::UploadQueue::new(queue);
+    let projection = super::ProjectionGpuResources::new(&device, &queue);
     let dashes = crate::vector::line_dash::LineDashResources::new(&device, &queue);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let shaders: [(&str, Box<dyn Shader>, bool, bool); 7] = [
@@ -282,6 +283,8 @@ fn the_projection_uniform_carries_the_body_radius() {
     let earth = super::projection_data_for_view(&style, &view).expect("valid state");
     view.set_body(crate::projection::body::Body {
         radius_meters: 1_737_400.0,
+        highest_ground_meters: 10_786.0,
+        lowest_ground_meters: -9_129.0,
     });
     let moon = super::projection_data_for_view(&style, &view).expect("valid state");
 
@@ -379,6 +382,118 @@ fn an_eyes_requests_cover_the_ground_behind_it() {
                 .iter()
                 .any(|candidate| tile_covers(*candidate, *tile)),
             "{tile} is drawn but not requested"
+        );
+    }
+}
+
+mod orbit_target {
+    use cgmath::{Deg, InnerSpace, Matrix4, Rad, SquareMatrix, Vector3};
+
+    use crate::{
+        coords::{LatLon, WorldCoords, Zoom},
+        projection::ProjectionType,
+        render::{
+            camera::EyeFrustum,
+            projection::globe_camera_for_view,
+            view_state::{ExternalAnchor, ExternalView, ViewState},
+        },
+        window::PhysicalSize,
+    };
+
+    fn view() -> ViewState {
+        ViewState::new(
+            PhysicalSize::new(2330, 1800).expect("viewport"),
+            WorldCoords::from((300.0 * 4096.0, 200.0 * 4096.0)),
+            Zoom::new(11.67),
+            Deg(70.0),
+            Deg(36.87),
+        )
+    }
+
+    #[test]
+    fn the_globe_camera_orbits_the_center_elevation_only_when_told_to() {
+        let mut state = view();
+        state.set_center_elevation(4000.0);
+        let sea_level = globe_camera_for_view(&state).expect("camera");
+        assert_eq!(
+            sea_level.target().magnitude(),
+            1.0,
+            "the preset orbits sea level"
+        );
+        state.set_globe_orbits_center(true);
+        let raised = globe_camera_for_view(&state).expect("camera");
+        let expected = 1.0 + 4000.0 / state.body().radius_meters;
+        assert!(
+            (raised.target().magnitude() - expected).abs() < 1e-12,
+            "the elevation is applied once: {} radii",
+            raised.target().magnitude()
+        );
+    }
+
+    #[test]
+    fn a_hosts_eye_stays_where_it_is_placed_whatever_the_center_elevation() {
+        let mut state = view();
+        state.set_globe_orbits_center(true);
+        let external = ExternalView {
+            anchor: ExternalAnchor {
+                position: LatLon::new(27.765, 88.054),
+                altitude_meters: 5000.0,
+            },
+            view: (Matrix4::from_translation(Vector3::new(0.0, 0.0, 9000.0))
+                * Matrix4::from_angle_x(Deg(70.0)))
+            .invert()
+            .expect("eye"),
+            frustum: EyeFrustum::symmetric(Rad(1.2), 2330.0 / 1800.0, 0.1, 1.0e8),
+        };
+        state
+            .set_external_view(external, &ProjectionType::VerticalPerspective)
+            .expect("eye");
+        state.set_center_elevation(0.0);
+        let low = globe_camera_for_view(&state).expect("camera");
+        state.set_center_elevation(4000.0);
+        let high = globe_camera_for_view(&state).expect("camera");
+        assert!(high.is_external_eye());
+        assert_eq!(low.camera_position(), high.camera_position());
+        assert_eq!(low.view_projection(), high.view_projection());
+        assert_eq!(low.clipping_plane(), high.clipping_plane());
+        assert_eq!(low.target(), high.target());
+        // Nor does the elevation reach the projection data drawn with the eye.
+        let style = vertical_perspective();
+        state.set_center_elevation(0.0);
+        let low = super::super::projection_data_for_view(&style, &state).expect("data");
+        state.set_center_elevation(4000.0);
+        let high = super::super::projection_data_for_view(&style, &state).expect("data");
+        assert_eq!(low.center_clip_w, high.center_clip_w);
+        assert_eq!(low.main_matrix, high.main_matrix);
+    }
+
+    fn vertical_perspective() -> crate::style::Style {
+        serde_json::from_str(
+            r#"{"version":8,"sources":{},"layers":[],"projection":{"type":"vertical-perspective"}}"#,
+        )
+        .expect("style")
+    }
+
+    #[test]
+    fn screen_sizes_scale_with_the_distance_to_the_raised_target() {
+        let style = vertical_perspective();
+        let mut state = view();
+        state.set_globe_orbits_center(true);
+        state.set_center_elevation(4000.0);
+        let data = super::super::projection_data_for_view(&style, &state).expect("data");
+        let camera = globe_camera_for_view(&state).expect("camera");
+        let target_w = (camera.wgpu_view_projection() * camera.target().extend(1.0)).w;
+        let sea_level = camera.wgpu_view_projection()
+            * crate::projection::globe::lat_lon_to_unit_sphere(camera.center()).extend(1.0);
+        assert!(
+            (f64::from(data.center_clip_w) / target_w - 1.0).abs() < 1e-6,
+            "center w {} is not the raised target's {target_w}",
+            data.center_clip_w
+        );
+        assert!(
+            (target_w - sea_level.w).abs() > 1.0,
+            "the raised target and the sea-level center lie apart: {target_w} and {}",
+            sea_level.w
         );
     }
 }

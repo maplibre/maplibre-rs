@@ -265,3 +265,15 @@ fn geojson_symbol_layers_produce_symbol_buckets() {
         [("label".to_string(), vec!["V12".to_string()])]
     );
 }
+
+#[path = "tests/camera_fields.rs"]
+mod camera_fields;
+
+#[path = "tests/navigation.rs"]
+mod navigation;
+
+#[path = "tests/lod_hysteresis.rs"]
+mod lod_hysteresis;
+
+#[path = "tests/long_jump.rs"]
+mod long_jump;

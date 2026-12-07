@@ -18,7 +18,6 @@ use crate::{
     plugin::Plugin,
     render::{
         eventually::Eventually,
-        graph::RenderGraph,
         shaders::{FillShaderFeatureMetadata, ShaderLayerMetadata},
         tile_view_pattern::{HasTile, ViewTileSources},
         RenderStageLabel, ShaderVertex,
@@ -32,13 +31,12 @@ use crate::{
         resource::BufferPool,
         resource_system::resource_system,
         tessellation::{IndexDataType, OverAlignedVertexBuffer},
-        upload_system::upload_system,
     },
 };
 
 pub(crate) mod content;
 #[cfg(feature = "mlt")]
-mod mlt;
+pub mod mlt;
 pub(crate) mod populate_world_system;
 mod process_vector;
 pub(crate) use process_vector::feature_properties;
@@ -64,13 +62,14 @@ impl Deref for VectorPipeline {
     }
 }
 
-struct LinePipeline(wgpu::RenderPipeline, wgpu::RenderPipeline);
-impl Deref for LinePipeline {
-    type Target = wgpu::RenderPipeline;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+/// The pipelines of stroked lines, by where a line lies.
+struct LinePipeline {
+    /// On the map plane, or draped into the terrain textures.
+    flat: wgpu::RenderPipeline,
+    /// At heights of its own, as a bridge deck or tunnel is, tested against the terrain depth.
+    structure: wgpu::RenderPipeline,
+    /// On the terrain surface at its width in screen pixels, with a terrain tile bound third.
+    terrain: wgpu::RenderPipeline,
 }
 
 /// The passes of extruded polygons: depth, colour once per pixel, and the stencil reset.
@@ -93,7 +92,7 @@ impl Deref for CirclePipeline {
 
 /// GPU storage for tile geometry, per-layer paint and per-vertex feature colors.
 pub type VectorBufferPool = BufferPool<
-    wgpu::Queue,
+    crate::render::upload_queue::UploadQueue,
     wgpu::Buffer,
     ShaderVertex,
     IndexDataType,
@@ -114,7 +113,7 @@ impl<T: VectorTransferables> Default for VectorPlugin<T> {
 /// A vector tile counts as available once the worker has finished it; the frame's own tiles
 /// and their stand-ins are chosen from these, and uploaded from there.
 #[derive(Default)]
-struct VectorTilesDone;
+pub(crate) struct VectorTilesDone;
 
 impl HasTile for VectorTilesDone {
     fn has_tile(&self, coords: WorldTileCoords, world: &World) -> bool {
@@ -144,6 +143,9 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
     }
     match world.resources.get::<Eventually<VectorBufferPool>>() {
         Some(Eventually::Initialized(pool)) => {
+            if !pool.has_capacity() {
+                return true;
+            }
             let loaded = pool.get_loaded_style_layers_at(coords).unwrap_or_default();
             buckets.layers.iter().all(|layer| match layer {
                 VectorLayerBucket::AvailableLayer(bucket) => {
@@ -157,14 +159,35 @@ pub fn geometry_uploaded(coords: WorldTileCoords, world: &World) -> bool {
     }
 }
 
+/// Checks that a tile's vector geometry has reached the active GPU buffer pool.
+pub(crate) struct UploadedVectorGeometry {
+    check_gpu: bool,
+}
+
+impl UploadedVectorGeometry {
+    pub(crate) fn for_world(world: &World) -> Self {
+        let check_gpu = matches!(
+            world.resources.get::<Eventually<VectorBufferPool>>(),
+            Some(Eventually::Initialized(pool)) if pool.has_capacity()
+        );
+        Self { check_gpu }
+    }
+}
+
+impl HasTile for UploadedVectorGeometry {
+    fn has_tile(&self, coords: WorldTileCoords, world: &World) -> bool {
+        !self.check_gpu || geometry_uploaded(coords, world)
+    }
+}
+
 impl<E: Environment, T: VectorTransferables> Plugin<E> for VectorPlugin<T> {
     fn build(
         &self,
         schedule: &mut Schedule,
         kernel: Rc<Kernel<E>>,
         world: &mut World,
-        _graph: &mut RenderGraph,
-    ) {
+        _renderer: &mut crate::render::Renderer,
+    ) -> Result<(), crate::plugin::PluginError> {
         let resources = &mut world.resources;
 
         resources.insert(Eventually::<VectorBufferPool>::Uninitialized);
@@ -178,17 +201,17 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for VectorPlugin<T> {
             .add::<VectorTilesDone>(TileKind::Vector);
 
         schedule.add_system_to_stage(
-            RenderStageLabel::Extract,
+            RenderStageLabel::Request,
             SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
-        );
+        )?;
         schedule.add_system_to_stage(
-            RenderStageLabel::Extract,
+            RenderStageLabel::Request,
             SystemContainer::new(PopulateWorldSystem::<E, T>::new(&kernel)),
-        );
+        )?;
 
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, upload_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system);
+        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system)?;
+        Ok(())
     }
 }
 

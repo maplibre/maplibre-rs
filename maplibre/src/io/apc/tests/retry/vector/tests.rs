@@ -61,7 +61,7 @@ async fn evicted_vector_completions_cannot_finish_the_new_request() {
 #[tokio::test]
 async fn repeated_success_keeps_one_current_bucket_per_style_layer() {
     use crate::{
-        io::apc::{AsyncProcedureCall, Input},
+        io::apc::AsyncProcedureCall,
         sdf::SymbolLayersDataComponent,
         vector::{DefaultVectorTransferables, VectorLayerBucketComponent},
     };
@@ -75,13 +75,11 @@ async fn repeated_success_keeps_one_current_bucket_per_style_layer() {
         .insert(VectorLayerBucketComponent::default())
         .insert(SymbolLayersDataComponent::default());
     for _ in 0..2 {
+        let input = test.direct_vector_input();
         test.kernel
             .apc()
             .call(
-                Input::TileRequest {
-                    coords: Default::default(),
-                    style: test.context.style.clone(),
-                },
+                input,
                 crate::vector::request_system::fetch_vector_apc::<_, DefaultVectorTransferables, _>,
             )
             .expect("admitted direct worker");
@@ -298,13 +296,13 @@ async fn a_malformed_geojson_document_is_a_terminal_typed_failure_that_is_not_re
     );
 }
 
-fn inline(data: &str) -> crate::style::source::GeoJsonData {
+pub(super) fn inline(data: &str) -> crate::style::source::GeoJsonData {
     crate::style::source::GeoJsonData::Inline(std::sync::Arc::new(
         serde_json::from_str(data).expect("geojson"),
     ))
 }
 
-const NOTHING: &str = r#"{"type":"FeatureCollection","features":[]}"#;
+pub(super) const NOTHING: &str = r#"{"type":"FeatureCollection","features":[]}"#;
 
 #[tokio::test]
 async fn set_data_replaces_loaded_tiles_and_an_empty_source_clears_them() {

@@ -10,7 +10,6 @@ use crate::{
         eventually::{Eventually, Eventually::Initialized},
         eye_covering::{drawn_covering, EyeInFrame},
         memory_budget::MemoryBudget,
-        render_phase::{LayerItem, RenderPhase},
         tile_view_pattern::{WgpuTileViewPattern, DEFAULT_TILE_SIZE},
         view_state::ViewState,
         Renderer,
@@ -22,7 +21,7 @@ use crate::{
     },
     terrain::{
         drape_cache::{fingerprint, DrapeState, SourceContent},
-        drape_targets::{collect_layer_specs, is_drapeable, select_targets, TargetSpec},
+        drape_targets::{collect_layer_specs, select_targets, TargetSpec},
         resources::{TerrainDraw, TerrainResources, UNIFORM_STRIDE},
         source::{dem_source, DemSource},
         DrapePhase, TerrainFrame,
@@ -35,19 +34,15 @@ pub(crate) mod edges;
 mod prefetch;
 mod readiness;
 mod targets;
-use targets::target_specs;
-
-pub(crate) fn uses_uniform_texture_covering(view_state: &ViewState) -> bool {
-    use cgmath::InnerSpace;
-    view_state.external_globe_eye().is_some_and(|eye| {
-        (eye.position.magnitude() - 1.0) * view_state.body().radius_meters >= 60_000.0
-    })
-}
+pub(crate) use targets::{procedural_specs, target_specs};
 mod drape_phase;
-mod surface_covering;
+mod frame;
+pub(crate) mod surface_covering;
 mod uniforms;
-use drape_phase::{background_clear_color, build_drape_phase, drape_metadata};
-use uniforms::{present_ancestors, TerrainEyeFrame};
+use drape_phase::{background_clear_color, encode_drapes};
+use frame::{hide_draped_layers, set_frame};
+use uniforms::present_ancestors;
+pub(crate) use uniforms::TerrainEyeFrame;
 
 /// Divisor of the tile circumference giving the skirt drop, as in GL JS `getSkirtLength`.
 const SKIRT_DIVISOR: f64 = 5.0;
@@ -60,15 +55,53 @@ const MAX_DRAPES_PER_FRAME: usize = 24;
 /// of tiles within a few frames, and a display's frame budget holds only a few drapes.
 const EYE_DRAPES_PER_FRAME: usize = 8;
 
+/// How many drapes a frame draws, the rest waiting for later frames.
+#[derive(Clone, Copy, Debug)]
+pub struct DrapeBudget {
+    /// Drapes per frame of the map's own camera.
+    pub per_frame: usize,
+    /// Drapes per frame while a host's eye drives the map.
+    pub per_eye_frame: usize,
+    /// GPU time a frame spends on drapes while the camera moves; the drapes past it keep their
+    /// previous or an ancestor's texture until a later frame.
+    pub moving_time: std::time::Duration,
+}
+
+impl Default for DrapeBudget {
+    fn default() -> Self {
+        Self {
+            per_frame: MAX_DRAPES_PER_FRAME,
+            per_eye_frame: EYE_DRAPES_PER_FRAME,
+            moving_time: std::time::Duration::from_millis(4),
+        }
+    }
+}
+
 pub fn queue_system(
     MapContext {
         style,
         view_state,
         world,
-        renderer: Renderer { device, queue, .. },
+        renderer:
+            Renderer {
+                device,
+                queue,
+                settings,
+                ..
+            },
         ..
     }: &mut MapContext,
 ) -> SystemResult {
+    let drape_mode = world
+        .resources
+        .get::<crate::render::settings::TerrainDrapeMode>()
+        .copied()
+        .unwrap_or_else(|| settings.effective_terrain_drape_mode());
+    if let Some(Initialized(terrain)) = world.resources.get_mut::<Eventually<TerrainResources>>() {
+        if terrain.drape_mode() != drape_mode {
+            terrain.set_drape_mode(device, drape_mode);
+        }
+    }
     if EyeInFrame::reuses_content(world) {
         return uniforms::replay(world, style, view_state, queue);
     }
@@ -78,26 +111,35 @@ pub fn queue_system(
         .insert(surface_covering::SurfaceTiles::default());
     let Some(dem) = dem_source(style) else {
         world.resources.insert(DrapePhase::default());
-        world.resources.insert(TerrainFrame::default());
+        set_frame(world, TerrainFrame::default());
         return Ok(());
     };
-    let specs = target_specs(style, view_state, world)?;
-    let PreparedDrapes {
-        redraw,
-        sources,
-        clear_color,
-    } = prepare_drapes(&specs, style, view_state, world, device)?;
-    let paint_zoom =
-        crate::vector::upload_system::paint::current_zoom(world, view_state.style_zoom().value());
-    let phase = encode_drapes(
-        &specs,
-        &redraw,
-        clear_color,
-        world,
-        crate::coords::Zoom::new(paint_zoom),
-        queue,
-    )?;
-    let (surface_specs, surface_sources) = surface_covering::for_frame(world, &specs, &sources);
+    let (phase, surface_specs, surface_sources) = if drape_mode.is_procedural_relief() {
+        let specs = procedural_specs(style, view_state, world)?;
+        let sources = vec![None; specs.len()];
+        (DrapePhase::default(), specs, sources)
+    } else {
+        let specs = target_specs(style, view_state, world)?;
+        let PreparedDrapes {
+            redraw,
+            sources,
+            clear_color,
+        } = prepare_drapes(&specs, style, view_state, world, device)?;
+        let paint_zoom = crate::vector::upload_system::paint::current_zoom(
+            world,
+            view_state.style_zoom().value(),
+        );
+        let phase = encode_drapes(
+            &specs,
+            &redraw,
+            clear_color,
+            world,
+            crate::coords::Zoom::new(paint_zoom),
+            queue,
+        )?;
+        let (surface_specs, surface_sources) = surface_covering::for_frame(world, &specs, &sources);
+        (phase, surface_specs, surface_sources)
+    };
     queue_tiles(
         world,
         style,
@@ -116,25 +158,14 @@ pub fn queue_system(
         .max()
         .unwrap_or(0);
     world.resources.insert(phase);
-    world.resources.insert(TerrainFrame {
-        active: true,
-        draw_after_layer_index,
-    });
+    set_frame(
+        world,
+        TerrainFrame {
+            active: true,
+            draw_after_layer_index,
+        },
+    );
     Ok(())
-}
-
-fn hide_draped_layers(world: &mut World, style: &Style) {
-    let drapeable: HashSet<&str> = style
-        .layers
-        .iter()
-        .filter(|layer| {
-            is_drapeable(&layer.type_) && crate::vector::structures::kind(layer).is_none()
-        })
-        .map(|layer| layer.id.as_str())
-        .collect();
-    if let Some(layer_phase) = world.resources.get_mut::<RenderPhase<LayerItem>>() {
-        layer_phase.retain(|item| !drapeable.contains(item.style_layer.as_str()));
-    }
 }
 
 /// Which of the acquired drapes to draw this frame, at most `budget`: tiles never drawn
@@ -219,17 +250,21 @@ fn loaded_content(world: &World) -> LoadedContent<'_> {
 mod tests;
 
 fn acquire_drapes(
-    specs: &[TargetSpec],
+    (specs, extra_retained): (&[TargetSpec], Option<&HashSet<WorldTileCoords>>),
     prints: &[u64],
     ready: &[bool],
     memory: MemoryBudget,
-    external: bool,
+    (budget, limit): (usize, usize),
     terrain: &mut TerrainResources,
     device: &wgpu::Device,
-) -> (Vec<bool>, Vec<Option<WorldTileCoords>>) {
-    let keep = covering::retained_textures(specs.iter().map(|spec| spec.coords), |coords| {
-        terrain.drape_texture(coords).is_some()
-    });
+) -> (Vec<bool>, Vec<Option<WorldTileCoords>>, bool) {
+    let keep = covering::retained_textures(
+        specs
+            .iter()
+            .map(|spec| spec.coords)
+            .chain(extra_retained.into_iter().flatten().copied()),
+        |coords| terrain.drape_texture(coords).is_some(),
+    );
     terrain.retain_drapes(&keep);
     // Unready tiles keep their last valid texture or a background surface.
     if memory.is_tight() {
@@ -250,19 +285,31 @@ fn acquire_drapes(
             }
         })
         .collect();
-    let budget = if external {
-        EYE_DRAPES_PER_FRAME
-    } else {
-        MAX_DRAPES_PER_FRAME
-    };
-    let redraw = budget_redraws(&states, budget);
+    let mut redraw = budget_redraws(&states, budget);
+    // A new drape with no drawn ancestor would leave its tile blank, so it is drawn past the time
+    // budget, up to the count a frame's command buffer holds.
+    let mut drawn = redraw.iter().filter(|drawn| **drawn).count();
+    for (index, (spec, state)) in specs.iter().zip(&states).enumerate() {
+        if drawn >= limit {
+            break;
+        }
+        if *state == DrapeState::New
+            && !redraw[index]
+            && present_ancestors(spec.coords, terrain).is_empty()
+        {
+            redraw[index] = true;
+            drawn += 1;
+        }
+    }
+    let mut deferred = false;
     for ((spec, state), drawn) in specs.iter().zip(&states).zip(&redraw) {
         if !matches!(state, DrapeState::Unchanged | DrapeState::Withheld) && !drawn {
             terrain.defer_drape(spec.coords, *state);
+            deferred = true;
         }
     }
     let sources = drape_sources(specs, &states, &redraw, ready, terrain);
-    (redraw, sources)
+    (redraw, sources, deferred)
 }
 
 fn drape_sources(
@@ -304,7 +351,7 @@ fn queue_tiles(
     style: &Style,
     view_state: &ViewState,
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    queue: &crate::render::upload_queue::UploadQueue,
     dem: &DemSource,
     targets: (&[TargetSpec], &[Option<WorldTileCoords>]),
 ) -> SystemResult {
@@ -313,11 +360,7 @@ fn queue_tiles(
         .resources
         .get::<surface_covering::SurfaceCopies>()
         .map(|copies| copies.0.clone());
-    let skirts = world
-        .resources
-        .get::<crate::terrain::TerrainSkirts>()
-        .copied()
-        .unwrap_or_default();
+    let ctx = uniforms::surface_context(world, style, view_state, dem);
     {
         let Some(Initialized(terrain)) = world.resources.get_mut::<Eventually<TerrainResources>>()
         else {
@@ -326,10 +369,11 @@ fn queue_tiles(
         let uniforms::PreparedTerrain {
             mut uniforms,
             sources,
-        } = uniforms::prepare_tiles(targets, style, view_state, terrain, (dem, skirts));
-        edge_cache.apply(&sources, &mut uniforms, &world.tiles);
+        } = uniforms::prepare_tiles(targets, terrain, &world.tiles, ctx);
+        let edges = edge_cache.apply(&sources, &mut uniforms, &world.tiles);
         let (sources, placed) =
             uniforms::with_world_copies(&mut uniforms, sources, copies.as_ref(), view_state);
+        terrain.write_edges(queue, &edges);
         let written = terrain.write_uniforms(queue, &uniforms);
         tracing::debug!(
             targets = targets.0.len(),
@@ -410,62 +454,58 @@ fn prepare_drapes(
         _ => 0,
     };
     surface_covering::fit_metadata(specs, &mut ready, capacity);
-    let (redraw, drape_sources) = {
+    let budget = world
+        .resources
+        .get::<DrapeBudget>()
+        .copied()
+        .unwrap_or_default();
+    let limit = if view_state.has_external_view() {
+        budget.per_eye_frame
+    } else {
+        budget.per_frame
+    };
+    // A moving view draws what fits its time; the view at rest draws the rest at full pace.
+    let budget = if crate::render::frame_signals::camera_moved(world, view_state) {
+        world
+            .resources
+            .get::<crate::terrain::drape_timing::DrapeCost>()
+            .copied()
+            .unwrap_or_default()
+            .drapes_within(budget.moving_time, limit)
+    } else {
+        limit
+    };
+    let extra_retained = world
+        .resources
+        .get::<crate::render::eye_covering::SlotResidencyFloor>()
+        .map(|floor| floor.retained_drapes.clone());
+    let (redraw, drape_sources, deferred) = {
         let Some(Initialized(terrain)) = world.resources.get_mut::<Eventually<TerrainResources>>()
         else {
             return Err(SystemError::Dependencies);
         };
         terrain.ensure_scratch(device);
         acquire_drapes(
-            specs,
+            (specs, extra_retained.as_ref()),
             &prints,
             &ready,
             memory,
-            view_state.has_external_view(),
+            (budget, limit),
             terrain,
             device,
         )
     };
+    crate::render::frame_signals::count_drape_redraws(
+        world,
+        redraw.iter().filter(|drawn| **drawn).count(),
+    );
+    // A drape left for a later frame's budget needs that frame.
+    if deferred {
+        crate::render::frame_signals::keep_animating(world);
+    }
     Ok(PreparedDrapes {
         redraw,
         sources: drape_sources,
         clear_color,
     })
-}
-
-fn encode_drapes(
-    specs: &[TargetSpec],
-    redraw: &[bool],
-    clear_color: wgpu::Color,
-    world: &mut World,
-    zoom: crate::coords::Zoom,
-    queue: &wgpu::Queue,
-) -> Result<DrapePhase, SystemError> {
-    let capacity = match world.resources.get::<Eventually<WgpuTileViewPattern>>() {
-        Some(Initialized(pattern)) => pattern.remaining_metadata_capacity(),
-        _ => return Err(SystemError::Dependencies),
-    };
-
-    let (metadata, slots) = drape_metadata(specs, redraw, capacity, zoom);
-    let ranges = {
-        let Some(Initialized(pattern)) =
-            world.resources.get_mut::<Eventually<WgpuTileViewPattern>>()
-        else {
-            return Err(SystemError::Dependencies);
-        };
-        pattern
-            .upload_extra_metadata(queue, &metadata)
-            .map_err(|error| {
-                tracing::error!(%error, "unable to upload drape metadata");
-                SystemError::Setup
-            })?
-    };
-    Ok(build_drape_phase(
-        specs,
-        redraw,
-        &slots,
-        &ranges,
-        zoom,
-        clear_color,
-    ))
 }

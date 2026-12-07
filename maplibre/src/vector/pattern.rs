@@ -5,10 +5,8 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use wgpu::util::DeviceExt;
-
 use crate::style::{
-    layer::{LayerPaint, StyleProperty, TextField},
+    layer::{LayerPaint, PatternName, StyleProperty},
     Style, StyleImage,
 };
 
@@ -76,21 +74,21 @@ pub(crate) fn pattern_name(paint: &LayerPaint, zoom: f64) -> Option<String> {
         LayerPaint::Background(background) => background.background_pattern.as_ref()?,
         _ => return None,
     };
-    StyleProperty::<TextField>::parse(value)
+    StyleProperty::<PatternName>::parse(value)
         .evaluate_at_zoom(zoom)
         .map(|name| name.0)
         .filter(|name| !name.is_empty())
 }
 
 /// The pattern property of a fill, extrusion or line layer when its image varies by feature.
-pub(crate) fn per_feature_pattern(paint: &LayerPaint) -> Option<StyleProperty<TextField>> {
+pub(crate) fn per_feature_pattern(paint: &LayerPaint) -> Option<StyleProperty<PatternName>> {
     let value = match paint {
         LayerPaint::Fill(fill) => fill.fill_pattern.as_ref()?,
         LayerPaint::FillExtrusion(extrusion) => extrusion.fill_extrusion_pattern.as_ref()?,
         LayerPaint::Line(line) => line.line_pattern.as_ref()?,
         _ => return None,
     };
-    let property = StyleProperty::<TextField>::parse(value);
+    let property = StyleProperty::<PatternName>::parse(value);
     (!property.is_feature_constant()).then_some(property)
 }
 
@@ -104,7 +102,7 @@ pub(crate) fn names_missing_image(paint: Option<&LayerPaint>, style: &Style, zoo
         _ => None,
     };
     value.is_some_and(|value| {
-        let property = StyleProperty::<TextField>::parse(value);
+        let property = StyleProperty::<PatternName>::parse(value);
         // A feature's own name decides, where its geometry is drawn.
         property.is_feature_constant()
             && property
@@ -169,7 +167,7 @@ impl PatternResources {
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         style: &Style,
         zoom: f64,
     ) {
@@ -219,7 +217,7 @@ impl PatternResources {
     fn update_images(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         style: &Style,
         scale: f32,
     ) {
@@ -272,7 +270,7 @@ impl PatternResources {
     fn bind(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         image: &StyleImage,
         (fingerprint, scale): (u64, f32),
     ) -> Option<PatternBinding> {
@@ -282,8 +280,8 @@ impl PatternResources {
         {
             return None;
         }
-        let texture = device.create_texture_with_data(
-            queue,
+        let texture = queue.create_texture_with_data(
+            device,
             &wgpu::TextureDescriptor {
                 label: Some("fill pattern"),
                 size: wgpu::Extent3d {
@@ -303,11 +301,14 @@ impl PatternResources {
         );
         let ratio = image.pixel_ratio.max(0.01);
         let display = [image.width as f32 / ratio, image.height as f32 / ratio];
-        let size = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fill pattern size"),
-            contents: bytemuck::cast_slice(&size(display, scale)),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let size = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("fill pattern size"),
+                contents: bytemuck::cast_slice(&size(display, scale)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let view = texture.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fill pattern"),

@@ -1,22 +1,14 @@
 //! Uploads data to the GPU which is needed for rendering.
 
-use std::collections::HashSet;
-
 use crate::{
     context::MapContext,
-    io::tile_sources::TileKind,
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        memory_budget::UPLOADS_PER_FRAME,
-        shaders::{FillShaderFeatureMetadata, ShaderLayerMetadata, Vec4f32},
-        tile_view_pattern::WgpuTileViewPattern,
+        memory_budget::{FrameUploads, UploadKind},
+        shaders::{FillShaderFeatureMetadata, Vec4f32},
         Renderer,
     },
-    style::{
-        circle::{CirclePitchAlignment, CirclePitchScale},
-        layer::LayerPaint,
-        Style,
-    },
+    style::{layer::LayerPaint, Style},
     tcs::{
         system::{SystemError, SystemResult},
         tiles::Tiles,
@@ -26,8 +18,11 @@ use crate::{
     },
 };
 
+mod metadata;
 pub(crate) mod paint;
 mod sources;
+
+use metadata::{feature_metadata, metadata_for_layer};
 
 pub(crate) fn drape_paint_zoom(zoom: f64) -> f64 {
     (zoom * 8.0).round() / 8.0
@@ -46,27 +41,32 @@ pub fn upload_system(
         world,
         style,
         view_state,
-        renderer: Renderer { queue, .. },
+        renderer: Renderer {
+            queue, settings, ..
+        },
         ..
     }: &mut MapContext,
 ) -> SystemResult {
-    if crate::render::eye_covering::EyeInFrame::reuses_content(world) {
+    let Some(pool_state) = world.resources.get::<Eventually<VectorBufferPool>>() else {
+        return Ok(());
+    };
+    if !matches!(pool_state, Initialized(_)) {
+        return Err(SystemError::Dependencies);
+    }
+    if settings.buffer_pools.is_empty()
+        || crate::render::eye_covering::EyeInFrame::reuses_content(world)
+    {
         return Ok(());
     }
     let (paint_frame, previous_paint) = frame_paint(world, style, view_state);
     let refresh_paint = previous_paint != Some(paint_frame);
-    let Some(Initialized(pattern)) = world.resources.get::<Eventually<WgpuTileViewPattern>>()
-    else {
-        return Err(SystemError::Dependencies);
-    };
-    let source_tiles = if style.terrain.is_some() {
-        sources::terrain_sources(world, style)
-    } else {
-        sources_for_upload(pattern)
-    };
-    let painted_tiles = painted_tiles(pattern, &source_tiles);
+    let (source_tiles, painted_tiles) =
+        sources::frame_sources_and_painted(world, style, view_state)?;
     let (spatial, changed) = super::structures::for_frame(world, style, &painted_tiles);
-    let Some(Initialized(buffer_pool)) = world.resources.get_mut::<Eventually<VectorBufferPool>>()
+    world.resources.get_or_init_mut::<FrameUploads>();
+    let Some((Initialized(buffer_pool), budget)) = world
+        .resources
+        .query_mut::<(&mut Eventually<VectorBufferPool>, &mut FrameUploads)>()
     else {
         return Err(SystemError::Dependencies);
     };
@@ -82,15 +82,18 @@ pub fn upload_system(
     if changed {
         super::structures::refresh_gpu(buffer_pool, queue, &spatial, &world.tiles);
     }
-    upload_tessellated_layer(
+    let deferred = upload_tessellated_layer(
         buffer_pool,
         queue,
         &mut world.tiles,
         style,
         source_tiles,
-        &spatial,
-        paint_frame,
+        (&spatial, paint_frame),
+        budget,
     );
+    if deferred {
+        crate::render::frame_signals::keep_animating(world);
+    }
     Ok(())
 }
 
@@ -121,46 +124,9 @@ fn frame_paint(
     (paint_frame, previous_paint)
 }
 
-fn painted_tiles(
-    pattern: &WgpuTileViewPattern,
-    source_tiles: &[crate::coords::WorldTileCoords],
-) -> Vec<crate::coords::WorldTileCoords> {
-    let mut painted_tiles = source_tiles.to_vec();
-    let mut seen: HashSet<_> = painted_tiles.iter().copied().collect();
-    for tile in pattern.iter() {
-        tile.render_kind(TileKind::Vector, |shape| {
-            if seen.insert(shape.coords()) {
-                painted_tiles.push(shape.coords());
-            }
-        });
-    }
-    painted_tiles
-}
-
-fn sources_for_upload(
-    tile_view_pattern: &WgpuTileViewPattern,
-) -> Vec<crate::coords::WorldTileCoords> {
-    let mut source_tiles = Vec::new();
-    let mut seen = HashSet::new();
-    for view_tile in tile_view_pattern.iter() {
-        // The view tile itself is uploaded whether or not the frame draws it yet: a tile
-        // counts as available only once it is in the pool, so the frame draws a stand-in
-        // until this upload has happened.
-        if seen.insert(view_tile.coords()) {
-            source_tiles.push(view_tile.coords());
-        }
-        view_tile.render_kind(TileKind::Vector, |shape| {
-            if seen.insert(shape.coords()) {
-                source_tiles.push(shape.coords());
-            }
-        });
-    }
-    source_tiles
-}
-
 fn refresh_layer_paint(
     buffer_pool: &VectorBufferPool,
-    queue: &wgpu::Queue,
+    queue: &crate::render::upload_queue::UploadQueue,
     source_tiles: &[crate::coords::WorldTileCoords],
     frame: VectorPaintFrame,
     previous: Option<VectorPaintFrame>,
@@ -202,19 +168,14 @@ fn refresh_layer_paint(
 
 fn upload_tessellated_layer(
     buffer_pool: &mut VectorBufferPool,
-    queue: &wgpu::Queue,
+    queue: &crate::render::upload_queue::UploadQueue,
     tiles: &mut Tiles,
     style: &Style,
     source_tiles: Vec<crate::coords::WorldTileCoords>,
-    spatial: &[super::structures::SpatialBuffer],
-    paint: VectorPaintFrame,
-) {
-    let mut uploaded_tiles = 0;
-    let mut bytes = crate::render::memory_budget::UploadBudget::new(16 << 20);
+    (spatial, paint): (&[super::structures::SpatialBuffer], VectorPaintFrame),
+    budget: &mut FrameUploads,
+) -> bool {
     for coords in source_tiles {
-        if uploaded_tiles >= UPLOADS_PER_FRAME {
-            break;
-        }
         super::content::ensure(tiles, coords);
         let Some((layers, pending)) = tiles.query_mut::<(
             &mut VectorLayerBucketComponent,
@@ -250,8 +211,10 @@ fn upload_tessellated_layer(
             if bucket.buffer.buffer.indices.is_empty() {
                 buffer_pool.remove_layer(coords, &style_layer.id);
             } else {
-                if !bytes.take(upload_size(bucket)) {
-                    return;
+                if budget.geometry_tiles_exhausted()
+                    || !budget.take(UploadKind::Geometry, upload_size(bucket))
+                {
+                    return true;
                 }
                 if !upload_bucket(buffer_pool, queue, style_layer, bucket, spatial, paint) {
                     continue;
@@ -263,9 +226,10 @@ fn upload_tessellated_layer(
             }
         }
         if uploaded {
-            uploaded_tiles += 1;
+            budget.count_geometry_tile();
         }
     }
+    false
 }
 
 fn upload_size(bucket: &AvailableVectorLayerBucket) -> usize {
@@ -281,7 +245,7 @@ fn upload_size(bucket: &AvailableVectorLayerBucket) -> usize {
 
 fn upload_bucket(
     buffer_pool: &mut VectorBufferPool,
-    queue: &wgpu::Queue,
+    queue: &crate::render::upload_queue::UploadQueue,
     style_layer: &crate::style::layer::StyleLayer,
     bucket: &AvailableVectorLayerBucket,
     spatial: &[super::structures::SpatialBuffer],
@@ -424,101 +388,6 @@ fn layer_translate_tile_units(
 
 #[cfg(test)]
 mod tests;
-
-fn metadata_for_layer(
-    style_layer: &crate::style::layer::StyleLayer,
-    coords: crate::coords::WorldTileCoords,
-    frame: VectorPaintFrame,
-) -> ShaderLayerMetadata {
-    let VectorPaintFrame {
-        zoom,
-        bearing,
-        light,
-    } = frame;
-    // Extract line-width from style paint (default 1.0px)
-    let line_width = match &style_layer.paint {
-        Some(LayerPaint::Line(paint)) => paint
-            .line_width
-            .as_ref()
-            .and_then(|w| w.evaluate_at_zoom(f64::from(zoom)))
-            .unwrap_or(1.0),
-        _ => 1.0,
-    };
-    let translate = layer_translate_tile_units(style_layer.paint.as_ref(), coords.z, zoom, bearing);
-    let mut layer_metadata =
-        ShaderLayerMetadata::new(style_layer.index as f32, line_width, translate);
-    if let Some(LayerPaint::Heatmap(paint)) = &style_layer.paint {
-        let zoom = f64::from(zoom);
-        // Radius and intensity are one value per layer, taken at the view zoom.
-        layer_metadata.line_width = if paint.radius_per_feature() {
-            1.0
-        } else {
-            paint.radius_at(zoom)
-        };
-        layer_metadata.circle_params = [paint.intensity_at(zoom), 1.0, 0.0, 0.0];
-    }
-    if let Some(LayerPaint::Line(paint)) = &style_layer.paint {
-        let value = |property: &Option<crate::style::layer::StyleProperty<f32>>| {
-            property
-                .as_ref()
-                .and_then(|property| property.evaluate_at_zoom(f64::from(zoom)))
-                .unwrap_or(0.0)
-        };
-        layer_metadata.circle_params = [
-            value(&paint.line_offset),
-            value(&paint.line_gap_width).max(0.0),
-            value(&paint.line_blur).max(0.0),
-            f32::from(paint.line_gradient.is_some()),
-        ];
-    }
-    if let Some(LayerPaint::Circle(paint)) = &style_layer.paint {
-        let zoom = f64::from(zoom);
-        layer_metadata.stroke_color = paint.stroke_color_rgba();
-        // Fill opacity is already folded into each feature's colour alpha.
-        layer_metadata.circle_params =
-            [1.0, paint.stroke_opacity_at(zoom), paint.blur_at(zoom), 0.0];
-        layer_metadata.circle_flags = [
-            f32::from(paint.circle_pitch_scale == CirclePitchScale::Map),
-            f32::from(paint.circle_pitch_alignment == CirclePitchAlignment::Map),
-            0.0,
-            0.0,
-        ];
-    }
-
-    if let Some(LayerPaint::FillExtrusion(paint)) = &style_layer.paint {
-        let opacity = paint
-            .fill_extrusion_opacity
-            .as_ref()
-            .and_then(|opacity| opacity.evaluate_at_zoom(f64::from(zoom)))
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        let gradient = paint.fill_extrusion_vertical_gradient.unwrap_or(true);
-        layer_metadata.stroke_color = [light.color[0], light.color[1], light.color[2], 1.0];
-        layer_metadata.circle_params = [opacity, f32::from(gradient), light.intensity, 0.0];
-        layer_metadata.circle_flags =
-            [light.position[0], light.position[1], light.position[2], 0.0];
-    }
-
-    layer_metadata
-}
-
-fn feature_metadata(
-    feature_indices: &[u32],
-    feature_colors: &[[f32; 4]],
-    fallback_color: [f32; 4],
-) -> Vec<FillShaderFeatureMetadata> {
-    let mut feature_metadata = Vec::with_capacity(feature_indices.iter().sum::<u32>() as usize);
-    for (idx, &count) in feature_indices.iter().enumerate() {
-        let current_color = feature_colors.get(idx).copied().unwrap_or(fallback_color);
-        for _ in 0..count {
-            feature_metadata.push(FillShaderFeatureMetadata {
-                color: current_color,
-            });
-        }
-    }
-
-    feature_metadata
-}
 
 #[cfg(all(test, feature = "headless", not(target_arch = "wasm32")))]
 #[path = "upload_system/retry/tests.rs"]

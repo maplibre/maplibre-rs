@@ -75,11 +75,13 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
         anchor_sets: Vec::new(),
         text_colors: Vec::new(),
         fallback: false,
+        repeat_key: Some("Zürich\u{0}shield".into()),
         str: "Zürich".into(),
         line: Some(crate::sdf::LineLabel {
             polyline: [[0.0, 0.0], [500.0, 0.0]].into(),
             anchor_distance: 250.0,
             glyph_offsets: vec![-5.0, 5.0],
+            image_sizes: vec![[0.0; 2], [30.0, 20.0]],
             first_glyph_index: 12,
         }),
     };
@@ -90,6 +92,7 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
     assert_eq!(decoded.bbox, feature.bbox);
     assert_eq!(decoded.text_anchor, feature.text_anchor);
     assert_eq!(decoded.str, feature.str);
+    assert_eq!(decoded.repeat_key, feature.repeat_key);
     assert_eq!(decoded.data.id, feature.data.id);
     assert_eq!(decoded.data.properties, feature.data.properties);
     assert_eq!(decoded.data.sort_key, feature.data.sort_key);
@@ -98,6 +101,7 @@ fn worker_wire_roundtrip_preserves_exact_collision_ranges_and_anchor() {
     assert_eq!(&*line.polyline, &[[0.0, 0.0], [500.0, 0.0]]);
     assert_eq!(line.anchor_distance, 250.0);
     assert_eq!(line.glyph_offsets, [-5.0, 5.0]);
+    assert_eq!(line.image_sizes, [[0.0; 2], [30.0, 20.0]]);
     assert_eq!(line.first_glyph_index, 12);
     assert_eq!(
         decoded.parts[0].as_ref().expect("bounds").bounds,
@@ -116,7 +120,7 @@ fn the_default_sprite_has_no_prefix_and_others_take_their_id() {
     }))
     .expect("style parses");
     assert_eq!(
-        super::load::sprite_sources(&style),
+        super::load::sprite_sources(style.sprite.as_ref()),
         [
             (String::new(), "https://a.test/one".to_string()),
             ("night:".to_string(), "https://a.test/two".to_string())

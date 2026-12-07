@@ -54,7 +54,9 @@ jobs:
         run: just nightly-check web wasm32-unknown-unknown ${{ inputs.webgl && 'web-webgl' || '""' }}
       - name: Test
         shell: bash
-        run: just web-test "web-webgl"
+        # Chrome draws WebGL in software (SwiftShader, set in web/webdriver.json), since the
+        # runner has no GPU; the runner's chromedriver matches its Chrome.
+        run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" just web-test "web-webgl"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ inputs.name }}
@@ -65,6 +67,9 @@ jobs:
     if: inputs.deploy
     name: Deploy
     runs-on: ubuntu-22.04
+    env:
+      # A fork without the Cloudflare credentials builds the demo but publishes nothing.
+      CAN_DEPLOY: ${{ secrets.CF_API_TOKEN != '' && secrets.CF_ACCOUNT_ID != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -78,7 +83,12 @@ jobs:
           echo "/*
             Cross-Origin-Opener-Policy: same-origin
             Cross-Origin-Embedder-Policy: require-corp" > demo/_headers
+      - name: Skip without credentials
+        if: env.CAN_DEPLOY != 'true'
+        shell: bash
+        run: echo "::notice::No Cloudflare credentials; ${{ inputs.name }} is built but not published."
       - name: Deploy
+        if: env.CAN_DEPLOY == 'true'
         uses: ./.github/actions/cloudflare-deploy
         with:
           project: ${{ inputs.name }}

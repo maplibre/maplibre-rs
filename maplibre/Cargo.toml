@@ -14,13 +14,13 @@ authors.workspace = true
 
 [features]
 # FIXME tcs: Remove raster from default
-default = ["raster", "mlt"]
+default = ["raster", "mlt", "experimental"]
 web-webgl = ["wgpu/webgl"]
 # Enable tracing using tracy on desktop/mobile and the chrome profiler on web
 trace = ["tracing-subscriber", "tracing-tracy"]
 thread-safe-futures = []
 embed-static-tiles = ["maplibre-build-tools/sqlite"]
-headless = ["png"]
+headless = ["png", "raster"]
 raster = ["image", "moxcms"]
 geojson = []
 # Reads MapLibre Tile (MLT) vector tiles. Its encoder dependencies reach `getrandom` 0.1,
@@ -37,12 +37,20 @@ http-cache-reqwest.workspace = true
 reqwest-middleware.workspace = true
 tracing-tracy = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["Request", "RequestInit", "Response", "Headers", "Window", "WorkerGlobalScope"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 reqwest.workspace = true
 
 [dependencies]
 unicode-bidi = "0.3"
 async-trait.workspace = true
+futures.workspace = true
+flate2.workspace = true
 instant.workspace = true
 
 # Tracing
@@ -103,9 +111,25 @@ prost = "0.13.1"
 # Shaders stay WGSL; a native render node gets them through naga's own backends.
 naga = { workspace = true, features = ["msl-out", "spv-out"] }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+web-sys = { workspace = true, features = ["Window"] }
+
 [[test]]
 name = "headless_symbol_render"
 required-features = ["headless"]
+
+[[test]]
+name = "web_local_scheduler"
+required-features = ["headless"]
+
+[[test]]
+name = "web_sources"
+required-features = ["headless"]
+
+[[test]]
+name = "web_host_gpu_render"
+required-features = ["headless", "raster"]
 
 [build-dependencies]
 maplibre-build-tools = { path = "../maplibre-build-tools", version = "0.1.0" }

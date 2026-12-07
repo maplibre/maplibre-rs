@@ -124,3 +124,108 @@ fn subdivision_preserves_fractional_road_alignment() {
     assert!(points.len() > 1);
     assert!(points.iter().all(|point| point[1] == start[1]));
 }
+
+#[test]
+fn inline_polygon_clipping_ping_pong_produces_clipped_quad() {
+    use super::{clip_axis_into, InlinePolygon};
+
+    let triangle = [[0.0, 0.0], [4096.0, 0.0], [0.0, 4096.0]];
+    let poly_a = InlinePolygon::from_triangle(triangle);
+    let mut poly_b = InlinePolygon::empty();
+    let mut poly_c = InlinePolygon::empty();
+
+    // Clip x >= 1024
+    clip_axis_into(&poly_a, &mut poly_b, 0, 1024.0, true);
+    assert_eq!(poly_b.len(), 3);
+
+    // Clip x <= 2048
+    clip_axis_into(&poly_b, &mut poly_c, 0, 2048.0, false);
+    assert_eq!(poly_c.len(), 4);
+
+    // Ping pong back to poly_b: Clip y >= 512
+    clip_axis_into(&poly_c, &mut poly_b, 1, 512.0, true);
+    assert!(poly_b.len() >= 3);
+}
+
+#[test]
+fn inline_polygon_capacity_guard_and_clearing() {
+    use super::{InlinePolygon, MAX_CLIPPED_POLYGON_VERTICES};
+
+    let mut poly = InlinePolygon::empty();
+    assert_eq!(poly.len(), 0);
+
+    for i in 0..MAX_CLIPPED_POLYGON_VERTICES + 5 {
+        poly.push([i as f32, i as f32]);
+    }
+    assert_eq!(poly.len(), MAX_CLIPPED_POLYGON_VERTICES);
+
+    poly.clear();
+    assert_eq!(poly.len(), 0);
+}
+
+fn pole_vertex_indices(buffer: &VertexBuffers<ShaderVertex, u32>) -> Vec<(usize, f32)> {
+    buffer
+        .vertices
+        .iter()
+        .enumerate()
+        .filter(|(_, vertex)| {
+            vertex.position[1] == i16::MIN as f32 || vertex.position[1] == i16::MAX as f32
+        })
+        .map(|(index, vertex)| (index, vertex.position[1]))
+        .collect()
+}
+
+/// Appends one polygon's triangles to a buffer shared with earlier ones and subdivides them, as
+/// the tessellator does for each feature of a layer.
+fn subdivide_appended(
+    buffer: &mut VertexBuffers<ShaderVertex, u32>,
+    triangles: &[[[f32; 2]; 3]],
+    subdivision: FillSubdivisionOptions,
+) {
+    let index_start = buffer.indices.len();
+    for triangle in triangles {
+        for point in triangle {
+            buffer.indices.push(buffer.vertices.len() as u32);
+            buffer.vertices.push(ShaderVertex::new(*point, [0.0; 2]));
+        }
+    }
+    subdivide_triangles(buffer, index_start, subdivision).expect("polygon should subdivide");
+}
+
+#[test]
+fn later_polygons_leave_earlier_pole_vertices_exact() {
+    let mut subdivision = options(2);
+    subdivision.extend_to_north_pole = true;
+    subdivision.extend_to_south_pole = true;
+    let mut buffer = VertexBuffers::<ShaderVertex, u32>::new();
+    let whole_tile = [
+        [[0.0, 0.0], [4096.0, 0.0], [4096.0, 4096.0]],
+        [[0.0, 0.0], [4096.0, 4096.0], [0.0, 4096.0]],
+    ];
+    subdivide_appended(&mut buffer, &whole_tile, subdivision);
+    let poles = pole_vertex_indices(&buffer);
+    assert!(poles.iter().any(|(_, y)| *y == i16::MIN as f32));
+    assert!(poles.iter().any(|(_, y)| *y == i16::MAX as f32));
+
+    let lake = [[[1000.0, 1000.0], [1500.0, 1000.0], [1000.0, 1500.0]]];
+    subdivide_appended(&mut buffer, &lake, subdivision);
+
+    for (index, y) in &poles {
+        assert_eq!(
+            buffer.vertices[*index].position[1], *y,
+            "pole vertex {index}"
+        );
+    }
+}
+
+#[test]
+fn input_on_a_pole_sentinel_never_becomes_a_pole_vertex() {
+    let mut buffer = VertexBuffers::<ShaderVertex, u32>::new();
+    let reaching_past_the_tile = [[[0.0, -32_767.7], [4096.0, 32_767.0], [0.0, 32_766.6]]];
+    subdivide_appended(&mut buffer, &reaching_past_the_tile, options(2));
+
+    assert!(buffer.indices.iter().all(|index| {
+        let y = buffer.vertices[*index as usize].position[1];
+        y != i16::MIN as f32 && y != i16::MAX as f32
+    }));
+}

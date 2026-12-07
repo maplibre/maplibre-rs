@@ -27,7 +27,6 @@ use winit::event_loop::EventLoopProxy;
 use super::Event;
 
 type Environment = WinitEnvironment<
-    TokioScheduler,
     ReqwestHttpClient,
     ReqwestOffscreenKernelEnvironment,
     SchedulerAsyncProcedureCall<ReqwestOffscreenKernelEnvironment, TokioScheduler>,
@@ -96,7 +95,6 @@ pub(super) fn create_map(
     let kernel = KernelBuilder::new()
         .with_map_window_config(config)
         .with_http_client(ReqwestHttpClient::new::<String>(None))
-        .with_scheduler(TokioScheduler::new())
         .with_apc(SchedulerAsyncProcedureCall::new(
             TokioScheduler::new(),
             OffscreenKernelConfig {
@@ -132,8 +130,8 @@ impl Plugin<Environment> for PresentPlugin {
         schedule: &mut Schedule,
         _: Rc<Kernel<Environment>>,
         _: &mut World,
-        _: &mut RenderGraph,
-    ) {
+        _: &mut maplibre::render::Renderer,
+    ) -> Result<(), maplibre::plugin::PluginError> {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         schedule.add_stage(
@@ -142,7 +140,8 @@ impl Plugin<Environment> for PresentPlugin {
                 proxy: self.proxy.clone(),
                 generation,
             },
-        );
+        )?;
+        Ok(())
     }
 }
 struct Present {

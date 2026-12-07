@@ -10,7 +10,6 @@ use crate::{
     render::{
         draw_graph,
         eventually::Eventually,
-        graph::{NodeLabel, RenderGraph},
         render_phase::{LayerItem, TileMaskItem},
         RenderStageLabel,
     },
@@ -24,17 +23,19 @@ pub mod dem;
 mod drape_cache;
 mod drape_pass;
 pub(crate) mod drape_targets;
+pub mod drape_timing;
 mod draw;
 pub mod elevation;
 pub mod interaction;
 mod loaded_dem;
 pub mod mesh;
 pub(crate) mod populate_world_system;
-mod queue_system;
+pub(crate) mod queue_system;
 pub(crate) mod request_system;
 mod resource_system;
 pub mod resources;
 pub mod rtt;
+pub mod sightline;
 pub mod source;
 pub mod transferables;
 mod upload_system;
@@ -52,16 +53,17 @@ pub enum TerrainSkirts {
     /// No skirts.
     None,
 }
-pub use coverage::{TerrainCoverageIndex, TerrainSample};
+pub use coverage::{DemDetail, TerrainCoverageIndex};
 pub use dem::{DemError, DemTile};
 use drape_pass::{DrapePassNode, DRAPE_PASS};
 pub use drape_targets::is_drapeable;
 pub use draw::draw_terrain;
-pub use elevation::elevation_at_world;
 pub use interaction::{GestureAnchor, TerrainHit};
 use loaded_dem::DemRevision;
 pub use loaded_dem::LoadedDem;
 use populate_world_system::PopulateWorldSystem;
+pub(crate) use queue_system::surface_covering::drawn_surface_tiles;
+pub use queue_system::DrapeBudget;
 use request_system::RequestSystem;
 pub use request_system::{dem_ancestor_coords, dem_tile_coords, fetch_dem_apc};
 use resources::TerrainResources;
@@ -128,8 +130,8 @@ impl<E: Environment, T: DemTransferables> Plugin<E> for TerrainPlugin<T> {
         schedule: &mut Schedule,
         kernel: Rc<Kernel<E>>,
         world: &mut World,
-        graph: &mut RenderGraph,
-    ) {
+        renderer: &mut crate::render::Renderer,
+    ) -> Result<(), crate::plugin::PluginError> {
         world
             .resources
             .insert(Eventually::<TerrainResources>::Uninitialized);
@@ -138,42 +140,48 @@ impl<E: Environment, T: DemTransferables> Plugin<E> for TerrainPlugin<T> {
         world.resources.init::<TerrainCoverageIndex>();
 
         schedule.add_system_to_stage(
-            RenderStageLabel::Extract,
+            RenderStageLabel::Request,
             SystemContainer::new(RequestSystem::<E, T>::new(&kernel)),
-        );
+        )?;
         schedule.add_system_to_stage(
-            RenderStageLabel::Extract,
+            RenderStageLabel::Request,
             SystemContainer::new(PopulateWorldSystem::<E, T>::new(&kernel)),
-        );
-        // Prepare rather than Extract: headless rendering drops the Extract stage, and the
+        )?;
+        // Prepare rather than Request: headless rendering drops the Request stage, and the
         // elevation must be known before the Queue stage builds the view pattern. The index
         // runs first so the center elevation samples this frame's tiles.
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, coverage::coverage_system);
+        schedule.add_system_to_stage(RenderStageLabel::Prepare, coverage::coverage_system)?;
         schedule.add_system_to_stage(
             RenderStageLabel::Prepare,
             elevation::center_elevation_system,
-        );
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, upload_system::upload_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system::queue_system);
+        )?;
+        schedule
+            .add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, upload_system::upload_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system::queue_system)?;
+        // Before the Render stage, so the last measurement is read before this frame's drape
+        // passes start the next one.
+        schedule.add_system_to_stage(
+            RenderStageLabel::PhaseSort,
+            drape_timing::drape_timer_system,
+        )?;
+        world
+            .resources
+            .get_or_init_mut::<crate::render::BeforeSubmitHooks>()
+            .register(drape_timing::resolve_before_submit);
+        world
+            .resources
+            .get_or_init_mut::<crate::render::AfterSubmitCallbacks>()
+            .register(drape_timing::map_after_submit);
 
-        let Some(draw_graph) = graph.get_sub_graph_mut(draw_graph::NAME) else {
-            tracing::error!("draw graph is missing; terrain will not be drawn");
-            return;
-        };
-        draw_graph.add_node(DRAPE_PASS, DrapePassNode);
-        let input = draw_graph.input_node().map(|node| node.id);
+        let draw_graph = &mut renderer.render_graph;
         let edges = [
-            input.map(|input| draw_graph.add_node_edge(NodeLabel::Id(input), DRAPE_PASS)),
-            Some(draw_graph.add_node_edge(DRAPE_PASS, draw_graph::node::MAIN_PASS)),
+            draw_graph.add_node(DRAPE_PASS, DrapePassNode),
+            draw_graph.add_node_edge(DRAPE_PASS, draw_graph::node::MAIN_PASS),
         ];
-        for edge in edges.into_iter().flatten() {
-            if let Err(error) = edge {
-                tracing::error!(
-                    ?error,
-                    "unable to order the drape pass before the main pass"
-                );
-            }
+        for edge in edges {
+            edge?;
         }
+        Ok(())
     }
 }

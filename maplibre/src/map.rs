@@ -8,7 +8,6 @@ use thiserror::Error;
 
 use crate::{
     context::MapContext,
-    coords::{LatLon, WorldCoords, Zoom},
     environment::Environment,
     geojson::{
         query::{SourceFeature, SourceQueryError, SourceQueryOptions},
@@ -18,10 +17,12 @@ use crate::{
     kernel::Kernel,
     plugin::Plugin,
     render::{
-        builder::RendererBuilder, camera::DEFAULT_MAX_PITCH, error::RenderError,
-        graph::RenderGraphError, view_state::ViewState,
+        builder::RendererBuilder,
+        camera::DEFAULT_MAX_PITCH,
+        error::RenderError,
+        view_state::{CameraOptions, NavigationError, ViewState},
     },
-    schedule::{Schedule, Stage, StageError},
+    schedule::{Schedule, StageError},
     sdf::query::{QueryError, QueryGeometry, QueryOptions, RenderedSymbol},
     style::{
         mutation::{StyleChange, StyleMutationError},
@@ -29,7 +30,7 @@ use crate::{
         Style,
     },
     tcs::world::World,
-    window::{HeadedMapWindow, MapWindow, MapWindowConfig, PhysicalSize, WindowCreateError},
+    window::{HeadedMapWindow, MapWindow, MapWindowConfig, WindowCreateError},
 };
 
 /// A window, renderer or scheduled update failed, or the map is in the wrong lifecycle state.
@@ -41,9 +42,9 @@ pub enum MapError {
     /// The requested operation requires an initialized renderer.
     #[error("renderer is not fully initialized")]
     RendererNotReady,
-    /// Render graph construction violated a node or connection contract.
-    #[error("initializing render graph failed")]
-    RenderGraphInit(#[source] RenderGraphError),
+    /// A plugin could not install its systems, render passes or GPU resources.
+    #[error("installing a plugin failed")]
+    Plugin(#[source] crate::plugin::PluginError),
     /// Renderer initialization or presentation surface recovery failed.
     #[error("initializing device failed")]
     DeviceInit(#[source] RenderError),
@@ -65,6 +66,9 @@ pub enum MapError {
     /// A style change was refused; the style is unchanged.
     #[error("changing the style failed")]
     StyleChange(#[from] StyleMutationError),
+    /// A camera move was refused; the camera is unchanged.
+    #[error("moving the camera failed")]
+    Navigation(#[from] NavigationError),
 }
 
 /// Initialization state of a map's renderer and frame data.
@@ -80,6 +84,8 @@ pub struct PendingMapContext {
     style: Style,
     renderer_builder: RendererBuilder,
     view_state: Option<ViewState>,
+    /// The jump made while the renderer is not ready, for the view it starts with.
+    jump: Option<CameraOptions>,
 }
 
 /// Owns a host window and the plugin schedule that updates and renders its map.
@@ -112,9 +118,7 @@ where
         let schedule = Schedule::default();
 
         let window = kernel.map_window_config().create()?;
-
         let kernel = Rc::new(kernel);
-
         let map = Self {
             kernel,
             schedule,
@@ -123,6 +127,7 @@ where
                 style,
                 renderer_builder,
                 view_state: None,
+                jump: None,
             })),
             window,
             plugins,
@@ -138,6 +143,25 @@ where
         self.max_pitch = max_pitch;
     }
 
+    /// Sets the largest pitch the camera accepts, in degrees.
+    pub fn set_max_pitch_degrees(&mut self, degrees: f64) {
+        self.set_max_pitch(cgmath::Deg(degrees));
+    }
+
+
+    /// Moves the map at once to the center, zoom and angles given, keeping the others, as GL
+    /// JS `jumpTo` and [`MapContext::jump_to`]. While the renderer is not ready the jump moves
+    /// the view the map starts with once it is; the style's own camera is left as written.
+    pub fn jump_to(&mut self, options: CameraOptions) -> Result<(), MapError> {
+        match &mut self.map_context {
+            CurrentMapContext::Ready(context) => context.jump_to(options)?,
+            CurrentMapContext::Pending(pending) => {
+                pending.jump = Some(merged(pending.jump, options));
+            }
+        }
+        Ok(())
+    }
+
     /// Creates GPU state, resolves source metadata and builds plugins in their supplied order.
     /// Uses current logical window dimensions and restores any retained orbit camera.
     /// Returns [`MapError::RendererAlreadySet`] if ready, or a renderer failure while keeping
@@ -150,6 +174,7 @@ where
                     style,
                     renderer_builder,
                     view_state: retained_view,
+                    jump,
                 } = pending.as_mut();
                 let mut renderer = renderer_builder
                     .clone()
@@ -162,27 +187,30 @@ where
 
                 let window_size = self.window.size();
                 renderer.resize_surface(window_size);
-                let mut view_state = match retained_view {
-                    Some(view) => {
-                        let mut view = view.clone();
-                        view.clear_external_view();
-                        view.set_max_pitch(self.max_pitch);
-                        view
-                    }
-                    None => initial_view_state(style, window_size, self.max_pitch),
-                };
+                let mut view_state = starting_view(
+                    style,
+                    retained_view.as_ref(),
+                    window_size,
+                    self.max_pitch,
+                    jump.take(),
+                )?;
                 view_state.resize(window_size.to_logical(self.window.scale_factor()));
 
                 let mut world = World::default();
                 world.resources.insert(self.request_attempts.clone());
+                crate::sdf::provided::set_pixel_ratio(&mut world, self.window.scale_factor());
 
                 for plugin in &self.plugins {
-                    plugin.build(
+                    if let Err(error) = plugin.build(
                         &mut self.schedule,
                         self.kernel.clone(),
                         &mut world,
-                        &mut renderer.render_graph,
-                    );
+                        &mut renderer,
+                    ) {
+                        // A later attempt starts from an empty schedule.
+                        self.schedule.clear();
+                        return Err(MapError::Plugin(error));
+                    }
                 }
 
                 self.map_context = CurrentMapContext::Ready(Box::new(MapContext {
@@ -226,48 +254,10 @@ where
                     renderer_builder: RendererBuilder::new()
                         .with_renderer_settings(c.renderer.settings)
                         .with_wgpu_settings(c.renderer.wgpu_settings.clone()),
+                    jump: None,
                 }))
             }
             CurrentMapContext::Pending(_) => {}
-        }
-    }
-
-    /// Runs one scheduled update when initialized, stopping on the first failing stage.
-    /// Unavailable presentation frames are skipped; a lost surface is recreated for a later frame.
-    /// Other failures retain the stage or renderer cause in [`MapError`].
-    #[tracing::instrument(name = "update_and_redraw", skip_all)]
-    pub fn run_schedule(&mut self) -> Result<(), MapError> {
-        match &mut self.map_context {
-            CurrentMapContext::Ready(map_context) => {
-                if let Err(error) = self.schedule.run(map_context) {
-                    use crate::{
-                        render::resource::{Head, SurfaceAcquireError},
-                        tcs::system::SystemError,
-                    };
-                    match error {
-                        StageError::System(SystemError::Render(RenderError::Surface(
-                            SurfaceAcquireError::Timeout
-                            | SurfaceAcquireError::Occluded
-                            | SurfaceAcquireError::Outdated,
-                        ))) => return Ok(()),
-                        StageError::System(SystemError::Render(RenderError::Surface(
-                            SurfaceAcquireError::Lost,
-                        ))) => {
-                            let renderer = &mut map_context.renderer;
-                            if let Head::Headed(surface) = renderer.resources.surface.head_mut() {
-                                surface
-                                    .recreate_surface(&self.window, &renderer.instance)
-                                    .map_err(MapError::DeviceInit)?;
-                                surface.configure(&renderer.device);
-                            }
-                            return Ok(());
-                        }
-                        error => return Err(error.into()),
-                    }
-                }
-                Ok(())
-            }
-            CurrentMapContext::Pending(_) => Err(MapError::RendererNotReady),
         }
     }
 
@@ -445,31 +435,13 @@ where
     }
 }
 
-fn initial_view_state(
-    style: &Style,
-    window_size: PhysicalSize,
-    max_pitch: cgmath::Deg<f64>,
-) -> ViewState {
-    let center = style.center.unwrap_or_default();
-    let zoom = style.zoom.map(Zoom::new).unwrap_or_default();
-    let mut view = ViewState::new(
-        window_size,
-        WorldCoords::from_lat_lon(LatLon::new(center[1], center[0]), zoom),
-        zoom,
-        cgmath::Deg(style.pitch.unwrap_or_default()),
-        cgmath::Rad(0.6435011087932844),
-    );
-    view.set_max_pitch(max_pitch);
-    view.camera_mut()
-        .set_pitch(cgmath::Deg(style.pitch.unwrap_or_default()));
-    view.camera_mut()
-        .set_bearing(cgmath::Deg(style.bearing.unwrap_or_default()));
-    view.camera_mut()
-        .set_roll(cgmath::Deg(style.roll.unwrap_or_default()));
-    view
-}
-
+pub(crate) mod camera;
+mod frame;
+mod provided_images;
+mod signals;
 mod sources;
+
+use camera::{merged, starting_view};
 
 #[cfg(test)]
 mod tests;

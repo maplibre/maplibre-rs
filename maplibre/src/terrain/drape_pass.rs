@@ -5,7 +5,7 @@ use wgpu::StoreOp;
 use crate::{
     render::{
         eventually::{Eventually, Eventually::Initialized},
-        graph::{Node, NodeRunError, RenderContext, RenderGraphContext},
+        graph::{Node, RenderContext},
         render_commands::{DrawMask, SetMaskPipeline},
         render_phase::{RenderCommand, RenderCommandResult},
         RenderResources,
@@ -24,37 +24,40 @@ pub const DRAPE_PASS: &str = "drape_pass";
 pub struct DrapePassNode;
 
 impl Node for DrapePassNode {
-    fn run(
-        &self,
-        _graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext,
-        _resources: &RenderResources,
-        world: &World,
-    ) -> Result<(), NodeRunError> {
+    fn run(&self, render_context: &mut RenderContext, _resources: &RenderResources, world: &World) {
         let Some(Initialized(terrain)) = world.resources.get::<Eventually<TerrainResources>>()
         else {
-            return Ok(());
+            return;
         };
         let Some(phase) = world.resources.get::<DrapePhase>() else {
-            return Ok(());
+            return;
         };
         let Some(scratch) = terrain.scratch() else {
-            return Ok(());
+            return;
         };
         tracing::trace!(targets = phase.targets.len(), "drape pass");
-        for target in &phase.targets {
-            let Some(texture) = terrain.drape_texture(target.coords) else {
-                continue;
-            };
-            // The layers are drawn into the first level alone; the sampled view spans every
-            // level, which an attachment may not.
-            let top_level = texture.texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("drape top level"),
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                ..Default::default()
+        let drawn: Vec<_> = phase
+            .targets
+            .iter()
+            .filter_map(|target| Some((target, terrain.drape_target(target.coords)?)))
+            .collect();
+        // The drape passes are timed together: the first writes the start, the last the end.
+        let timer = world
+            .resources
+            .get::<crate::terrain::drape_timing::DrapeTimerSlot>();
+        for (index, (target, (texture, top_level))) in drawn.iter().enumerate() {
+            let timestamp_writes = timer.and_then(|slot| {
+                let writes = slot
+                    .timer
+                    .as_ref()?
+                    .span_writes(index == 0, index + 1 == drawn.len())?;
+                if index == 0 {
+                    slot.timing(drawn.len());
+                }
+                Some(writes)
             });
-            let color_attachment = color_attachment(scratch, &top_level, target.clear_color);
+            // The layers are drawn into the first level alone.
+            let color_attachment = color_attachment(scratch, top_level, target.clear_color);
             let pass =
                 render_context
                     .command_encoder
@@ -73,7 +76,7 @@ impl Node for DrapePassNode {
                                 store: StoreOp::Discard,
                             }),
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes,
                         occlusion_query_set: None,
                     });
             {
@@ -87,7 +90,6 @@ impl Node for DrapePassNode {
                 texture,
             );
         }
-        Ok(())
     }
 }
 

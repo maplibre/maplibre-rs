@@ -11,7 +11,6 @@ use crate::{
     render::{
         camera::EyeFrustum,
         eventually::{Eventually, Eventually::Initialized},
-        frame_input::frame_input_system,
         view_state::ExternalAnchor,
         xr::{EyeTarget, ScenePlacement, XrEye, XrFrame},
         RenderPlugin, RenderStageLabel,
@@ -94,16 +93,19 @@ async fn stereo_ingests_and_refines_terrain_once_per_frame() {
     )
     .expect("map");
     // Deterministic ingestion at the same stage as worker results, without network timing.
-    map.schedule.remove_stage(RenderStageLabel::Extract);
-    map.schedule.add_stage_before(
-        RenderStageLabel::Prepare,
-        RenderStageLabel::Extract,
-        SystemStage::default()
-            .with_system(frame_input_system)
-            .with_system(ingest),
-    );
     map.schedule
-        .add_system_to_stage(RenderStageLabel::PhaseSort, observe);
+        .remove_stage(RenderStageLabel::Request)
+        .expect("schedule");
+    map.schedule
+        .add_stage_before(
+            RenderStageLabel::Prepare,
+            RenderStageLabel::Request,
+            SystemStage::default().with_system(ingest),
+        )
+        .expect("schedule");
+    map.schedule
+        .add_system_to_stage(RenderStageLabel::PhaseSort, observe)
+        .expect("schedule");
     map.run_xr_frame(frame(16)).expect("first stereo frame");
     map.run_xr_frame(frame(32)).expect("second stereo frame");
     let observations = map
@@ -112,7 +114,7 @@ async fn stereo_ingests_and_refines_terrain_once_per_frame() {
         .get::<Observations>()
         .expect("observations");
     assert_eq!(observations.extractions, 2);
-    for pair in observations.eyes.chunks_exact(2) {
+    for pair in observations.eyes.as_chunks::<2>().0.iter() {
         assert_eq!(
             pair[0].0, pair[1].0,
             "both eyes have the same ingestion generation"
@@ -126,15 +128,33 @@ async fn stereo_ingests_and_refines_terrain_once_per_frame() {
         assert_eq!(pair[1].2, 0, "later eyes reuse completed drapes");
     }
     assert!(observations.eyes[0].2 > 0);
-    assert_eq!(
-        observations.eyes[2].1, observations.eyes[0].1,
-        "texture refinement keeps the entire stationary surface visible"
+    // A tile may be refined into its children between the frames, but the surface they cover
+    // stays the same: the area is equal and every tile of the second frame lies in one of the
+    // first.
+    let (first, second) = (&observations.eyes[0].1, &observations.eyes[2].1);
+    use crate::coords::WorldTileCoords;
+    let area = |tiles: &[WorldTileCoords]| -> f64 {
+        tiles
+            .iter()
+            .map(|tile| 4_f64.powi(-i32::from(u8::from(tile.z))))
+            .sum()
+    };
+    assert!(
+        (area(first) - area(second)).abs() < 1e-15,
+        "texture refinement keeps the entire stationary surface visible: {first:?} then {second:?}"
+    );
+    assert!(
+        second.iter().all(|tile| {
+            std::iter::successors(Some(*tile), WorldTileCoords::get_parent)
+                .any(|ancestor| first.contains(&ancestor))
+        }),
+        "the second frame draws only within the first: {first:?} then {second:?}"
     );
 }
 
 #[tokio::test]
 async fn head_motion_and_stationary_frames_both_request_visible_tiles() {
-    use crate::{projection::ProjectionType, render::frame_input::ViewSource, schedule::Stage};
+    use crate::{projection::ProjectionType, render::frame_input::ViewSource};
     let style: Style = serde_json::from_str(r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["https://unused.example/{z}/{x}/{y}.pbf"]}},"layers":[]}"#).expect("style");
     let (kernel, renderer) = create_headless_renderer(128, 128, None)
         .await
@@ -170,11 +190,7 @@ async fn head_motion_and_stationary_frames_both_request_visible_tiles() {
         .expect("initial pose");
     map.map_context.view_state.update_references();
     map.frame_input_mut().view = ViewSource::External(settled);
-    map.schedule
-        .get_stage_mut::<SystemStage>(&RenderStageLabel::Extract)
-        .expect("extract")
-        .run(&mut map.map_context)
-        .expect("moving frame");
+    run_input_and_requests(&mut map).expect("moving frame");
     assert!(!map.view_state().eye_settled());
     assert!(
         !map.world().tiles.tiles.is_empty(),
@@ -182,11 +198,7 @@ async fn head_motion_and_stationary_frames_both_request_visible_tiles() {
     );
     map.map_context.world.tiles.clear();
     map.map_context.view_state.update_references();
-    map.schedule
-        .get_stage_mut::<SystemStage>(&RenderStageLabel::Extract)
-        .expect("extract")
-        .run(&mut map.map_context)
-        .expect("stationary frame");
+    run_input_and_requests(&mut map).expect("stationary frame");
     assert!(map.view_state().eye_settled());
     assert!(!map.view_state().did_camera_change());
     assert!(
@@ -235,4 +247,106 @@ async fn invalid_second_eye_preserves_the_complete_frame_and_recovers() {
         generation
     );
     map.run_xr_frame(frame(48)).expect("tracking recovered");
+}
+
+#[tokio::test]
+async fn both_eyes_of_an_xr_frame_land_in_one_timeline_record() {
+    use crate::render::frame_trace::Clock;
+    let style: Style =
+        serde_json::from_str(r#"{"version":8,"sources":{},"layers":[]}"#).expect("style");
+    let (kernel, renderer) = create_headless_renderer(64, 64, None)
+        .await
+        .expect("renderer");
+    let mut map =
+        HeadlessMap::new(style, renderer, kernel, vec![Box::new(RenderPlugin)]).expect("map");
+    map.enable_frame_trace(16);
+    for timestamp in [16, 32] {
+        map.run_xr_frame(frame(timestamp)).expect("stereo frame");
+        // The host records under the number the map reports after the frame.
+        let host_frame = map.last_frame_stats().host_frame;
+        map.frame_trace_mut().expect("trace").record_span(
+            host_frame,
+            "copy-encode",
+            Clock::Cpu,
+            Duration::from_micros(10),
+        );
+    }
+    let export = map.frame_trace_mut().expect("trace").export();
+    assert_eq!(
+        export
+            .frames
+            .iter()
+            .map(|record| record.frame)
+            .collect::<Vec<_>>(),
+        [1, 2],
+        "one record per stereo frame"
+    );
+    for record in &export.frames {
+        let renders = record
+            .spans
+            .iter()
+            .filter(|span| span.name == "Render")
+            .count();
+        assert_eq!(
+            renders, 2,
+            "both eyes' stages are in the frame's record: {record:?}"
+        );
+        assert!(record.spans.iter().any(|span| span.name == "copy-encode"));
+    }
+}
+
+#[derive(Default)]
+struct MovedEyes(Vec<bool>);
+
+fn note_moved(context: &mut MapContext) -> SystemResult {
+    let moved = crate::render::frame_signals::camera_moved(&context.world, &context.view_state);
+    context
+        .world
+        .resources
+        .get_or_init_mut::<MovedEyes>()
+        .0
+        .push(moved);
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_eye_of_a_still_stereo_view_is_at_rest() {
+    let style: Style =
+        serde_json::from_str(r#"{"version":8,"sources":{},"layers":[]}"#).expect("style");
+    let (kernel, renderer) = create_headless_renderer(64, 64, None)
+        .await
+        .expect("renderer");
+    let mut map =
+        HeadlessMap::new(style, renderer, kernel, vec![Box::new(RenderPlugin)]).expect("map");
+    map.schedule
+        .add_system_to_stage(RenderStageLabel::Queue, note_moved)
+        .expect("schedule");
+    // The same placement twice: each eye sees what it saw the frame before.
+    map.run_xr_frame(frame(16)).expect("first stereo frame");
+    map.run_xr_frame(frame(32)).expect("second stereo frame");
+    let moved = &map
+        .world()
+        .resources
+        .get::<MovedEyes>()
+        .expect("observed")
+        .0;
+    assert_eq!(
+        moved[2..],
+        [false, false],
+        "neither eye moved, so drapes catch up at full pace: {moved:?}"
+    );
+}
+
+/// Applies the frame input and runs the request systems, without drawing.
+fn run_input_and_requests(
+    map: &mut crate::headless::map::HeadlessMap,
+) -> crate::schedule::StageResult {
+    for label in [RenderStageLabel::Input, RenderStageLabel::Request] {
+        let stage = map
+            .schedule
+            .get_stage_mut::<SystemStage>(&label)
+            .expect("stage");
+        crate::schedule::Stage::run(stage, &mut map.map_context)?;
+    }
+    Ok(())
 }

@@ -9,39 +9,42 @@ use cgmath::{EuclideanSpace, InnerSpace, Point2, Vector2, Vector3};
 
 use crate::{
     coords::{LatLon, Zoom, TILE_SIZE},
-    projection::{
-        body::Body,
-        globe::{camera::GlobeCameraState, ray_sphere_intersection, unit_sphere_to_lat_lon},
-    },
+    projection::{body::Body, globe::camera::GlobeCameraState},
     render::{
         projection::{globe_camera_for_view, mercator_world_to_lat_lon},
         view_state::ViewState,
     },
     style::Style,
     tcs::{tiles::Tiles, world::World},
-    terrain::coverage::{TerrainCoverageIndex, TerrainSample},
+    terrain::{
+        coverage::{TerrainCoverageIndex, TerrainSample},
+        sightline::{pick_globe_terrain, DrawnTerrain, TerrainPick},
+    },
 };
 
+/// Passes that reconcile a finished gesture's center with the ground it reaches; each leaves
+/// the next a change of the ground over a shorter stretch of the view.
+const GESTURE_GROUND_PASSES: usize = 8;
+/// How near the ground under a finished gesture's center its elevation must stand.
+const GESTURE_GROUND_TOLERANCE_METERS: f64 = 1e-3;
 /// World pixels between ray samples on the flat map.
 const TARGET_WORLD_STEP_PX: f64 = 4.0;
 const MAX_SAMPLES: usize = 512;
 const MERCATOR_BISECT_EPSILON_WORLD_PX: f64 = 1e-3;
-const GLOBE_SAMPLES: usize = 256;
-const GLOBE_BISECT_EPSILON_T: f64 = 1e-12;
 const MAX_BISECTIONS: usize = 40;
 const HIT_EPSILON_METERS: f64 = 1e-6;
 /// An anchor this close to the camera's altitude above the center is unusable for a gesture.
 const TERRAIN_ANCHOR_MAX_CAMERA_ALTITUDE_FRACTION: f64 = 0.9;
-const MAX_VALID_LATITUDE: f64 = 85.051_128_779_806_59;
-const MAX_MERCATOR_Y: f64 = 1.0 - 1e-9;
 /// Distance assumed to the center when the camera looks away from the ground.
 const DISTANCE_TO_CENTER_WHEN_LOOKING_UP_METERS: f64 = 10_000.0;
 
 /// Where a screen ray meets the terrain surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainHit {
-    /// Mercator coordinates in `0..1`.
+    /// Mercator coordinates in `0..1`, held within the Mercator world's last row of tiles.
     pub mercator: Point2<f64>,
+    /// The point itself, a polar cap's beyond the Mercator world included.
+    pub location: crate::coords::LatLon,
     /// Exaggerated elevation in metres.
     pub elevation: f64,
 }
@@ -71,13 +74,6 @@ fn uses_globe(style: &Style, view_state: &ViewState) -> bool {
             .projection_type
             .uses_globe_rendering(view_state.zoom().value())
     })
-}
-
-/// Mercator coordinates in `0..1` of a geographic location.
-fn lat_lon_to_mercator(location: LatLon) -> Point2<f64> {
-    let x = location.longitude / 360.0 + 0.5;
-    let y = (1.0 - location.latitude.to_radians().tan().asinh() / std::f64::consts::PI) * 0.5;
-    Point2::new(x, y.clamp(0.0, MAX_MERCATOR_Y))
 }
 
 fn is_below_terrain(sample: TerrainSample, height: f64) -> bool {
@@ -167,11 +163,13 @@ pub fn screen_point_to_terrain_mercator(
             } else {
                 hi
             };
+            let mercator = Point2::new(
+                (near.x + hit * delta.x) / world_size,
+                (near.y + hit * delta.y) / world_size,
+            );
             return Some(TerrainHit {
-                mercator: Point2::new(
-                    (near.x + hit * delta.x) / world_size,
-                    (near.y + hit * delta.y) / world_size,
-                ),
+                mercator,
+                location: LatLon::from_mercator(mercator),
                 elevation: sample_at(hit).elevation,
             });
         }
@@ -181,6 +179,9 @@ pub fn screen_point_to_terrain_mercator(
 }
 
 /// Casts the ray through a pixel of the globe against the rendered terrain.
+///
+/// `None` unless the ray meets drawn ground, a tile's or a polar cap's, before any ground no
+/// DEM describes; [`pick_globe_terrain`] tells the sky and unknown ground apart.
 pub fn screen_point_to_terrain_globe(
     camera: &GlobeCameraState,
     index: &TerrainCoverageIndex,
@@ -190,52 +191,15 @@ pub fn screen_point_to_terrain_globe(
     if index.is_empty() {
         return None;
     }
-    let origin = camera.camera_position();
-    let direction = camera.ray_direction_from_pixel(pixel)?;
-    let outer = ray_sphere_intersection(
-        origin,
-        direction,
-        camera.body().unit_radius_at(index.max_elevation()),
-    )?;
-    let inner = ray_sphere_intersection(
-        origin,
-        direction,
-        camera.body().unit_radius_at(index.min_elevation()),
-    );
-    let t_start = outer.t_min.max(0.0);
-    let t_end = inner.map_or(outer.t_max, |inner| inner.t_min);
-    if t_end <= t_start {
-        return None;
-    }
-    let sample_at = |t: f64| {
-        let position = origin + direction * t;
-        let radius = position.magnitude();
-        let location = unit_sphere_to_lat_lon(position / radius);
-        let mercator = lat_lon_to_mercator(location);
-        let mut sample = index.sample(tiles, mercator.x, mercator.y);
-        if location.latitude.abs() > MAX_VALID_LATITUDE {
-            sample.elevation = 0.0;
-        }
-        (sample, radius, mercator)
+    let terrain = DrawnTerrain {
+        index,
+        tiles,
+        body: camera.body(),
     };
-    let below = |t: f64| {
-        let (sample, radius, _) = sample_at(t);
-        is_below_terrain(sample, (radius - 1.0) * camera.body().radius_meters)
-    };
-    let mut previous = 0.0;
-    for step in 0..=GLOBE_SAMPLES {
-        let t = t_start + (t_end - t_start) * step as f64 / GLOBE_SAMPLES as f64;
-        if below(t) {
-            let (_, hi) = bisect(below, previous, t, GLOBE_BISECT_EPSILON_T);
-            let (sample, _, mercator) = sample_at(hi);
-            return Some(TerrainHit {
-                mercator,
-                elevation: sample.elevation,
-            });
-        }
-        previous = t;
+    match pick_globe_terrain(camera, terrain, pixel) {
+        TerrainPick::Ground(hit) | TerrainPick::PolarCap(hit) => Some(hit),
+        TerrainPick::Sky | TerrainPick::Unknown => None,
     }
-    None
 }
 
 /// Casts the ray through a pixel against the rendered terrain of the active projection.
@@ -322,6 +286,7 @@ pub fn resolve_gesture_anchor(
 }
 
 mod flat_gestures;
+pub mod globe;
 pub use flat_gestures::{pan_mercator_by_pixels, set_location_at_pixel, zoom_mercator_around};
 
 /// Holds the center elevation still for the duration of a gesture.
@@ -336,17 +301,27 @@ pub fn finish_gesture(style: &Style, view_state: &mut ViewState, world: &World) 
         return;
     }
     view_state.thaw_center_elevation();
-    if style.terrain.is_none() {
+    // Off the ground the center keeps its altitude; GL JS recomputes only a clamped center.
+    if style.terrain.is_none() || !view_state.center_clamped_to_ground() {
         return;
     }
-    let Some(index) = world.resources.get::<TerrainCoverageIndex>() else {
-        return;
-    };
-    let world_size = TILE_SIZE * 2_f64.powf(view_state.zoom().value());
-    let center = view_state.camera().position();
-    let sample = index.sample(&world.tiles, center.x / world_size, center.y / world_size);
-    if sample.dem_loaded {
-        recalculate_zoom_and_center(view_state, sample.elevation);
+    // Keeping the eye moves the center along the view onto other ground, so the center is
+    // reconciled again with the ground it reaches until the frame, which stands the center on
+    // the ground under it, has nothing left to move.
+    for _ in 0..GESTURE_GROUND_PASSES {
+        let Some(elevation) = crate::terrain::elevation::center_ground(view_state, world) else {
+            return;
+        };
+        if (elevation - view_state.center_elevation()).abs() < GESTURE_GROUND_TOLERANCE_METERS {
+            return;
+        }
+        if globe::globe_pose(view_state).is_some() {
+            if !globe::recalculate_globe_zoom_and_center(view_state, elevation) {
+                return;
+            }
+        } else {
+            recalculate_zoom_and_center(view_state, elevation);
+        }
     }
 }
 
@@ -406,17 +381,21 @@ pub fn keep_camera_above_terrain(style: &Style, view_state: &mut ViewState, worl
     if style.terrain.is_none() {
         return false;
     }
+    // The globe that orbits the terrain has an eye of its own, not the flat camera's altitude.
+    if globe::globe_pose(view_state).is_some() {
+        return globe::keep_globe_camera_above_terrain(view_state, world);
+    }
     let Some(index) = world.resources.get::<TerrainCoverageIndex>() else {
         return false;
     };
     let world_size = TILE_SIZE * 2_f64.powf(view_state.zoom().value());
     let (camera, altitude) = camera_ground_position(view_state);
     let zoom = u8::from(view_state.zoom().zoom_level(TILE_SIZE));
-    let Some(min_altitude) = index.elevation_at_zoom(
+    let Some(min_altitude) = index.loaded_ground_cached(
         &world.tiles,
         camera.x / world_size,
         camera.y / world_size,
-        zoom,
+        crate::terrain::DemDetail::Tile(zoom),
     ) else {
         return false;
     };

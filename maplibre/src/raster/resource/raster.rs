@@ -99,11 +99,21 @@ impl RasterResources {
         )
     }
 
-    /// Fills the levels below the first from the level above.
-    pub fn generate_mipmaps(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture) {
+    /// Fills the levels below the first from the level above, for every texture in one
+    /// submission.
+    pub fn generate_mipmaps(
+        &self,
+        device: &wgpu::Device,
+        queue: &crate::render::upload_queue::UploadQueue,
+        textures: &[wgpu::Texture],
+    ) {
+        if textures.is_empty() {
+            return;
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        self.mipmaps
-            .generate(device, &mut encoder, &texture.texture);
+        for texture in textures {
+            self.mipmaps.generate(device, &mut encoder, texture);
+        }
         queue.submit([encoder.finish()]);
     }
 
@@ -184,7 +194,7 @@ impl RasterResources {
     }
 
     /// The number of tile textures bound for a source.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "headless"))]
     pub(crate) fn texture_count(&self, source: &RasterSourceId) -> usize {
         self.bound_textures.get(source).map_or(0, HashMap::len)
     }
@@ -285,7 +295,7 @@ impl RasterResources {
     pub fn write_layer_paint(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         layer_id: &str,
         uniforms: &RasterUniforms,
     ) {
@@ -296,7 +306,7 @@ impl RasterResources {
     pub fn write_departing_paint(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         layer_id: &str,
         uniforms: &RasterUniforms,
     ) {
@@ -306,7 +316,7 @@ impl RasterResources {
     fn write_paint(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::render::upload_queue::UploadQueue,
         (layer_id, departing): (&str, bool),
         uniforms: &RasterUniforms,
     ) {

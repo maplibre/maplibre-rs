@@ -1,6 +1,6 @@
 //! Places the features of one style layer across its tiles and writes their GPU metadata.
 
-use super::{rules, temporal};
+use super::{repeat_spacing::Repeat, rules, temporal};
 use crate::{
     coords::WorldTileCoords,
     render::shaders::SDFShaderFeatureMetadata,
@@ -8,8 +8,8 @@ use crate::{
         collision_grid::CollisionGrid,
         paint::SymbolUniforms,
         placement::{
-            line_glyph_boxes, line_glyph_poses, screen_boxes, symbol_elevation,
-            text_perspective_scale, text_rotation, LinePoses,
+            line_glyph_boxes, line_glyph_poses, screen_boxes, text_perspective_scale,
+            text_rotation, LabelGround, LinePoses,
         },
         query::{PlacedSymbol, PlacedSymbols},
     },
@@ -17,7 +17,7 @@ use crate::{
 
 mod anchors;
 mod metadata;
-use metadata::write_feature_metadata;
+pub(super) use metadata::write_feature_metadata;
 
 type OrderedFeature<'a> = (usize, usize, &'a crate::sdf::Feature, bool);
 
@@ -80,7 +80,8 @@ struct FeaturePlacement {
 }
 
 /// Places the features of one style layer across every visible tile together, in ascending
-/// `symbol-sort-key` order, and returns each tile's metadata in the order of `layers`.
+/// `symbol-sort-key` order, and returns each tile's metadata and placement in the order of
+/// `layers`.
 pub(super) fn place_layer(
     world: &crate::tcs::world::World,
     view_state: &crate::render::view_state::ViewState,
@@ -93,9 +94,13 @@ pub(super) fn place_layer(
         &mut PlacedSymbols,
         &mut temporal::PlacementHistory,
     ),
-) -> Vec<Vec<SDFShaderFeatureMetadata>> {
+) -> (Vec<Vec<SDFShaderFeatureMetadata>>, super::family::Outcomes) {
     let (boxes, placed, history) = placement;
     let mut metadata: Vec<_> = layers.iter().map(|layer| empty_metadata(layer)).collect();
+    let mut outcomes: super::family::Outcomes = layers
+        .iter()
+        .map(|layer| layer.features.iter().map(|_| None).collect())
+        .collect();
     let frame = LayerFrame {
         world,
         view_state,
@@ -125,21 +130,31 @@ pub(super) fn place_layer(
                 (layer, feature, index, was_visible, suppressed),
                 (&mut *boxes, &mut *placed, &mut *history),
             );
+            let poses = match &outcome.line {
+                Some(LinePoses::Poses(poses)) => Some(poses.clone()),
+                _ => None,
+            };
             write_feature_metadata(
                 layer,
                 feature,
                 (outcome.opacity, outcome.text_shift, outcome.anchor),
                 outcome.ground,
-                match &outcome.line {
-                    Some(LinePoses::Poses(poses)) => Some(poses.as_slice()),
-                    _ => None,
-                },
+                poses.as_deref(),
                 (
                     paint,
                     view_state.style_zoom().value(),
                     &mut metadata[position],
                 ),
             );
+            if let Some(slot) = outcomes[position].get_mut(index) {
+                *slot = Some(super::family::Outcome {
+                    opacity: outcome.opacity,
+                    text_shift: outcome.text_shift,
+                    anchor: outcome.anchor,
+                    ground: outcome.ground,
+                    poses,
+                });
+            }
             next = layer
                 .features
                 .get(index + 1)
@@ -154,7 +169,7 @@ pub(super) fn place_layer(
                 });
         }
     }
-    metadata
+    (metadata, outcomes)
 }
 
 impl LayerFrame<'_> {
@@ -184,7 +199,8 @@ impl LayerFrame<'_> {
     ) -> FeaturePlacement {
         let (view_state, projection) = (self.view_state, self.projection);
         let zoom = view_state.style_zoom().value();
-        let ground = symbol_elevation(self.world, layer, feature, self.paint, zoom);
+        let label_ground = LabelGround::new(self.world, layer, feature, self.paint, zoom);
+        let ground = label_ground.elevation;
         let relevance = self
             .world
             .resources
@@ -197,16 +213,27 @@ impl LayerFrame<'_> {
             line_glyph_poses(
                 layer,
                 feature,
-                ground,
+                &label_ground,
                 view_state,
                 projection,
-                &self.uniforms,
+                (
+                    &self.uniforms,
+                    crate::sdf::paint::glyphs_stay_upright(self.paint),
+                ),
             )
         });
         let shown = !suppressed
             && relevance > 0.0
             && !matches!(line, Some(LinePoses::DoesNotFit))
             && !crate::sdf::placement::buried_in_terrain(self.world, layer, feature, ground)
+            && !crate::sdf::placement::beyond_perspective_cutoff(
+                layer,
+                feature,
+                ground,
+                view_state,
+                projection,
+                &self.uniforms,
+            )
             && local_zoom_visible(
                 layer.coords,
                 feature,
@@ -218,7 +245,7 @@ impl LayerFrame<'_> {
         let (rectangles, glyph_boxes) = if shown {
             label_boxes(
                 (layer, feature, ground),
-                &line,
+                (&line, crate::sdf::paint::glyphs_stay_upright(self.paint)),
                 (view_state, projection, &self.uniforms),
             )
         } else {
@@ -254,10 +281,26 @@ impl LayerFrame<'_> {
                 ),
             ),
         );
+        let repeat = Repeat::of(layer, feature, &rectangles, viewport);
+        // A repeat too close to one already placed takes no room from labels after it.
+        let (rectangles, glyph_boxes) = if repeat
+            .as_ref()
+            .is_some_and(|repeat| history.repeats.too_close(repeat, was_visible))
+        {
+            ([None, None], Vec::new())
+        } else {
+            (rectangles, glyph_boxes)
+        };
         let visible = rules.place_along_line(rectangles, &glyph_boxes, boxes, viewport);
+        let duplicate = history.shown_elsewhere(layer, feature);
+        if let Some(repeat) = repeat.filter(|_| visible.iter().any(|v| *v) && !duplicate) {
+            history.repeats.remember(repeat);
+        }
         let opacity = history.opacity(layer, feature, visible);
         history.remember_anchor(layer, feature, visible[0].then_some(anchor));
-        if visible.iter().any(|v| *v) && opacity.iter().any(|v| *v > 0.0) {
+        // A placed label is found from its first frame, while it starts fading in, as GL JS
+        // queries its collision index; a copy drawn by another tile is found once.
+        if visible.iter().any(|v| *v) && !duplicate {
             placed.0.push(PlacedSymbol {
                 coords: layer.coords,
                 layer: layer.style_layer_id.clone(),
@@ -270,7 +313,16 @@ impl LayerFrame<'_> {
             placed: visible.iter().any(|v| *v),
             text_shift,
             anchor,
-            opacity: opacity.map(|value| value * relevance),
+            opacity: {
+                let mut opacity = opacity.map(|value| value * relevance);
+                // Text that follows its line has no layout off it: while the line cannot hold
+                // it, its glyphs are hidden at once, as GL JS hides them, rather than fading out
+                // in the straight layout they were cut from.
+                if matches!(line, Some(LinePoses::DoesNotFit)) {
+                    opacity[0] = 0.0;
+                }
+                opacity
+            },
             ground,
             line,
         }
@@ -281,7 +333,7 @@ impl LayerFrame<'_> {
 /// rectangle of such a text then surrounds those boxes, not the straight layout.
 fn label_boxes(
     (layer, feature, ground): (&crate::sdf::SymbolLayerData, &crate::sdf::Feature, f32),
-    line: &Option<LinePoses>,
+    (line, upright): (&Option<LinePoses>, bool),
     (view_state, projection, uniforms): (
         &crate::render::view_state::ViewState,
         &crate::render::projection::ShaderProjectionData,
@@ -296,7 +348,18 @@ fn label_boxes(
     let LinePoses::Poses(poses) = line.as_ref().unwrap_or(&LinePoses::NotApplicable) else {
         return (rectangles, Vec::new());
     };
-    let glyphs = line_glyph_boxes(layer, poses, ground, view_state, projection, uniforms);
+    let image_sizes = feature
+        .line
+        .as_ref()
+        .map_or(&[][..], |line| &line.image_sizes[..]);
+    let glyphs = line_glyph_boxes(
+        layer,
+        (poses, image_sizes, upright),
+        ground,
+        view_state,
+        projection,
+        uniforms,
+    );
     if rectangles[0].is_some() {
         rectangles[0] = glyphs.iter().copied().reduce(|a, b| {
             [
@@ -351,7 +414,7 @@ mod tests {
     use super::{metadata::write_glyph_poses, *};
     use crate::{
         coords::ZoomLevel,
-        render::shaders::ShaderSymbolVertex,
+        render::shaders::{ShaderSymbolVertex, POSED_GLYPH},
         sdf::{line_glyphs::GlyphPose, Feature, LineLabel},
         vector::tessellation::OverAlignedVertexBuffer,
     };
@@ -392,16 +455,19 @@ mod tests {
             polyline: [[0.0, 0.0], [500.0, 0.0]].into(),
             anchor_distance: 250.0,
             glyph_offsets: vec![-10.0, 10.0],
+            image_sizes: vec![[0.0; 2]; 2],
             first_glyph_index: 6,
         };
         let poses = [
             GlyphPose {
                 point: [90.0, 200.0],
                 angle: 0.5,
+                rise: 0.0,
             },
             GlyphPose {
                 point: [110.0, 205.0],
                 angle: 0.75,
+                rise: 12.5,
             },
         ];
         let mut metadata = vec![SDFShaderFeatureMetadata::default(); 12];
@@ -412,10 +478,10 @@ mod tests {
         );
         assert!(metadata[4..8]
             .iter()
-            .all(|entry| entry.pose == [-10.0, 0.0, 0.5, 1.0]));
+            .all(|entry| entry.pose == [-10.0, 0.0, 0.5, POSED_GLYPH]));
         assert!(metadata[8..]
             .iter()
-            .all(|entry| entry.pose == [10.0, 5.0, 0.75, 1.0]));
+            .all(|entry| entry.pose == [10.0, 5.0, 0.75, POSED_GLYPH + 12.5]));
     }
 
     #[test]

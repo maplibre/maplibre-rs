@@ -9,7 +9,7 @@ use crate::{
     io::apc::SchedulerContext,
     kernel::Kernel,
     plugin::Plugin,
-    render::{graph::RenderGraph, RenderStageLabel},
+    render::RenderStageLabel,
     schedule::Schedule,
     sdf::SymbolLayersDataComponent,
     tcs::system::{stage::SystemStage, System},
@@ -22,22 +22,28 @@ async fn setup_covering() -> (
     std::rc::Rc<Kernel<HeadlessEnvironment>>,
     MapContext,
     WorldTileCoords,
+    u64,
 ) {
     let (kernel, mut context) = super::super::systems::setup().await;
     let mut schedule = Schedule::default();
     for stage in [
-        RenderStageLabel::Extract,
+        RenderStageLabel::Input,
+        RenderStageLabel::Request,
         RenderStageLabel::Prepare,
         RenderStageLabel::Queue,
     ] {
-        schedule.add_stage(stage, SystemStage::default());
+        schedule
+            .add_stage(stage, SystemStage::default())
+            .expect("schedule");
     }
-    VectorPlugin::<DefaultVectorTransferables>::default().build(
-        &mut schedule,
-        kernel.clone(),
-        &mut context.world,
-        &mut RenderGraph::default(),
-    );
+    VectorPlugin::<DefaultVectorTransferables>::default()
+        .build(
+            &mut schedule,
+            kernel.clone(),
+            &mut context.world,
+            &mut context.renderer,
+        )
+        .expect("vector plugin");
     let parent = WorldTileCoords::default();
     let child = WorldTileCoords {
         x: 0,
@@ -61,17 +67,22 @@ async fn setup_covering() -> (
         .expect("child")
         .insert(VectorLayerBucketComponent::default())
         .insert(SymbolLayersDataComponent::default());
+    let attempt = tile_retry::next_attempt(&mut context.world);
+    tile_retry::started(
+        &mut context.world,
+        child,
+        RequestKind::Vector,
+        attempt,
+        None,
+    );
     assert_eq!(request_budget(&context.world), MAX_TILES_IN_FLIGHT - 1);
-    (kernel, context, child)
+    (kernel, context, child, attempt)
 }
 
 async fn selected_source(path: &str) -> (WorldTileCoords, WorldTileCoords) {
-    let (kernel, mut context, child) = setup_covering().await;
+    let (kernel, mut context, child, attempt) = setup_covering().await;
     crate::vector::request_system::fetch_vector_apc::<_, DefaultVectorTransferables, _>(
-        Input::TileRequest {
-            coords: child,
-            style: style(false, &[path]),
-        },
+        Input::new(child, style(false, &[path]), attempt),
         SchedulerContext {
             sender: kernel.apc().channel.0.clone(),
         },
@@ -92,11 +103,10 @@ async fn corrupt_vector_child_releases_capacity_and_retains_parent_drape() {
 }
 
 #[tokio::test]
-async fn unavailable_vector_child_releases_capacity_and_retains_parent_drape() {
-    assert_eq!(
-        selected_source("missing").await.0,
-        WorldTileCoords::default()
-    );
+async fn missing_vector_child_loads_empty_and_replaces_parent_drape() {
+    // A vector tile that answered 404 is loaded empty, as in GL JS, not held back for its parent.
+    let (selected, child) = selected_source("missing").await;
+    assert_eq!(selected, child);
 }
 
 #[tokio::test]
@@ -114,16 +124,13 @@ fn covering_source(world: &World, child: WorldTileCoords) -> WorldTileCoords {
 }
 
 async fn coverage_while_a_later_source_loads(first: &str, expected: WorldTileCoords) {
-    let (kernel, mut context, child) = setup_covering().await;
+    let (kernel, mut context, child, attempt) = setup_covering().await;
     let gate = std::sync::Arc::new(super::fixture::FetchGate::default());
     let client = super::fixture::TileClient {
         gate: Some(gate.clone()),
     };
     let worker = crate::vector::request_system::fetch_vector_apc::<_, DefaultVectorTransferables, _>(
-        Input::TileRequest {
-            coords: child,
-            style: style(false, &[first, "blocked"]),
-        },
+        Input::new(child, style(false, &[first, "blocked"]), attempt),
         SchedulerContext {
             sender: kernel.apc().channel.0.clone(),
         },

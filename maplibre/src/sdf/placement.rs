@@ -1,18 +1,20 @@
 //! Projects collision rectangles using the same elevated anchors as symbol vertices.
 use cgmath::{InnerSpace, Matrix4, Vector4};
 
-use super::{
-    line_glyphs::{place_glyphs, reads_backwards, GlyphPose},
-    paint::SymbolUniforms,
-    placement_geometry::SymbolBounds,
-};
+use super::{paint::SymbolUniforms, placement_geometry::SymbolBounds};
 use crate::{
     coords::{TileCoords, WorldTileCoords, ZOOM_BOUNDS},
-    render::{projection::ShaderProjectionData, view_state::ViewState},
+    render::{
+        projection::{fixed_symbol_scale, ShaderProjectionData},
+        view_state::ViewState,
+    },
     sdf::{Feature, SymbolLayerData},
-    tcs::world::World,
-    terrain::coverage::TerrainCoverageIndex,
 };
+
+mod ground;
+mod line_labels;
+pub(super) use ground::{buried_in_terrain, LabelGround};
+pub(super) use line_labels::{line_glyph_boxes, line_glyph_poses, LinePoses};
 
 pub(super) fn canonical_tile(coords: WorldTileCoords) -> Option<TileCoords> {
     let count = i32::try_from(ZOOM_BOUNDS[usize::from(u8::from(coords.z))]).ok()?;
@@ -21,54 +23,6 @@ pub(super) fn canonical_tile(coords: WorldTileCoords) -> Option<TileCoords> {
         y: coords.y as u32,
         z: coords.z,
     })
-}
-
-pub(super) fn symbol_elevation(
-    world: &World,
-    layer: &SymbolLayerData,
-    feature: &Feature,
-    paint: &crate::style::layer::SymbolPaint,
-    zoom: f64,
-) -> f32 {
-    let terrain = elevation(world, layer, feature);
-    if !paint.uses_shared_height() {
-        return terrain;
-    }
-    let base = if paint.height_follows_ground("text") {
-        terrain
-    } else {
-        0.0
-    };
-    base + paint.height_offset("text", &feature.data.properties, zoom)
-}
-
-/// Whether the anchor at `height` is inside the terrain surface below it, where the depth test
-/// hides it. Such a label must not hold collision space or answer queries.
-pub(super) fn buried_in_terrain(
-    world: &World,
-    layer: &SymbolLayerData,
-    feature: &Feature,
-    height: f32,
-) -> bool {
-    elevation(world, layer, feature) - height > BURIAL_TOLERANCE_METERS
-}
-
-/// Heights within this of the ground count as on it, so DEM sampling noise never hides a label.
-const BURIAL_TOLERANCE_METERS: f32 = 1.0;
-
-pub(super) fn elevation(world: &World, layer: &SymbolLayerData, feature: &Feature) -> f32 {
-    let scale = 2_f64.powi(i32::from(u8::from(layer.coords.z)));
-    let x = (f64::from(layer.coords.x) + f64::from(feature.text_anchor.x) / 4096.0) / scale;
-    let y = (f64::from(layer.coords.y) + f64::from(feature.text_anchor.y) / 4096.0) / scale;
-    world
-        .resources
-        .get::<TerrainCoverageIndex>()
-        .and_then(|index| {
-            index
-                .elevation_at(&world.tiles, x, y)
-                .or_else(|| index.elevation_cached(&world.tiles, x, y))
-        })
-        .unwrap_or(0.0) as f32
 }
 
 pub(super) fn screen_boxes(
@@ -162,7 +116,7 @@ pub(super) fn text_perspective_scale(
     uniforms: &SymbolUniforms,
 ) -> f64 {
     let alignment = uniforms.text_layout;
-    if view.has_external_view() {
+    if fixed_symbol_scale(view) {
         return 1.0;
     }
     let height = f64::from(elevation) * f64::from(alignment[3]);
@@ -184,144 +138,36 @@ pub(super) fn text_perspective_scale(
     (0.5 + 0.5 * ratio).clamp(0.0, 4.0)
 }
 
-/// Where the glyphs of a line label go this frame.
-pub(super) enum LinePoses {
-    /// The layer does not align its text to the map, so glyphs keep the straight layout.
-    NotApplicable,
-    /// The line cannot hold the label at this scale; it is not drawn.
-    DoesNotFit,
-    /// A pose for each glyph, along the line and upright.
-    Poses(Vec<GlyphPose>),
-}
+/// GL JS's `perspectiveRatioCutoff`: a label whose anchor lies so far beyond the view centre
+/// that the camera's perspective would draw it at less than this ratio of its size is not
+/// placed, so labels do not crowd the horizon of a pitched map.
+const PERSPECTIVE_RATIO_CUTOFF: f64 = 0.6;
 
-/// Places the glyphs of a line label along its line at the current view.
-///
-/// The label plane is the map, so distances along the line are tile units and neither pitch
-/// nor bearing changes them; the view only decides whether the text would read upside down.
-pub(super) fn line_glyph_poses(
+/// Whether the label's anchor lies too far toward the horizon to be placed, as GL JS's collision
+/// index decides from the anchor's perspective ratio whatever the label's alignment. A
+/// head-tracked view keeps labels at their angular size and leaves distance to the host's
+/// [`super::visibility::SymbolVisibility`].
+pub(super) fn beyond_perspective_cutoff(
     layer: &SymbolLayerData,
     feature: &Feature,
     elevation: f32,
     view: &ViewState,
     projection: &ShaderProjectionData,
     uniforms: &SymbolUniforms,
-) -> LinePoses {
-    let Some(line) = &feature.line else {
-        return LinePoses::NotApplicable;
-    };
-    let alignment = uniforms.text_layout;
-    if alignment[0] <= 0.5 || alignment[1] <= 0.5 {
-        return LinePoses::NotApplicable;
+) -> bool {
+    if fixed_symbol_scale(view) {
+        return false;
     }
-    let placement = Placement {
-        coords: layer.coords,
-        anchor: [
-            f64::from(feature.text_anchor.x),
-            f64::from(feature.text_anchor.y),
-        ],
-        elevation: f64::from(elevation),
-        view,
-        projection,
-        uniforms,
-    };
-    let height = f64::from(elevation) * f64::from(alignment[3]);
-    let Some(clip) = project(layer.coords, placement.anchor, height, view, projection) else {
-        return LinePoses::DoesNotFit;
-    };
-    if clip.w <= 0.0 {
-        return LinePoses::DoesNotFit;
-    }
-    let ratio = if view.has_external_view() {
-        1.0
-    } else {
-        clip.w / f64::from(projection.center_clip_w)
-    };
-    // A layout pixel at the 24-pixel em becomes this many tile units at the current size.
-    let to_tile = (0.5 + 0.5 * ratio).clamp(0.0, 4.0)
-        * f64::from(uniforms.text[0] / 24.0)
-        * placement.tile_units();
-    let offsets: Vec<f32> = line
-        .glyph_offsets
-        .iter()
-        .map(|offset| (f64::from(*offset) * to_tile) as f32)
-        .collect();
-    let place = |flip| place_glyphs(&line.polyline, line.anchor_distance, &offsets, flip);
-    let Some(mut poses) = place(false) else {
-        return LinePoses::DoesNotFit;
-    };
-    if uniforms.placement[2] > 0.5 {
-        let screen = |pose: &GlyphPose| {
-            project(
-                layer.coords,
-                [f64::from(pose.point[0]), f64::from(pose.point[1])],
-                height,
-                view,
-                projection,
-            )
-            .filter(|clip| clip.w > 0.0)
-            .map(|clip| placement.screen(clip))
-        };
-        if let (Some(first), Some(last)) = (
-            poses.first().and_then(screen),
-            poses.last().and_then(screen),
-        ) {
-            if reads_backwards(first, last) {
-                match place(true) {
-                    Some(flipped) => poses = flipped,
-                    None => return LinePoses::DoesNotFit,
-                }
-            }
-        }
-    }
-    LinePoses::Poses(poses)
-}
-
-/// One square per glyph of a line label, as tall as the text and centred on the glyph, so a
-/// curved label collides along its curve instead of through the box around all of it. The
-/// squares of neighbouring glyphs overlap and cover the text without gaps.
-pub(super) fn line_glyph_boxes(
-    layer: &SymbolLayerData,
-    poses: &[GlyphPose],
-    elevation: f32,
-    view: &ViewState,
-    projection: &ShaderProjectionData,
-    uniforms: &SymbolUniforms,
-) -> Vec<[f64; 4]> {
     let height = f64::from(elevation) * f64::from(uniforms.text_layout[3]);
-    let padding = f64::from(uniforms.placement[0]);
-    let anchor = poses.first().map_or([0.0; 2], |pose| {
-        [f64::from(pose.point[0]), f64::from(pose.point[1])]
-    });
-    let placement = Placement {
-        coords: layer.coords,
-        anchor,
-        elevation: f64::from(elevation),
-        view,
-        projection,
-        uniforms,
-    };
-    poses
-        .iter()
-        .filter_map(|pose| {
-            let clip = project(
-                layer.coords,
-                [f64::from(pose.point[0]), f64::from(pose.point[1])],
-                height,
-                view,
-                projection,
-            )
-            .filter(|clip| clip.w > 0.0)?;
-            let ratio = if view.has_external_view() {
-                1.0
-            } else {
-                clip.w / f64::from(projection.center_clip_w)
-            };
-            let half =
-                f64::from(uniforms.text[0]) * (0.5 + 0.5 * ratio).clamp(0.0, 4.0) / 2.0 + padding;
-            let [x, y] = placement.screen(clip);
-            Some([x - half, y - half, x + half, y + half])
+    let anchor = [
+        f64::from(feature.text_anchor.x),
+        f64::from(feature.text_anchor.y),
+    ];
+    project(layer.coords, anchor, height, view, projection)
+        .filter(|clip| clip.w > 0.0)
+        .is_some_and(|clip| {
+            0.5 + 0.5 * f64::from(projection.center_clip_w) / clip.w < PERSPECTIVE_RATIO_CUTOFF
         })
-        .collect()
 }
 
 /// The screen angle of a text's own axis, which a variable anchor's shift turns with.
@@ -401,7 +247,7 @@ impl Placement<'_> {
         if clip.w <= 0.0 {
             return None;
         }
-        let ratio = if self.view.has_external_view() {
+        let ratio = if fixed_symbol_scale(self.view) {
             1.0
         } else if alignment[0] > 0.5 {
             clip.w / f64::from(self.projection.center_clip_w)
@@ -543,10 +389,11 @@ impl Placement<'_> {
     fn tile_units(&self) -> f64 {
         let count = 2_f64.powi(i32::from(u8::from(self.coords.z)));
         let y = (f64::from(self.coords.y) + self.anchor[1] / 4096.0) / count;
-        let cos_lat = 1.0 / (std::f64::consts::PI * (1.0 - 2.0 * y)).cosh();
+        let cos_lat = (1.0 / (std::f64::consts::PI * (1.0 - 2.0 * y)).cosh()).max(1e-4);
+        let transition = f64::from(self.projection.transition);
+        let globe_scale = f64::from(self.projection.globe_circle[0]) / cos_lat;
         8.0 * self.view.style_zoom().scale_to_tile(&self.coords)
-            * (1.0 - f64::from(self.projection.transition)
-                + f64::from(self.projection.transition) / cos_lat.max(1e-6))
+            * (1.0 - transition + transition * globe_scale)
     }
 }
 
@@ -578,3 +425,6 @@ pub(super) fn project(
         * (surface * (1.0 + elevation / f64::from(projection.radius_meters))).extend(1.0);
     Some(flat * (1.0 - f64::from(projection.transition)) + globe * f64::from(projection.transition))
 }
+
+#[cfg(test)]
+mod tests;

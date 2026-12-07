@@ -3,7 +3,6 @@
 use bytemuck_derive::{Pod, Zeroable};
 use cgmath::{Matrix4, Point2};
 use thiserror::Error;
-use wgpu::util::DeviceExt;
 
 use crate::{
     coords::{LatLon, TILE_SIZE},
@@ -12,7 +11,6 @@ use crate::{
         globe::{
             camera::{GlobeCameraError, GlobeCameraOptions, GlobeCameraState},
             covering_tiles::GlobeCoveringError,
-            lat_lon_to_unit_sphere,
         },
         mercator::MercatorCoveringError,
         renderer_data::{
@@ -23,11 +21,13 @@ use crate::{
     render::{
         render_phase::ProjectionBinding,
         shaders::{Mat4x4f32, Vec4f32},
-        view_state::ViewState,
+        view_state::{NavigationMode, ViewState},
     },
     style::Style,
 };
 mod covering;
+#[cfg(test)]
+pub(crate) use covering::tests::sea_eye;
 pub use covering::{
     covering_region, raster_source_regions, terrain_region, view_region_for_projection,
     CoveringRequest,
@@ -51,8 +51,17 @@ pub struct ShaderProjectionData {
     /// Whether viewport symbols use a world-up basis for a tracked external eye.
     pub external_view: f32,
     /// x: the globe's angle per pixel relative to a world of 512 pixels at the zoom, which the
-    /// extent of a circle lying on the globe follows; the other lanes are padding.
+    /// extent of a circle lying on the globe follows; y: 1 when the globe centre references
+    /// below are set; z: 1 when symbol sizes are independent of target depth; w is padding.
     pub globe_circle: [f32; 4],
+    /// The Mercator position of the globe centre the shaders project relative to, in x and y,
+    /// exactly representable in f32 so tile origins difference from it without rounding; the
+    /// other lanes are padding.
+    pub globe_center: [f32; 4],
+    /// Clip position of that centre on the unit sphere.
+    pub globe_center_clip: [f32; 4],
+    /// Clip-space vector from the body's centre to it, which a height scales.
+    pub globe_center_radial: [f32; 4],
 }
 
 impl ShaderProjectionData {
@@ -66,6 +75,9 @@ impl ShaderProjectionData {
             radius_meters: Body::EARTH.radius_meters as f32,
             external_view: 0.0,
             globe_circle: [1.0, 0.0, 0.0, 0.0],
+            globe_center: [0.0; 4],
+            globe_center_clip: [0.0; 4],
+            globe_center_radial: [0.0; 4],
         }
     }
 }
@@ -80,6 +92,9 @@ impl Default for ShaderProjectionData {
             radius_meters: Body::EARTH.radius_meters as f32,
             external_view: 0.0,
             globe_circle: [1.0, 0.0, 0.0, 0.0],
+            globe_center: [0.0; 4],
+            globe_center_clip: [0.0; 4],
+            globe_center_radial: [0.0; 4],
         }
     }
 }
@@ -95,10 +110,11 @@ pub struct ProjectionGpuResources {
 
 impl ProjectionGpuResources {
     /// Allocates the projection uniform and its stable bind-group layout.
-    pub fn new(device: &wgpu::Device) -> Self {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("projection uniform layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+    pub fn new(device: &wgpu::Device, queue: &crate::render::upload_queue::UploadQueue) -> Self {
+        let bind_group_layout = crate::render::resource::create_bind_group_layout_cached(
+            device,
+            Some("projection uniform layout"),
+            &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
@@ -110,13 +126,16 @@ impl ProjectionGpuResources {
                 },
                 count: None,
             }],
-        });
+        );
         let initial_data = ShaderProjectionData::default();
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("projection uniform buffer"),
-            contents: bytemuck::bytes_of(&initial_data),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let buffer = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("projection uniform buffer"),
+                contents: bytemuck::bytes_of(&initial_data),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("projection uniform bind group"),
             layout: &bind_group_layout,
@@ -125,11 +144,14 @@ impl ProjectionGpuResources {
                 resource: buffer.as_entire_binding(),
             }],
         });
-        let flat_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("flat projection uniform buffer"),
-            contents: bytemuck::bytes_of(&initial_data),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let flat_buffer = queue.create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("flat projection uniform buffer"),
+                contents: bytemuck::bytes_of(&initial_data),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
         let flat_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("flat projection uniform bind group"),
             layout: &bind_group_layout,
@@ -165,7 +187,11 @@ impl ProjectionGpuResources {
     }
 
     /// Uploads projection state for the current frame.
-    pub fn upload(&self, queue: &wgpu::Queue, data: ShaderProjectionData) {
+    pub fn upload(
+        &self,
+        queue: &crate::render::upload_queue::UploadQueue,
+        data: ShaderProjectionData,
+    ) {
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&data));
     }
 }
@@ -199,6 +225,11 @@ pub enum ProjectionStateError {
     },
 }
 
+/// A freely placed camera has no canonical map center for depth-based label scaling.
+pub(crate) fn fixed_symbol_scale(view: &ViewState) -> bool {
+    view.has_external_view() || view.navigation_mode() == NavigationMode::FreeGlobe
+}
+
 /// Derives the view-wide projection uniform from style and camera state.
 pub fn projection_data_for_view(
     style: &Style,
@@ -215,14 +246,14 @@ pub fn projection_data_for_view(
         return Ok(ShaderProjectionData {
             external_view: f32::from(view_state.has_external_view()),
             center_clip_w: mercator_center_w,
+            globe_circle: [1.0, 0.0, f32::from(fixed_symbol_scale(view_state)), 0.0],
             radius_meters,
             ..ShaderProjectionData::default()
         });
     }
 
     let globe = globe_camera_for_view(view_state)?;
-    let globe_center_clip =
-        globe.wgpu_view_projection() * lat_lon_to_unit_sphere(globe.center()).extend(1.0);
+    let globe_center_clip = globe.wgpu_view_projection() * globe.target().extend(1.0);
     let globe_center_w = globe_center_clip.w as f32;
     let globe_matrix = globe
         .wgpu_view_projection()
@@ -244,23 +275,86 @@ pub fn projection_data_for_view(
             ..ProjectionDataParams::default()
         },
     );
-    Ok(ShaderProjectionData {
+    let shader = ShaderProjectionData {
         external_view: f32::from(view_state.has_external_view()),
         center_clip_w: mercator_center_w + (globe_center_w - mercator_center_w) * transition,
         radius_meters,
-        globe_circle: [globe.circle_radius_correction() as f32, 0.0, 0.0, 0.0],
+        globe_circle: [
+            globe.circle_radius_correction() as f32,
+            0.0,
+            f32::from(fixed_symbol_scale(view_state)),
+            0.0,
+        ],
         ..ShaderProjectionData::from_renderer_data(data)
+    };
+    // Below this zoom f32 rounding stays far under a pixel, and projecting from the global
+    // coordinates keeps every edge where GL JS, which does the same, draws it.
+    let references = (view_state.zoom().value() >= PRECISE_GLOBE_ZOOM)
+        .then(|| globe_center_references(&globe))
+        .flatten();
+    Ok(match references {
+        Some([center, clip, radial]) => ShaderProjectionData {
+            globe_circle: [shader.globe_circle[0], 1.0, shader.globe_circle[2], 0.0],
+            globe_center: center,
+            globe_center_clip: clip,
+            globe_center_radial: radial,
+            ..shader
+        },
+        None => shader,
     })
+}
+
+/// The zoom from which the shaders project globe positions relative to the view's centre: a
+/// pixel is about 20 m there, and the metres global f32 coordinates round to start to show.
+const PRECISE_GLOBE_ZOOM: f64 = 12.0;
+
+/// The centre the shaders project globe positions relative to: the f32 Mercator position
+/// nearest the globe camera's centre on the ground, with its clip position and body-centre
+/// vector computed in f64. Positions built from global f32 coordinates round to metres, which
+/// a close view of the globe draws as geometry that slides; relative to this centre they keep
+/// their separation.
+fn globe_center_references(globe: &GlobeCameraState) -> Option<[[f32; 4]; 3]> {
+    let center = globe.center().to_mercator();
+    // The centre need only be near the view; one f32 can hold exactly is differenced exactly.
+    let (x_f32, y_f32) = (center.x as f32, center.y as f32);
+    let (x, y) = (f64::from(x_f32), f64::from(y_f32));
+    let longitude = x * std::f64::consts::TAU + std::f64::consts::PI;
+    let tangent_half_latitude = (std::f64::consts::PI - y * std::f64::consts::TAU).exp();
+    let denominator = tangent_half_latitude * tangent_half_latitude + 1.0;
+    let sin_latitude = (tangent_half_latitude * tangent_half_latitude - 1.0) / denominator;
+    let cos_latitude = 2.0 * tangent_half_latitude / denominator;
+    let surface = cgmath::Vector3::new(
+        longitude.sin() * cos_latitude,
+        sin_latitude,
+        longitude.cos() * cos_latitude,
+    );
+    let matrix = globe.wgpu_view_projection();
+    let clip = |w: f64| {
+        let clip = matrix * surface.extend(w);
+        let lanes = [clip.x as f32, clip.y as f32, clip.z as f32, clip.w as f32];
+        lanes.iter().all(|lane| lane.is_finite()).then_some(lanes)
+    };
+    Some([[x_f32, y_f32, 0.0, 0.0], clip(1.0)?, clip(0.0)?])
 }
 
 /// Constructs the vertical-perspective camera matching the current map view.
 pub fn globe_camera_for_view(
     view_state: &ViewState,
 ) -> Result<GlobeCameraState, ProjectionStateError> {
-    let world_size = TILE_SIZE * 2.0_f64.powf(view_state.zoom().value());
-    let camera_position = view_state.camera().position();
-    let center = mercator_world_to_lat_lon(camera_position.x, camera_position.y, world_size);
     let external_eye = view_state.external_globe_eye();
+    // A free-globe camera is drawn from its pose; a host's eye replaces either.
+    let pose = view_state.pose_view().filter(|_| external_eye.is_none());
+    let world_size = TILE_SIZE
+        * 2.0_f64.powf(
+            pose.as_ref()
+                .map_or(view_state.zoom().value(), |pose| pose.style_zoom),
+        );
+    let camera_position = view_state.camera().position();
+    let center = pose.as_ref().map_or_else(
+        || mercator_world_to_lat_lon(camera_position.x, camera_position.y, world_size),
+        |pose| pose.center,
+    );
+    let angle = |free: Option<f64>, flat: f64| free.unwrap_or(flat);
     let options = GlobeCameraOptions {
         width: view_state.width(),
         height: view_state.height(),
@@ -270,12 +364,32 @@ pub fn globe_camera_for_view(
         ),
         center,
         world_size,
-        bearing_degrees: view_state.camera().get_bearing().0.to_degrees(),
-        pitch_degrees: view_state.camera().get_pitch().0.to_degrees(),
-        roll_degrees: external_eye.map_or(0.0, |_| view_state.camera().get_roll().0.to_degrees()),
+        bearing_degrees: angle(
+            pose.as_ref().map(|pose| pose.bearing_degrees),
+            view_state.camera().get_bearing().0.to_degrees(),
+        ),
+        pitch_degrees: angle(
+            pose.as_ref().map(|pose| pose.pitch_degrees),
+            view_state.camera().get_pitch().0.to_degrees(),
+        ),
+        roll_degrees: angle(
+            pose.as_ref().map(|pose| pose.roll_degrees),
+            view_state.camera().get_roll().0.to_degrees(),
+        ),
         center_offset: external_eye
             .map_or_else(|| view_state.center_offset(), |_| Point2::new(0.0, 0.0)),
         body: view_state.body(),
+        // A host's eye is placed where it is; the center's terrain must not move it.
+        // A free-globe pose names its target's height, so it orbits that height from the
+        // first frame, before the terrain has decided what the flat camera orbits.
+        target_elevation_meters: if external_eye.is_none()
+            && (pose.is_some() || view_state.globe_orbits_center())
+        {
+            view_state.center_elevation()
+        } else {
+            0.0
+        },
+        radius_pixels: pose.as_ref().map(|pose| pose.radius_pixels),
     };
     match external_eye {
         Some(eye) => GlobeCameraState::from_external_eye(options, eye),

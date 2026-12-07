@@ -48,7 +48,9 @@ fn dem_reply_outside_a_worker_returns_a_transport_error() {
     use maplibre::io::source_client::HttpSourceClient;
 
     let context = PassingContext {
-        source_client: SourceClient::new(HttpSourceClient::new(UsedHttpClient::default())),
+        source_client: SourceClient::new(HttpSourceClient::new(
+            crate::platform::http_client::web_http_client(),
+        )),
     };
     let payload = FlatBufferTransferable::from_array_buffer(
         WebMessageTag::LayerDemMissing,
@@ -165,3 +167,72 @@ fn malformed_tracking_headers_are_typed_errors() {
 }
 
 mod image_payloads;
+
+#[wasm_bindgen_test]
+fn a_provided_images_report_round_trips_with_its_attempt() {
+    use maplibre::sdf::provided::{ProvidedImagesReport, ProvidedImagesState};
+    for state in [
+        ProvidedImagesState::Awaiting,
+        ProvidedImagesState::Settled,
+        ProvidedImagesState::Retry,
+    ] {
+        let expected = ProvidedImagesReport {
+            coords: Default::default(),
+            attempt: Some(9),
+            names: vec!["shield:US:I\n287".to_owned(), "shield:\n609".to_owned()],
+            pixel_ratio: 2.0,
+            state,
+        };
+        let message = IntoMessage::into(expected.clone()).with_attempt(9);
+        let (tag, buffer) = prepare_message(message).expect("report encoded");
+        let wire_tag = WebMessageTag::from_u32(tag as u32).expect("wire tag");
+        let message = decode_message(wire_tag, buffer).expect("report decoded");
+        assert!(message.has_tag(ProvidedImagesReport::message_tag()));
+        assert_eq!(message.attempt(), Some(9));
+        let actual = message
+            .into_transferable::<ProvidedImagesReport>()
+            .expect("report payload");
+        assert_eq!(*actual, expected);
+    }
+}
+
+#[wasm_bindgen_test]
+fn passing_apc_reports_arrivals_until_receive_offers_them() {
+    use crate::platform::UsedOffscreenKernelEnvironment;
+
+    let received = Rc::new(RefCell::new(Received::default()));
+    let apc = PassingAsyncProcedureCall {
+        workers: Vec::new(),
+        buffer: RefCell::new(Vec::new()),
+        received: received.clone(),
+        assignments: RefCell::default(),
+        styles: RefCell::default(),
+    };
+    assert!(!<PassingAsyncProcedureCall as AsyncProcedureCall<
+        UsedOffscreenKernelEnvironment,
+    >>::has_arrivals(&apc));
+    received.borrow_mut().messages.push(Message::new(
+        &WebMessageTag::LayerDemMissing,
+        Box::new(1_u32),
+    ));
+    assert!(<PassingAsyncProcedureCall as AsyncProcedureCall<
+        UsedOffscreenKernelEnvironment,
+    >>::has_arrivals(&apc));
+    assert!(
+        <PassingAsyncProcedureCall as AsyncProcedureCall<
+            UsedOffscreenKernelEnvironment,
+        >>::has_arrivals(&apc),
+        "peeking arrivals does not consume them"
+    );
+    let matched: Vec<_> = <PassingAsyncProcedureCall as AsyncProcedureCall<
+        UsedOffscreenKernelEnvironment,
+    >>::receive(&apc, |_| false)
+    .collect();
+    assert!(matched.is_empty());
+    assert!(
+        !<PassingAsyncProcedureCall as AsyncProcedureCall<
+            UsedOffscreenKernelEnvironment,
+        >>::has_arrivals(&apc),
+        "buffered unmatched messages do not keep asking for frames after receive offered them"
+    );
+}

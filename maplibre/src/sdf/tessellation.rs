@@ -15,12 +15,13 @@ use crate::{
     },
     style::{
         expression::FeatureProperties,
-        layer::{StyleProperty, SymbolPaint, TextField},
+        layer::{FormattedText, StyleProperty, SymbolPaint},
     },
     vector::tessellation::{property_value, IndexDataType},
 };
 
 mod draw_order;
+pub(crate) use draw_order::{drawn_order, rotated_height, sorts_by_height};
 mod icon_quads;
 mod layout;
 mod line_anchors;
@@ -61,7 +62,7 @@ pub struct TextTessellator {
 
 impl TextTessellator {
     /// A text collector with the offline fallback font.
-    pub fn new(text_field: StyleProperty<TextField>, zoom: f64) -> Self {
+    pub fn new(text_field: StyleProperty<FormattedText>, zoom: f64) -> Self {
         Self {
             paint: SymbolPaint {
                 text_field: Some(text_field),
@@ -221,11 +222,14 @@ impl TextTessellator {
         anchor: Point<f64>,
         angle: f32,
         source: layout::SourceFeature,
-        line: Option<layout::LineContext>,
+        (line, repeat_key): (Option<layout::LineContext>, Option<&Arc<str>>),
     ) {
         let ways = line
             .is_none()
-            .then(|| self.paint.label(&self.properties, self.zoom))
+            .then(|| {
+                self.paint
+                    .label_among(&self.properties, self.zoom, Some(&self.atlas.icons))
+            })
             .flatten()
             .and_then(|text| text_layout::both_orientations(&self.paint, &text));
         // A text that may be written both ways is laid out twice; the second shows when the
@@ -246,17 +250,26 @@ impl TextTessellator {
                 properties: self.properties.clone(),
                 vertical,
                 fallback: index == 1,
+                repeat_key: repeat_key.cloned(),
             });
         }
     }
 
-    /// Whether a label with the same text already sits within `repeat_distance` of `point`; a
+    /// Whether a label with the same repeat key already sits within `repeat_distance` of `point`; a
     /// label that does not is remembered.
-    fn anchor_is_too_close(&mut self, point: [f64; 2], repeat_distance: f64) -> bool {
-        let Some(text) = self.paint.label(&self.properties, self.zoom) else {
+    fn anchor_is_too_close(
+        &mut self,
+        key: Option<&str>,
+        point: [f64; 2],
+        repeat_distance: f64,
+    ) -> bool {
+        let Some(key) = key else {
             return false;
         };
-        let others = self.line_anchors_by_text.entry(text).or_default();
+        let others = self
+            .line_anchors_by_text
+            .entry(key.to_string())
+            .or_default();
         let too_close = others
             .iter()
             .any(|other| (other[0] - point[0]).hypot(other[1] - point[1]) < repeat_distance);
@@ -281,6 +294,7 @@ impl TextTessellator {
             properties: self.properties.clone(),
             vertical: None,
             fallback: false,
+            repeat_key: None,
         };
         let text_size = self
             .paint
@@ -299,7 +313,7 @@ impl TextTessellator {
         // text size; an icon-only label has no text to bend, so its bends are not checked.
         let icon_width = self
             .paint
-            .text("icon-image", &self.properties, self.zoom)
+            .text_among_images("icon-image", &self.properties, self.zoom, &self.atlas.icons)
             .and_then(|name| self.atlas.icons.get(&name))
             .map_or(0.0, |icon| {
                 f64::from(icon.rect[2]) / f64::from(icon.metrics[3])
@@ -328,6 +342,13 @@ impl TextTessellator {
             LinePlacement::Line => line_anchors::clip_to_tile(&lines),
             LinePlacement::Center => lines.into_iter().filter(|line| line.len() > 1).collect(),
         };
+        let repeat_key: Option<Arc<str>> = match placement {
+            LinePlacement::Line => {
+                layout::repeat_key(&self.paint, &self.properties, self.zoom, &self.atlas)
+                    .map(Arc::from)
+            }
+            LinePlacement::Center => None,
+        };
         for part in parts {
             let anchors = match placement {
                 LinePlacement::Line => line_anchors::line_anchors(&part, params),
@@ -343,9 +364,11 @@ impl TextTessellator {
                 .map(|point| [point[0] as f32, point[1] as f32])
                 .collect();
             for anchor in anchors {
-                if placement == LinePlacement::Line
-                    && self.anchor_is_too_close(anchor.point, params.spacing / 2.0)
-                {
+                if self.anchor_is_too_close(
+                    repeat_key.as_deref(),
+                    anchor.point,
+                    params.spacing / 2.0,
+                ) {
                     continue;
                 }
                 let distance = line_anchors::distance_to(&part, anchor);
@@ -353,7 +376,10 @@ impl TextTessellator {
                     Point::new(anchor.point[0], anchor.point[1]),
                     anchor.angle as f32,
                     source,
-                    Some((polyline.clone(), distance as f32)),
+                    (
+                        Some((polyline.clone(), distance as f32)),
+                        repeat_key.as_ref(),
+                    ),
                 );
             }
         }
@@ -415,7 +441,11 @@ impl FeatureProcessor for TextTessellator {
             match (line_placement(&self.paint), lines) {
                 // Lines that continue one another are merged once all of them are known.
                 (Some(LinePlacement::Line), Some(lines)) => {
-                    let text = self.paint.label(&self.properties, self.zoom);
+                    let text = self.paint.label_among(
+                        &self.properties,
+                        self.zoom,
+                        Some(&self.atlas.icons),
+                    );
                     for line in lines.into_iter().filter(|line| line.len() > 1) {
                         self.pending_lines.push(line_merge::PendingLine {
                             text: text.clone(),
@@ -438,7 +468,7 @@ impl FeatureProcessor for TextTessellator {
                         .into_iter()
                         .filter(|anchor| tile.contains(&anchor.x()) && tile.contains(&anchor.y()))
                     {
-                        self.collect(anchor, 0.0, source, None);
+                        self.collect(anchor, 0.0, source, (None, None));
                     }
                 }
             }

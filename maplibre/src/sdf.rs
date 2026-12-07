@@ -12,7 +12,6 @@ use crate::{
     plugin::Plugin,
     render::{
         eventually::Eventually,
-        graph::RenderGraph,
         shaders::{SDFShaderFeatureMetadata, ShaderLayerMetadata, ShaderSymbolVertex},
         RenderStageLabel,
     },
@@ -31,9 +30,11 @@ pub mod collision_system;
 pub(crate) mod covering;
 pub(crate) mod depth;
 mod line_glyphs;
+pub mod obstacles;
 mod paint;
 mod placement;
 pub(crate) mod populate_world_system;
+pub mod provided;
 mod queue_system;
 mod render_commands;
 mod resource_system;
@@ -42,6 +43,8 @@ pub(crate) mod translation;
 mod upload_system;
 pub mod visibility;
 
+#[cfg(feature = "headless")]
+pub(crate) use depth::SymbolDepth;
 pub(crate) mod glyphs;
 pub mod tessellation;
 
@@ -53,7 +56,7 @@ struct SymbolPipeline {
 
 /// GPU symbol geometry and paint, with collision opacity and sampled ground height per vertex.
 pub type SymbolBufferPool = BufferPool<
-    wgpu::Queue,
+    crate::render::upload_queue::UploadQueue,
     wgpu::Buffer,
     ShaderSymbolVertex,
     IndexDataType,
@@ -77,8 +80,8 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for SdfPlugin<T> {
         schedule: &mut Schedule,
         kernel: Rc<Kernel<E>>,
         world: &mut World,
-        _graph: &mut RenderGraph,
-    ) {
+        _renderer: &mut crate::render::Renderer,
+    ) -> Result<(), crate::plugin::PluginError> {
         let resources = &mut world.resources;
 
         resources.insert(Eventually::<SymbolPipeline>::Uninitialized);
@@ -87,20 +90,22 @@ impl<E: Environment, T: VectorTransferables> Plugin<E> for SdfPlugin<T> {
         resources.insert(Eventually::<depth::SymbolDepth>::Uninitialized);
 
         schedule.add_system_to_stage(
-            RenderStageLabel::Extract,
+            RenderStageLabel::Request,
             SystemContainer::new(populate_world_system::PopulateWorldSystem::<E, T>::new(
                 &kernel,
             )),
-        );
+        )?;
 
-        schedule.add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, upload_system::upload_system);
-        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system::queue_system);
+        schedule
+            .add_system_to_stage(RenderStageLabel::Prepare, resource_system::resource_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, upload_system::upload_system)?;
+        schedule.add_system_to_stage(RenderStageLabel::Queue, queue_system::queue_system)?;
 
         schedule.add_system_to_stage(
             RenderStageLabel::PhaseSort,
             SystemContainer::new(collision_system::CollisionSystem::new()),
-        );
+        )?;
+        Ok(())
     }
 }
 
@@ -126,6 +131,9 @@ pub struct LineLabel {
     pub anchor_distance: f32,
     /// Distance of each glyph's centre from the anchor along the text, in layout pixels.
     pub glyph_offsets: Vec<f32>,
+    /// Size of each glyph that is an image, in layout pixels at the 24-pixel em; zero for a
+    /// text glyph, which collides by the text size.
+    pub image_sizes: Vec<[f32; 2]>,
     /// Position in the index buffer where the first glyph's triangles begin; each takes six.
     pub first_glyph_index: usize,
 }
@@ -160,6 +168,9 @@ pub struct Feature {
     /// Whether the label is the other way of writing the one before it, which shows only when
     /// that one finds no place.
     pub fallback: bool,
+    /// What makes the label one of the repeats its layer places along lines: its text and the
+    /// images it shows. `None` for a label placed once.
+    pub repeat_key: Option<std::sync::Arc<str>>,
 }
 
 /// Coordinates measured on the canonical tile grid.
