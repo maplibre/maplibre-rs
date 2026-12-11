@@ -42,7 +42,7 @@ Articles:
 * [A practical guide to WebAssembly memory](https://radu-matei.com/blog/practical-guide-to-wasm-memory/)
 
 Examples:
-* [WASM in a WebWorker](https://rustwasm.github.io/wasm-bindgen/examples/wasm-in-web-worker.html)
+* [WASM in a WebWorker](https://wasm-bindgen.github.io/wasm-bindgen/examples/wasm-in-web-worker.html)
 * [Building for Shared Memory](https://github.com/rustwasm/wasm-bindgen/blob/main/examples/raytrace-parallel/build.sh)
 * [Parallel Raytracing](https://rustwasm.github.io/docs/wasm-bindgen/examples/raytrace.html)
 
