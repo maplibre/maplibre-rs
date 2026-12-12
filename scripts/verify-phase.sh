@@ -66,16 +66,19 @@ def build_default_gates(root: Path, base_ref: str, include_actions: bool):
         },
         {
             "name": "evidence-gate",
-            "cmd": f'cargo evidence gate --format=jsonl --base "{base_ref}"',
+            "cmd": (
+                f'if command -v cargo-evidence >/dev/null 2>&1 && cargo evidence gate --help >/dev/null 2>&1; '
+                f'then cargo evidence gate --format=jsonl --base "{base_ref}"; '
+                f'else "{sys.executable}" scripts/check-evidence-gate.py --format=jsonl --base "{base_ref}"; fi'
+            ),
             "cwd": str(root),
             "env": {},
         },
         {
             "name": "release-version",
-            "cmd": "python3 scripts/check-release-version.py",
+            "cmd": f'"{sys.executable}" scripts/check-release-version.py',
             "cwd": str(root),
             "env": {},
-        },
         },
         {
             "name": "web-lib",

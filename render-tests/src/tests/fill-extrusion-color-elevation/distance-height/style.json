@@ -1,0 +1,97 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "An extrusion whose height reads the tile, 40 m within 1 km of a point by it, whose color is blue from 30 m up: blue from 30 m to its top."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00015,
+                    -0.00015
+                  ],
+                  [
+                    -0.00015,
+                    0.00015
+                  ],
+                  [
+                    0.00015,
+                    0.00015
+                  ],
+                  [
+                    0.00015,
+                    -0.00015
+                  ],
+                  [
+                    -0.00015,
+                    -0.00015
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pitch": 60,
+  "zoom": 17,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": [
+          "case",
+          [
+            "<",
+            [
+              "distance",
+              {
+                "type": "Point",
+                "coordinates": [
+                  0,
+                  0
+                ]
+              }
+            ],
+            1000
+          ],
+          40,
+          10
+        ],
+        "fill-extrusion-color": [
+          "step",
+          [
+            "elevation"
+          ],
+          "#a0a0a0",
+          30,
+          "#3060c0"
+        ]
+      }
+    }
+  ]
+}

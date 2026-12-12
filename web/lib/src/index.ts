@@ -16,12 +16,15 @@ import {
     type WasmModuleSource,
 } from "./offscreen-client";
 import {normalizeStyleInput} from "./style-input.mjs";
+import {releaseTrackedWebGpuResources} from "./webgpu-compat.mjs";
 // @ts-ignore esbuild plugin is handling this
 import MultithreadedPoolWorker from './multithreaded/multithreaded-pool.worker.js';
 // @ts-ignore esbuild plugin is handling this
 import PoolWorker from './singlethreaded/pool.worker.js';
 // @ts-ignore esbuild plugin is handling this
 import RenderWorker from './singlethreaded/render.worker.js';
+
+let activeMainThreadMaps = 0;
 
 export type StyleInput =
     | string
@@ -292,11 +295,59 @@ export const startMapLibre = async (
         return (maplibre as any).run_maplibre(workerFactory, resolvedStyleJson);
     };
 
+    const releaseMainThreadGpu = (releaseGlobalWebGpu: boolean) => {
+        if (!WEBGL) {
+            if (releaseGlobalWebGpu) {
+                releaseTrackedWebGpuResources(globalThis);
+            }
+        } else if (canvas) {
+            try {
+                const gl = (canvas.getContext("webgl2") ?? canvas.getContext("webgl")) as WebGLRenderingContext | null;
+                gl?.getExtension("WEBGL_lose_context")?.loseContext();
+            } catch {
+                // Ignore WebGL context-loss errors during teardown.
+            }
+        }
+    };
+
+    const wrapControllerTeardown = (controller: any, extraCleanup?: () => void) => {
+        activeMainThreadMaps++;
+        let tornDown = false;
+        const finishTeardown = () => {
+            if (tornDown) return;
+            tornDown = true;
+            activeMainThreadMaps = Math.max(0, activeMainThreadMaps - 1);
+            extraCleanup?.();
+            releaseMainThreadGpu(activeMainThreadMaps === 0);
+        };
+        const origDestroy = controller.destroy?.bind(controller);
+        if (origDestroy) {
+            controller.destroy = () => {
+                try {
+                    return origDestroy();
+                } finally {
+                    finishTeardown();
+                }
+            };
+        }
+        const origRemove = controller.remove?.bind(controller);
+        if (origRemove) {
+            controller.remove = () => {
+                try {
+                    return origRemove();
+                } finally {
+                    finishTeardown();
+                }
+            };
+        }
+    };
+
     if (MULTITHREADED) {
         if (imageProviderModules.length > 0) {
             console.warn("JavaScript image providers need a single-threaded build; register Rust providers through image_providers() instead.")
         }
         const controller = await invokeRun(() => prewarmedMtWorkers.pop() ?? createMtWorker());
+        wrapControllerTeardown(controller);
         return new MapLibreMap(controller, canvas)
     } else {
         const spawnedWorkers: Worker[] = [];
@@ -323,26 +374,7 @@ export const startMapLibre = async (
                 worker.terminate();
             }
         };
-        const origDestroy = controller.destroy?.bind(controller);
-        if (origDestroy) {
-            controller.destroy = () => {
-                try {
-                    return origDestroy();
-                } finally {
-                    terminateWorkers();
-                }
-            };
-        }
-        const origRemove = controller.remove?.bind(controller);
-        if (origRemove) {
-            controller.remove = () => {
-                try {
-                    return origRemove();
-                } finally {
-                    terminateWorkers();
-                }
-            };
-        }
+        wrapControllerTeardown(controller, terminateWorkers);
         return new MapLibreMap(controller, canvas)
     }
 }

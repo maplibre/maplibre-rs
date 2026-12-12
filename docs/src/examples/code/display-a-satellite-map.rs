@@ -6,22 +6,26 @@ use maplibre::{
     style::{
         layer::{LayerPaint, RasterPaint, StyleLayer},
         source::{Source, VectorSource},
-        Style,
+        Style, StyleDocument,
     },
 };
 use maplibre_winit::{run_headed_map, HeadedMapOptions, WinitMapWindowConfig};
 
 pub fn style() -> Style {
-    Style {
+    Style::from_document(StyleDocument {
         version: 8,
         sources: [(
             "satellite".to_string(),
             Source::Raster(VectorSource {
                 tiles: Some(vec![
-                    "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg"
+                    "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg"
                         .to_string(),
                 ]),
                 tile_size: Some(256),
+                attribution: Some(
+                    "Sentinel-2 cloudless by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2024 & 2025)"
+                        .to_string(),
+                ),
                 ..Default::default()
             }),
         )]
@@ -41,7 +45,7 @@ pub fn style() -> Style {
         center: Some([137.9150899566626, 36.25956997955441]),
         zoom: Some(9.0),
         ..Default::default()
-    }
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

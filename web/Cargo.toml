@@ -34,7 +34,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 tracing.workspace = true
 async-trait.workspace = true
-maplibre = { path = "../maplibre", default-features = false, features = ["raster", "geojson"] }
+maplibre = { path = "../maplibre", default-features = false, features = ["raster", "geojson", "mlt"] }
 maplibre-winit = { path = "../maplibre-winit", version = "0.1.0", optional = true }
 
 getrandom = { version = "0.4.3", features = ["wasm_js"] }

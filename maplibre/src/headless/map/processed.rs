@@ -12,18 +12,21 @@ use crate::{
     coords::WorldTileCoords,
     headless::map::{HeadlessContext, HeadlessMapOperationError},
     io::apc::Message,
+    mesh::{
+        transferables::{MeshLayerTessellated, MeshTransferables},
+        MeshLayerBucketComponent,
+    },
     projection::ProjectionType,
     sdf::{
         assets::{fallback_atlas, SymbolAtlas},
-        SymbolLayersDataComponent,
+        sync_arriving_symbol_bucket, SymbolLayersDataComponent,
     },
     style::{feature_state::FeatureStateArcMemo, layer::StyleLayer, Style},
     tcs::tiles::Tiles,
     vector::{
-        arrival_sync::{
-            sync_arriving_symbol_bucket, sync_arriving_tile_index, sync_arriving_vector_bucket,
-        },
-        feature_paint::{intern::TilePropertyInterner, TileFeaturePaintComponent},
+        arrival_sync::{sync_arriving_tile_index, sync_arriving_vector_bucket},
+        content::TilePropertyInterner,
+        feature_paint::TileFeaturePaintComponent,
         process_vector_tile_with_assets,
         transferables::{
             LayerIndexed, LayerTessellated, SymbolLayerTessellated, TileTessellated as _,
@@ -37,6 +40,8 @@ use crate::{
 pub type VectorLayer = <DefaultVectorTransferables as VectorTransferables>::LayerTessellated;
 /// A tessellated symbol layer as the headless worker produces it.
 pub type SymbolLayer = <DefaultVectorTransferables as VectorTransferables>::SymbolLayerTessellated;
+/// A tessellated 3D landmark mesh layer as the headless worker produces it.
+pub type MeshLayer = <DefaultVectorTransferables as MeshTransferables>::MeshLayerTessellated;
 /// The query index of a source's tile as the headless worker produces it.
 pub type IndexedLayer = <DefaultVectorTransferables as VectorTransferables>::LayerIndexed;
 type TileCompleted = <DefaultVectorTransferables as VectorTransferables>::TileTessellated;
@@ -48,6 +53,8 @@ pub struct ProcessedLayers {
     pub vector: Vec<Box<VectorLayer>>,
     /// Text buckets of symbol layers.
     pub symbols: Vec<Box<SymbolLayer>>,
+    /// 3D landmark triangle mesh buckets.
+    pub meshes: Vec<Box<MeshLayer>>,
     /// Feature geometry each source tile indexes for queries.
     pub indexes: Vec<Box<IndexedLayer>>,
     /// Coordinates that completed tessellation (including empty tiles).
@@ -59,13 +66,14 @@ impl ProcessedLayers {
     pub fn append(&mut self, other: &mut Self) {
         self.vector.append(&mut other.vector);
         self.symbols.append(&mut other.symbols);
+        self.meshes.append(&mut other.meshes);
         self.indexes.append(&mut other.indexes);
         self.completed_tiles.append(&mut other.completed_tiles);
     }
 
     /// Whether processing produced no layer of any kind.
     pub fn is_empty(&self) -> bool {
-        self.vector.is_empty() && self.symbols.is_empty()
+        self.vector.is_empty() && self.symbols.is_empty() && self.meshes.is_empty()
     }
 
     fn insert_vector_layers(
@@ -193,7 +201,40 @@ impl ProcessedLayers {
         Ok(())
     }
 
-    pub(super) fn insert_into_tiles(
+    fn insert_mesh_layers(
+        meshes: impl IntoIterator<Item = Box<MeshLayer>>,
+        tiles: &mut Tiles,
+    ) -> Result<(), HeadlessMapOperationError> {
+        let mut meshes_by_tile: BTreeMap<WorldTileCoords, Vec<_>> = BTreeMap::new();
+        for layer in meshes {
+            let bucket = (*layer).to_bucket();
+            meshes_by_tile
+                .entry(bucket.coords)
+                .or_default()
+                .push(bucket);
+        }
+        for (coords, buckets) in meshes_by_tile {
+            if let Some(existing) = tiles.query_mut::<&mut MeshLayerBucketComponent>(coords) {
+                for bucket in buckets {
+                    existing.ingest_bucket(bucket);
+                }
+            } else {
+                let mut tile = tiles
+                    .spawn_mut(coords)
+                    .ok_or(HeadlessMapOperationError::InvalidTile { coords })?;
+                tile.insert(MeshLayerBucketComponent {
+                    layers: buckets,
+                    pending_replacements: Vec::new(),
+                    uploaded_stamp: None,
+                    dem_epoch: 0,
+                    evicted_after_release: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::headless::map) fn insert_into_tiles(
         self,
         style: &Style,
         tiles: &mut Tiles,
@@ -206,11 +247,12 @@ impl ProcessedLayers {
             let mut tile_index = (*index).to_tile_index();
             sync_arriving_tile_index(style, source.as_deref(), &mut tile_index, &mut memo);
             interner.intern_tile_index(tiles, coords, &mut tile_index);
-            tiles.geometry_index.index_tile(&coords, source, tile_index);
+            tiles.as_mut().index_tile(&coords, source, tile_index);
         }
 
         let overscaled_by_tile =
             Self::insert_vector_layers(self.vector, style, tiles, &mut memo, &mut interner)?;
+        Self::insert_mesh_layers(self.meshes, tiles)?;
         Self::insert_symbol_and_completed(
             self.symbols,
             self.completed_tiles,
@@ -233,6 +275,10 @@ impl ProcessedLayers {
                 layers
                     .symbols
                     .push(message.into_transferable::<SymbolLayer>()?);
+            } else if message.has_tag(MeshLayer::message_tag()) {
+                layers
+                    .meshes
+                    .push(message.into_transferable::<MeshLayer>()?);
             } else if message.has_tag(IndexedLayer::message_tag()) {
                 layers
                     .indexes

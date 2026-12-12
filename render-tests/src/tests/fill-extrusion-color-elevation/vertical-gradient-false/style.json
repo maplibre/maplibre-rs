@@ -1,0 +1,159 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "As multi-stop, without the vertical gradient: the walls take their colors at their heights, lit evenly from top to bottom."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "height": 6
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0003,
+                    -0.00047
+                  ],
+                  [
+                    -0.0003,
+                    -0.00017
+                  ],
+                  [
+                    0,
+                    -0.00017
+                  ],
+                  [
+                    0,
+                    -0.00047
+                  ],
+                  [
+                    -0.0003,
+                    -0.00047
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "height": 25
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00015,
+                    -0.00015
+                  ],
+                  [
+                    -0.00015,
+                    0.00015
+                  ],
+                  [
+                    0.00015,
+                    0.00015
+                  ],
+                  [
+                    0.00015,
+                    -0.00015
+                  ],
+                  [
+                    -0.00015,
+                    -0.00015
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "height": 50
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0,
+                    0.00017
+                  ],
+                  [
+                    0,
+                    0.00047
+                  ],
+                  [
+                    0.0003,
+                    0.00047
+                  ],
+                  [
+                    0.0003,
+                    0.00017
+                  ],
+                  [
+                    0,
+                    0.00017
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pitch": 60,
+  "zoom": 17,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": [
+          "get",
+          "height"
+        ],
+        "fill-extrusion-color": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "elevation"
+          ],
+          0,
+          "#5a5a5a",
+          10,
+          "#a0a0a0",
+          30,
+          "#a0a0a0",
+          31,
+          "#3060c0"
+        ],
+        "fill-extrusion-vertical-gradient": false
+      }
+    }
+  ]
+}

@@ -166,7 +166,6 @@ xcodebuild-archive-fat EXISTING_ARCH EXISTING_PLATFORM ARCH: (xcodebuild-archive
     cp -R $inner/Modules/{{ BINARY_NAME }}.swiftmodule/* \
           "$fat_inner/Modules/{{ BINARY_NAME }}.swiftmodule/"
 
-
 xcodebuild-clean:
     rm -rf {{ BUILD_DIR }}/*.xcarchive
     rm -rf {{ XC_FRAMEWORK_DIRECTORY }}/*.xcframework

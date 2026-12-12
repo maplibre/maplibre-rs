@@ -1,10 +1,16 @@
 {
   "expression": [
     "number-format",
-    ["number", ["get", "amount"]],
+    123456.789,
     {
-      "currency": ["string", ["get", "currency"]],
-      "locale": "en-US"
+      "locale": [
+        "get",
+        "locale"
+      ],
+      "currency": [
+        "get",
+        "currency"
+      ]
     }
   ],
   "inputs": [
@@ -12,8 +18,8 @@
       {},
       {
         "properties": {
-          "amount": 1234.5,
-          "currency": "USD"
+          "locale": "en-US",
+          "currency": "JPY"
         }
       }
     ],
@@ -21,17 +27,8 @@
       {},
       {
         "properties": {
-          "amount": -3,
+          "locale": "en-US",
           "currency": "EUR"
-        }
-      }
-    ],
-    [
-      {},
-      {
-        "properties": {
-          "amount": 99.995,
-          "currency": "GBP"
         }
       }
     ]
@@ -43,6 +40,9 @@
       "isZoomConstant": true,
       "type": "string"
     },
-    "outputs": ["$1,234.50", "-€3.00", "£100.00"]
+    "outputs": [
+      "¥123,457",
+      "€123,456.79"
+    ]
   }
 }

@@ -12,8 +12,11 @@ use maplibre::{
 };
 
 use super::{
-    atlas_from_wire_bytes, check_atlas_cache, insert_atlas_cache, parse_symbol_header,
-    ATLAS_WIRE_MAGIC, ATLAS_WIRE_REF, SYMBOL_HEADER_BYTES,
+    atlas_wire::{
+        atlas_from_wire_bytes, atlas_wire_bpp, check_atlas_cache, insert_atlas_cache,
+        parse_atlas_wire_header24, ATLAS_WIRE_MAGIC,
+    },
+    parse_symbol_header, SYMBOL_HEADER_BYTES,
 };
 
 fn copy_js_slice(buffer: &ArrayBuffer, cur: &mut u32, dst: &mut [u8]) {
@@ -38,22 +41,15 @@ fn decode_atlas_from_js(
         Uint8Array::new_with_byte_offset_and_length(buffer, base, 24).copy_to(&mut hdr);
         let first_word = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         if first_word == ATLAS_WIRE_MAGIC {
-            let kind = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-            let width = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-            let height = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-            let ptr_id = u64::from_le_bytes([
-                hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-            ]);
+            let (kind, width, height, ptr_id) = parse_atlas_wire_header24(&hdr)?;
             let key = (coords, width, height, ptr_id);
             if let Some(hit) = check_atlas_cache(&key) {
                 return Some(hit);
             }
-            if kind == ATLAS_WIRE_REF {
-                return None;
-            }
+            let (bpp, alpha_only) = atlas_wire_bpp(kind)?;
             let expected_len = (width as usize)
                 .saturating_mul(height as usize)
-                .saturating_mul(4);
+                .saturating_mul(bpp);
             if atlas_len.saturating_sub(24) != expected_len {
                 return None;
             }
@@ -62,7 +58,7 @@ fn decode_atlas_from_js(
                 Uint8Array::new_with_byte_offset_and_length(buffer, base + 24, expected_len as u32)
                     .copy_to(&mut pixels);
             }
-            return Some(insert_atlas_cache(key, [width, height], pixels));
+            return Some(insert_atlas_cache(key, [width, height], pixels, alpha_only));
         }
     }
     let bytes =

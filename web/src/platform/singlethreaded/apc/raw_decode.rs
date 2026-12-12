@@ -55,6 +55,7 @@ fn try_decode_from_bytes(
         WebMessageTag::SymbolLayerTessellated => {
             FlatBufferTransferable::from_bytes_symbol_layer(slice)
         }
+        WebMessageTag::MeshLayerTessellated => FlatBufferTransferable::from_bytes_mesh_layer(slice),
         WebMessageTag::LayerIndexed => FlatBufferTransferable::from_bytes_layer_indexed(slice),
         WebMessageTag::LayerRaster => FlatBufferTransferable::from_bytes_layer_raster(slice),
         WebMessageTag::LayerRasterMissing => {
@@ -101,6 +102,7 @@ fn try_decode_direct_js(
         effective_tag,
         WebMessageTag::LayerTessellated
             | WebMessageTag::SymbolLayerTessellated
+            | WebMessageTag::MeshLayerTessellated
             | WebMessageTag::LayerIndexed
     ) && (len as usize) <= MAX_ITEM_SCRATCH_BYTES
         && len > 0
@@ -128,6 +130,9 @@ fn try_decode_direct_js(
         }
         WebMessageTag::SymbolLayerTessellated => {
             FlatBufferTransferable::from_js_symbol_layer(buffer, offset, len)
+        }
+        WebMessageTag::MeshLayerTessellated => {
+            FlatBufferTransferable::from_js_mesh_layer(buffer, offset, len)
         }
         WebMessageTag::LayerIndexed => {
             FlatBufferTransferable::from_js_layer_indexed(buffer, offset, len)
@@ -233,6 +238,7 @@ fn decode_owned_slice_item(
             | WebMessageTag::LayerMissing
             | WebMessageTag::LayerTessellated
             | WebMessageTag::SymbolLayerTessellated
+            | WebMessageTag::MeshLayerTessellated
             | WebMessageTag::LayerIndexed
             | WebMessageTag::LayerRaster
             | WebMessageTag::LayerRasterMissing

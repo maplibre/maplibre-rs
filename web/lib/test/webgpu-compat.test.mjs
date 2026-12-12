@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {ensureWebGpuCompatibility, getLiveGpuBufferBytes} from '../src/webgpu-compat.mjs';
+import {
+    ensureWebGpuCompatibility,
+    getLiveGpuBufferBytes,
+    releaseTrackedWebGpuResources,
+} from '../src/webgpu-compat.mjs';
 
 test('populates missing Safari GPUAdapterInfo subgroup and fallback fields', () => {
     class MockSafariAdapterInfo {
@@ -296,4 +300,72 @@ test('normalizes GPUAdapter.info, requestAdapterInfo, and isFallbackAdapter even
     assert.equal(minAdapter.isFallbackAdapter, false);
     assert.equal(minAdapter.info.vendor, '');
     assert.equal(minAdapter.info.subgroupMinSize, 0);
+});
+
+test('releaseTrackedWebGpuResources explicitly destroys leaked buffers and devices across mount cycles', async () => {
+    class MockDevice {
+        constructor() {
+            this.destroyCalls = 0;
+        }
+        createBuffer(desc) {
+            return {
+                size: desc.size,
+                destroyCalls: 0,
+                destroy() {
+                    this.destroyCalls++;
+                },
+            };
+        }
+        destroy() {
+            this.destroyCalls++;
+        }
+    }
+    class MockAdapter {
+        async requestDevice() {
+            return new MockDevice();
+        }
+    }
+
+    const scope = {GPUAdapter: MockAdapter, GPUDevice: MockDevice};
+    ensureWebGpuCompatibility(scope, {sharedMemory: false, traceGpuCalls: false});
+
+    // Cycle 1: one buffer manually destroyed, one leaked, device not yet destroyed.
+    const adapter = new MockAdapter();
+    const dev1 = await adapter.requestDevice();
+    const b1 = dev1.createBuffer({size: 4096});
+    const b2 = dev1.createBuffer({size: 8192});
+    b1.destroy();
+    assert.equal(getLiveGpuBufferBytes(scope), 8192);
+
+    const summary1 = releaseTrackedWebGpuResources(scope);
+    assert.deepEqual(summary1, {
+        destroyedDevices: 1,
+        destroyedBuffers: 1,
+        releasedBytes: 8192,
+    });
+    assert.equal(b1.destroyCalls, 1);
+    assert.equal(b2.destroyCalls, 1);
+    assert.equal(dev1.destroyCalls, 1);
+    assert.equal(getLiveGpuBufferBytes(scope), 0);
+
+    // Idempotent second call does nothing.
+    assert.deepEqual(releaseTrackedWebGpuResources(scope), {
+        destroyedDevices: 0,
+        destroyedBuffers: 0,
+        releasedBytes: 0,
+    });
+
+    // Cycle 2: second mount/unmount tracks fresh resources cleanly.
+    const dev2 = await adapter.requestDevice();
+    const b3 = dev2.createBuffer({size: 16384});
+    assert.equal(getLiveGpuBufferBytes(scope), 16384);
+    const summary2 = releaseTrackedWebGpuResources(scope);
+    assert.deepEqual(summary2, {
+        destroyedDevices: 1,
+        destroyedBuffers: 1,
+        releasedBytes: 16384,
+    });
+    assert.equal(b3.destroyCalls, 1);
+    assert.equal(dev2.destroyCalls, 1);
+    assert.equal(getLiveGpuBufferBytes(scope), 0);
 });

@@ -5,7 +5,7 @@ on:
 
 jobs:
   library-apple:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     strategy:
       matrix:
         name:
@@ -77,7 +77,7 @@ jobs:
 
   library-apple-test-xcode-project:
     name: Test XCode project
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
@@ -92,7 +92,7 @@ jobs:
 
   library-apple-bundle:
     name: Bundle
-    runs-on: macos-15-intel
+    runs-on: macos-15
     needs:
       - library-apple
     steps:

@@ -5,6 +5,7 @@
 // omit [AllowShared] and throw TypeError unless views are copied into unshared buffers.
 
 const COMPAT_APPLIED = Symbol.for("maplibre.webgpuCompatApplied");
+const CLEANUP_FN = Symbol.for("maplibre.webgpuCleanup");
 
 const isSharedBuffer = (buf, sabCtor) =>
     Boolean(sabCtor && buf instanceof sabCtor) ||
@@ -117,6 +118,8 @@ export const ensureWebGpuCompatibility = (
 
     normalizeProtoDefaults(scope?.GPUAdapterInfo?.prototype, ADAPTER_INFO_DEFAULTS);
 
+    const activeDevices = new Set();
+    const deviceBuffers = typeof WeakMap === "function" ? new WeakMap() : null;
     const adapterProto = scope?.GPUAdapter?.prototype;
     if (adapterProto) {
         normalizeProtoDefaults(adapterProto, {isFallbackAdapter: false});
@@ -145,6 +148,16 @@ export const ensureWebGpuCompatibility = (
             const origRequestAdapterInfo = adapterProto.requestAdapterInfo;
             adapterProto.requestAdapterInfo = async function (...args) {
                 return normalizeAdapterInfo(await origRequestAdapterInfo.apply(this, args));
+            };
+        }
+        if (typeof adapterProto.requestDevice === "function") {
+            const origRequestDevice = adapterProto.requestDevice;
+            adapterProto.requestDevice = async function (...args) {
+                const device = await origRequestDevice.apply(this, args);
+                if (device && typeof device === "object") {
+                    activeDevices.add(device);
+                }
+                return device;
             };
         }
     }
@@ -394,30 +407,47 @@ export const ensureWebGpuCompatibility = (
         devProto.createBuffer = function (descriptor) {
             const bytes = Math.max(0, Number(descriptor?.size ?? 0));
             const buf = origCreateBuffer.call(this, descriptor);
-            if (buf && bytes > 0) {
-                liveGpuBufferBytes += bytes;
-                let released = false;
-                const release = () => {
-                    if (!released) {
-                        released = true;
-                        liveGpuBufferBytes = Math.max(0, liveGpuBufferBytes - bytes);
+            if (this && typeof this === "object") {
+                activeDevices.add(this);
+            }
+            if (buf) {
+                let release = null;
+                if (bytes > 0) {
+                    liveGpuBufferBytes += bytes;
+                    let released = false;
+                    release = () => {
+                        if (!released) {
+                            released = true;
+                            liveGpuBufferBytes = Math.max(0, liveGpuBufferBytes - bytes);
+                        }
+                    };
+                    if (deviceReleasers && this && typeof this === "object") {
+                        let set = deviceReleasers.get(this);
+                        if (!set) {
+                            set = new Set();
+                            deviceReleasers.set(this, set);
+                        }
+                        set.add(release);
                     }
-                };
-                if (deviceReleasers && this && typeof this === "object") {
-                    let set = deviceReleasers.get(this);
-                    if (!set) {
-                        set = new Set();
-                        deviceReleasers.set(this, set);
+                }
+                if (deviceBuffers && this && typeof this === "object") {
+                    let bufSet = deviceBuffers.get(this);
+                    if (!bufSet) {
+                        bufSet = new Set();
+                        deviceBuffers.set(this, bufSet);
                     }
-                    set.add(release);
+                    bufSet.add(buf);
                 }
                 if (typeof buf.destroy === "function") {
                     const origDestroy = buf.destroy;
                     const dev = this;
                     buf.destroy = function () {
-                        release();
-                        if (deviceReleasers && dev && typeof dev === "object") {
-                            deviceReleasers.get(dev)?.delete(release);
+                        release?.();
+                        if (dev && typeof dev === "object") {
+                            if (deviceReleasers && release) {
+                                deviceReleasers.get(dev)?.delete(release);
+                            }
+                            deviceBuffers?.get(dev)?.delete(buf);
                         }
                         return origDestroy.call(this);
                     };
@@ -425,20 +455,80 @@ export const ensureWebGpuCompatibility = (
             }
             return buf;
         };
-        if (deviceReleasers && typeof devProto.destroy === "function") {
+        if (typeof devProto.destroy === "function") {
             const origDevDestroy = devProto.destroy;
             devProto.destroy = function () {
-                const set = deviceReleasers.get(this);
+                const set = deviceReleasers?.get(this);
                 if (set) {
                     for (const release of set) {
                         release();
                     }
                     set.clear();
                 }
+                deviceBuffers?.get(this)?.clear();
+                activeDevices.delete(this);
                 return origDevDestroy.call(this);
             };
         }
     }
+
+    const cleanupTrackedResources = () => {
+        const releasedBytes = liveGpuBufferBytes;
+        let destroyedBuffers = 0;
+        let destroyedDevices = 0;
+        const devices = Array.from(activeDevices);
+        activeDevices.clear();
+        for (const dev of devices) {
+            const buffers = deviceBuffers?.get(dev);
+            if (buffers) {
+                for (const buf of Array.from(buffers)) {
+                    try {
+                        if (typeof buf.destroy === "function") {
+                            buf.destroy();
+                            destroyedBuffers++;
+                        }
+                    } catch {
+                        // Ignore already-destroyed or lost GPU buffer handles.
+                    }
+                }
+                buffers.clear();
+            }
+            const releasers = deviceReleasers?.get(dev);
+            if (releasers) {
+                for (const release of releasers) {
+                    release();
+                }
+                releasers.clear();
+            }
+            try {
+                if (typeof dev.destroy === "function") {
+                    dev.destroy();
+                    destroyedDevices++;
+                }
+            } catch {
+                // Ignore already-destroyed or lost GPU device handles.
+            }
+        }
+        liveGpuBufferBytes = 0;
+        byteScratch = new Uint8Array(0);
+        smallScratchWrites = 0;
+        return {destroyedDevices, destroyedBuffers, releasedBytes};
+    };
+    try {
+        Object.defineProperty(scope, CLEANUP_FN, {
+            value: cleanupTrackedResources,
+            configurable: true,
+        });
+    } catch {
+        // Ignore non-extensible global objects.
+    }
+};
+
+export const releaseTrackedWebGpuResources = (scope = globalThis) => {
+    const cleanup = scope?.[CLEANUP_FN];
+    return typeof cleanup === "function"
+        ? cleanup()
+        : {destroyedDevices: 0, destroyedBuffers: 0, releasedBytes: 0};
 };
 
 export const getLiveGpuBufferBytes = (scope = globalThis) =>

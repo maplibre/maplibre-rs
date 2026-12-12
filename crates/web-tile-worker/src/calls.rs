@@ -76,4 +76,9 @@ impl TileWorkerCalls {
     pub fn finish_failed(&self, attempt: u64) {
         self.inner.finish_failed(attempt);
     }
+
+    /// Number of active async tile calls (including batched `spawn_local` calls).
+    pub fn active_call_count(&self) -> u32 {
+        self.inner.active_call_count()
+    }
 }

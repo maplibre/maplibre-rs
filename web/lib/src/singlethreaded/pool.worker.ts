@@ -1,6 +1,7 @@
 import * as maplibre from "../wasm/maplibre_tile_worker"
 import {initializeWorkerWasm} from "../wasm-worker-instance.mjs";
 import {decodeBatchAttempt, partitionBatchWords, registerBatchCalls} from "./st-call-batch.mjs";
+import {installPreloadFetchInterceptor} from "../style-preload.mjs";
 
 type BatchAttempts = ArrayLike<bigint> & Iterable<bigint>
 
@@ -17,14 +18,37 @@ type CallMessage =
         input?: undefined,
     }
 
-type MessageData = { type: 'wasm_init', module: WebAssembly.Module, port?: MessagePort }
+type MessageData = { type: 'wasm_init', module: WebAssembly.Module, port?: MessagePort, replayMessages?: MessageData[] }
     | { type: 'kernel_config', config: string }
+    | { type: 'quiesce', minIdleMs?: number }
     | CallMessage
     | { type: 'call_batch', words: Uint32Array }
     | { type: 'style', revision: bigint, style: string, prefetch?: boolean }
     | { type: 'cancel', attempt: bigint }
     | { type: 'cancel_batch', attempts: BatchAttempts }
     | { type: 'image_provider_modules', urls: string[] }
+    | { type: 'preload_begin', urls: string[] }
+    | { type: 'preload_asset', url: string, buffer: ArrayBuffer | null }
+    | { type: 'preload_sprite_rgba', url: string, width: number, height: number, rgba: ArrayBuffer, rawBuffer?: ArrayBuffer | null }
+
+const preloadInterceptor = installPreloadFetchInterceptor(self);
+let preloadedBootStyle = false;
+let wasmReady = false;
+let replaying = false;
+let activeCalls = 0;
+let lastActivityMs = performance.now();
+let boundReplyPort: MessagePort | null = null;
+let lastKernelConfig: string | null = null;
+let lastStyle: { revision: bigint, style: string } | null = null;
+const pendingWasmSeeds: Array<() => void> = [];
+
+const runOrQueueWasmSeed = (fn: () => void) => {
+    if (wasmReady) {
+        fn();
+    } else {
+        pendingWasmSeeds.push(fn);
+    }
+};
 
 let initialised: Promise<maplibre.InitOutput> = null
 
@@ -50,6 +74,7 @@ interface TileWorkerCalls {
     cancel(attempt: bigint): boolean
     cancel_batch(attempts: BatchAttempts): void
     finish_failed(attempt: bigint): void
+    active_call_count?(): number
 }
 
 // The calls this worker runs, made once the module has started.
@@ -79,6 +104,15 @@ const workerCalls = (): TileWorkerCalls => {
     }
     return calls
 }
+
+const postToHost = (msg: unknown, transfer?: Transferable[]) => {
+    const hostPost = self.postMessage as unknown as (message: unknown, transfer?: Transferable[]) => void;
+    if (transfer) {
+        hostPost(msg, transfer);
+    } else {
+        hostPost(msg);
+    }
+};
 
 const handleMessage = async (message: MessageEvent<MessageData>) => {
     // Calls and cancels are noted before any await: the port delivers them in order, but
@@ -111,6 +145,64 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
         }
     }
 
+    if (message.data.type === 'quiesce') {
+        const minIdleMs = Math.max(0, Number(message.data.minIdleMs ?? 0));
+        const idleMs = performance.now() - lastActivityMs;
+        const rustActive = calls?.active_call_count?.() ?? 0;
+        if (
+            !wasmReady
+            || replaying
+            || activeCalls > 0
+            || rustActive > 0
+            || waiting.size > 0
+            || !boundReplyPort
+            || idleMs < minIdleMs
+        ) {
+            postToHost({type: 'quiesce_aborted'});
+            return;
+        }
+        const port = boundReplyPort;
+        boundReplyPort = null;
+        port.onmessage = null;
+        (maplibre as any).bind_worker_reply_port?.(null);
+        postToHost(
+            {
+                type: 'port_released',
+                port,
+                kernelConfig: lastKernelConfig,
+                style: lastStyle,
+            },
+            [port],
+        );
+        return;
+    }
+
+    if (message.data.type === 'preload_begin') {
+        preloadedBootStyle = true;
+        preloadInterceptor.begin(message.data.urls);
+        return
+    }
+    if (message.data.type === 'preload_asset') {
+        const {url, buffer} = message.data;
+        preloadInterceptor.deliver(url, buffer);
+        if (buffer) {
+            const bytes = new Uint8Array(buffer);
+            runOrQueueWasmSeed(() => {
+                (maplibre as any).seed_preloaded_asset?.(url, bytes);
+            });
+        }
+        return
+    }
+    if (message.data.type === 'preload_sprite_rgba') {
+        const {url, width, height, rgba, rawBuffer} = message.data;
+        preloadInterceptor.deliver(url, rawBuffer ?? null);
+        const rgbaBytes = new Uint8Array(rgba);
+        runOrQueueWasmSeed(() => {
+            (maplibre as any).seed_preloaded_sprite_rgba?.(url, width, height, rgbaBytes);
+        });
+        return
+    }
+
     if (message.data.type === 'image_provider_modules') {
         providersRegistered = registerProviders(message.data.urls).catch(err => {
             globalThis.reportError?.(err);
@@ -127,10 +219,17 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
     if (type === 'wasm_init') {
         const data = message.data;
         const port = data.port;
+        const replayMessages = data.replayMessages;
+        boundReplyPort = port ?? null;
         let module = data.module;
-        initialised = initializeWorkerWasm(module, undefined).then(out => {
+        const initPromise = initializeWorkerWasm(module, undefined).then(out => {
             if (port) {
                 (maplibre as any).bind_worker_reply_port?.(port);
+            }
+            wasmReady = true;
+            lastActivityMs = performance.now();
+            for (const seed of pendingWasmSeeds.splice(0)) {
+                seed();
             }
             return out;
         }).catch(err => {
@@ -139,10 +238,28 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
             // Rethrow to keep promise rejected and prevent execution of further commands:
             throw err;
         });
-        if (port) {
+        initialised = initPromise;
+        if (port && !replayMessages?.length) {
             port.onmessage = handleMessage;
         }
         markStarted();
+        if (replayMessages?.length) {
+            replaying = true;
+            initPromise.then(async () => {
+                try {
+                    for (const replay of replayMessages) {
+                        await handleMessage({data: replay} as MessageEvent<MessageData>);
+                    }
+                    if (port && boundReplyPort === port) {
+                        port.onmessage = handleMessage;
+                    }
+                } finally {
+                    replaying = false;
+                }
+            }).catch(() => {
+                replaying = false;
+            });
+        }
     } else if (type === 'call') {
         await providersRegistered;
         const data = message.data;
@@ -151,6 +268,8 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
             workerCalls().finish_failed(data.attempt);
             return
         }
+        activeCalls++;
+        lastActivityMs = performance.now();
         // WARNING: Do not modify data passed from Rust!
         try {
             if (typeof data.input === 'string') {
@@ -170,6 +289,12 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
         } catch (err) {
             workerCalls().finish_failed(data.attempt);
             globalThis.reportError?.(err);
+        } finally {
+            activeCalls = Math.max(0, activeCalls - 1);
+            lastActivityMs = performance.now();
+            if (activeCalls === 0 && waiting.size === 0) {
+                postToHost({type: 'worker_idle'});
+            }
         }
     } else if (type === 'call_batch') {
         await providersRegistered;
@@ -184,6 +309,7 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
         if (!filtered) {
             return;
         }
+        lastActivityMs = performance.now();
         try {
             workerCalls().process_tile_batch(filtered);
         } catch (err) {
@@ -191,12 +317,20 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
                 workerCalls().finish_failed(decodeBatchAttempt(filtered, i));
             }
             globalThis.reportError?.(err);
+        } finally {
+            lastActivityMs = performance.now();
+            postToHost({type: 'worker_activity', inFlight: activeCalls});
         }
     } else if (type === 'style') {
         // Ordered behind `providersRegistered` like `call`, so queued startup calls see their
         // style revision before later style updates can evict it.
         await providersRegistered;
-        workerCalls().set_style(message.data.revision, message.data.style, message.data.prefetch ?? true)
+        lastStyle = {revision: message.data.revision, style: message.data.style};
+        lastActivityMs = performance.now();
+        const shouldPrefetch =
+            (message.data.prefetch ?? true)
+            && !(preloadedBootStyle && message.data.revision === 1n);
+        workerCalls().set_style(message.data.revision, message.data.style, shouldPrefetch)
     } else if (type === 'cancel') {
         calls?.cancel(message.data.attempt)
     } else if (type === 'cancel_batch') {
@@ -205,6 +339,7 @@ const handleMessage = async (message: MessageEvent<MessageData>) => {
         }
     } else if (type === 'kernel_config') {
         const data = message.data;
+        lastKernelConfig = data.config;
 
         const set_kernel_config: (config: string) => void = maplibre["set_kernel_config"];
 

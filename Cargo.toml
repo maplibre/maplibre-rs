@@ -21,7 +21,7 @@ members = [
 [workspace.package]
 description = "Maps for Desktop, Mobile and Web"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 keywords = ["graphics", "maps", "webgl", "tiles"]
 categories = ["graphics", "science::geo"]
@@ -73,14 +73,14 @@ log = { version = "0.4.20", features = ["release_max_level_warn"] }
 lyon = { version = "1.0.1", features = [] }
 unicode-normalization = { version = "0.1.24", default-features = false }
 # Keep this dependency compatible with the workspace MSRV.
-mlt-core = "=0.22.1"
+mlt-core = { version = "=0.26.0", default-features = false, features = ["decoding", "unstable-v2"] }
 naga = { version = "30.0.1", features = ["wgsl-in"] }
 proptest = "1.12.0"
 android_logger = "0.15.1"
 png = { version = "0.18.1" }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "gzip"] }  # Use rusttls on android because cross compiling is difficult
 rstar = "0.12.2"
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.188", features = ["derive", "rc"] }
 serde_json = "1.0.107"
 smallvec = "1.11.1"
@@ -100,11 +100,11 @@ web-sys = "0.3"  # Individual features are customized in each crate
 wgpu = { version = "30.0.1" }
 http-cache-reqwest = "0.16.0"
 rustc-hash = "2.1"
-harfrust = "0.14.0"
-skrifa = "0.48.0"
-read-fonts = "0.45.0"
+harfrust = "0.16.2"
+skrifa = "0.50.0"
+read-fonts = "0.47.0"
 ab_glyph_rasterizer = "0.1.10"
-brotli-decompressor = "5.0.3"
+brotli-decompressor = "6.4.0"
 fontdb = "0.24.0"
 
 [profile.release]

@@ -283,6 +283,7 @@ const wasmPack = () => {
             "-o", tmpPath,
             optLevel,
             "--converge",
+            "--strip-target-features",
             "--one-caller-inline-max-function-size=20",
             "--strip-debug",
             "--strip-producers",
@@ -290,6 +291,7 @@ const wasmPack = () => {
             "--enable-mutable-globals",
             "--enable-nontrapping-float-to-int",
             "--enable-sign-ext",
+            "--enable-simd",
             ...(multithreaded ? ["--enable-threads"] : ["--low-memory-unused", "--zero-filled-memory"]),
         ];
 
@@ -326,6 +328,7 @@ const wasmPack = () => {
             'test/mt-lazy-pool.test.mjs',
             'test/style-input.test.mjs',
             'test/st-call-batch.test.mjs',
+            'test/st-tile-pool.test.mjs',
         ]);
         if (postOptTests.status !== 0) {
             throw new Error('Post-wasm-opt initialization tests failed');

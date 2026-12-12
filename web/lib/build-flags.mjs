@@ -24,17 +24,18 @@ export function wasmTargetConfig({release, webgl = false, multithreaded = false,
         .map((flag) => `"${flag}",`)
         .join('\n        ');
     const flagBlock = flags ? `${flags}\n        ` : '';
+    const simd = release ? ',+simd128' : '';
     if (multithreaded) {
         return `target.wasm32-unknown-unknown.rustflags = [
         "--cfg=web_sys_unstable_apis",
-        ${flagBlock}"-C", "target-feature=+atomics,+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext",
+        ${flagBlock}"-C", "target-feature=+atomics,+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext${simd}",
         "-C", "link-args=--shared-memory --import-memory --max-memory=1073741824 -zstack-size=131072",
         "-C", "link-args=--export=__heap_base --export=__wasm_init_tls --export=__tls_size --export=__tls_align --export=__tls_base"
     ]`;
     }
     return `target.wasm32-unknown-unknown.rustflags = [
         "--cfg=web_sys_unstable_apis",
-        ${flagBlock}"-C", "target-feature=+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext",
+        ${flagBlock}"-C", "target-feature=+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext${simd}",
         "-C", "link-arg=-zstack-size=262144",
     ]`;
 }

@@ -6,7 +6,7 @@
 )]
 
 use jni::sys::jlong;
-use maplibre::map::handle::SyncHeadlessHandle;
+use maplibre::headless::SyncHeadlessHandle;
 use maplibre_ffi::{CameraState, FfiError, MapEngine, MapEngineConfig};
 
 use crate::options::AndroidSdkError;

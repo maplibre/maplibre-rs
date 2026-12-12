@@ -4,6 +4,7 @@
 
 ```mermaid
 flowchart LR
+    Host["Host (winit / Web / Headless / XR)"] --> Handle["MapHandle / Map"]
     Handle --> Schedule["Schedule (Ordered Stages)"]
     Schedule --> World["TCS World (Resources + Tiles)"]
     Schedule --> APC["AsyncProcedureCall (Workers)"]
@@ -63,8 +64,8 @@ Hosts (`maplibre_winit::default_plugins`, `web`, `HeadlessMap`) inspect the `Sty
 
 - **`RenderGraph`** orders render passes explicitly by slot dependencies:
   - **`DrapePassNode`** *(when 3D terrain is active)* renders drapeable fill, line, raster, hillshade, and color-relief layers into pooled per-tile offscreen textures (`DrapePhase`).
-  - **`MainPassNode`** renders sky and atmosphere, terrain meshes or stencil-masked 2D/globe tiles, 3D fill-extrusions, circles, heatmaps, and crisp screen-space SDF symbols/labels.
-  - **`DepthCopyNode` & `TranslucentPassNode`** copy resolved depth when needed and composite order-dependent translucent overlays and custom `PassHooks`.
+  - **`MainPassNode`** renders sky/atmosphere, terrain meshes or stencil-masked 2D/globe tiles, 3D fill-extrusions, circles, heatmaps, and crisp screen-space SDF symbols/labels.
+  - **`DepthCopyNode` & `TranslucentPassNode`** copy resolved depth when needed and composite order-dependent translucent layers and custom `PassHooks`.
 - **`BufferPool`** sub-allocates tile vertex, index, and feature-paint slices inside large backing `wgpu::Buffer` arenas, avoiding per-tile buffer allocation churn and minimizing bind-group switches.
 - **Counted `UploadQueue`**: `Renderer` wraps `wgpu::Queue` inside [`UploadQueue`](../../../../maplibre/src/render/upload_queue.rs), which atomically counts every byte written via `write_buffer`, `write_texture`, `create_buffer_init`, and `create_texture_with_data`. Direct calls to uncounted `wgpu::Queue` upload methods are denied workspace-wide via `clippy.toml`, ensuring frame traces and upload budgets remain exact.
 - **In-place GPU style & state refresh**: style mutations (`set_paint_property`, `set_layout_property`, `set_filter`, `set_feature_state`, `set_global_state`) classify what changed (`style::mutation`). Data-driven paint and feature-state updates re-evaluate only the affected per-feature paint attributes and rewrite their `BufferPool` ranges via `UploadQueue`—without re-fetching or re-tessellating tile geometry.
@@ -82,3 +83,5 @@ Hosts (`maplibre_winit::default_plugins`, `web`, `HeadlessMap`) inspect the `Sty
 
 - **`HeadlessMap` & Multi-View** (`maplibre::headless`): drives deterministic offscreen rendering, shares immutable decoded tiles, sprites, glyphs, and compiled GPU pipelines across independent map worlds via `SharedMapAssets`, and renders multiple synchronized camera slots (`MultiViewFrame`, `ViewSlotId`) in a single tick.
 - **3D Terrain (`maplibre::terrain`)**: decodes Mapbox and Terrarium `raster-dem` tiles into `GpuDemPool`, stitches level-of-detail seams with `backfill_neighbours` and configurable `TerrainSkirts`, closes polar caps on globes via `PolarPoleElevations`, drapes vector/raster layers via RTT caching (`DrapeBudget`), and supports exact CPU elevation queries and ray-terrain intersection (`TerrainHit`, `sightline`).
+- **Globe & Atmosphere (`maplibre::projection`)**: smoothly transitions between Web Mercator and 3D `Globe` projection, shading atmospheric limb scattering and sky gradients.
+- **Stereo XR (`maplibre::render::xr`)**: evaluates tile coverings across the union of left and right eye frustums (`XrFrame`, `ScenePlacement`) and renders stereo colour + reverse-Z `Depth32Float` eye targets directly into host textures.

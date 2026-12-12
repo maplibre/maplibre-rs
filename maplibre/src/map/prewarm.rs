@@ -23,7 +23,8 @@ use crate::{
     style::Style,
     tcs::world::World,
     terrain::{
-        request_system::{dem_ancestor_coords, dem_tile_coords, TerrainWantedDems},
+        dem::dem_tile_coords,
+        request_system::{dem_ancestor_coords, TerrainWantedDems},
         source::dem_source,
         DemTileComponent,
     },
@@ -48,6 +49,7 @@ struct PrewarmedVector {
 pub(super) struct PrewarmedRequests {
     pixel_ratio: f32,
     requested_vector_layers: Option<Arc<[String]>>,
+    requested_symbol_layers: Option<Arc<[String]>>,
     vectors: Vec<PrewarmedVector>,
     wanted_vectors: FxHashSet<WorldTileCoords>,
     dems: Vec<(WorldTileCoords, u64)>,
@@ -72,8 +74,12 @@ pub(super) async fn prepare_io_and_prewarm<
     source_client: &SourceClient<H>,
     apc: &A,
 ) -> PrewarmedRequests {
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
-    crate::sdf::assets::spawn_style_symbol_prefetch(source_client.clone(), style);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::sdf::assets::spawn_style_symbol_prefetch(
+        source_client.clone(),
+        style,
+        scale_factor as f32,
+    );
     #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     apc.warm_style(style);
     resolve_tile_json_sources(style, source_client).await;
@@ -123,6 +129,11 @@ fn dispatch_vector_tile<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
                 only_sources: None,
                 refetch: false,
             },
+            crate::vector::fetch_vector_apc::<
+                K,
+                crate::vector::DefaultVectorTransferables,
+                A::Context,
+            >,
         )
         .is_ok()
     {
@@ -134,6 +145,55 @@ fn dispatch_vector_tile<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn cold_boot_overview_tile(
+    tiles: impl Iterator<Item = WorldTileCoords>,
+    level: u8,
+    max_zoom: Option<u8>,
+    min_zoom: Option<u8>,
+) -> Option<WorldTileCoords> {
+    let source_z = max_zoom.map_or(level, |m| level.min(m));
+    if source_z < 4 {
+        return None;
+    }
+    let overview_z = source_z - 4;
+    if min_zoom.is_some_and(|min| overview_z < min) {
+        return None;
+    }
+    let mut counts = rustc_hash::FxHashMap::<WorldTileCoords, usize>::default();
+    for raw in tiles {
+        let Some((wrapped, _)) = raw.wrapped() else {
+            continue;
+        };
+        let clamped = crate::io::tile_sources::clamp_to_max_zoom(wrapped, max_zoom);
+        let cz = u8::from(clamped.z);
+        if cz <= overview_z {
+            continue;
+        }
+        let shift = u32::from(cz - overview_z);
+        let ancestor = WorldTileCoords {
+            x: clamped.x >> shift,
+            y: clamped.y >> shift,
+            z: ZoomLevel::new(overview_z),
+        };
+        *counts.entry(ancestor).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .min_by_key(|(coords, count)| (std::cmp::Reverse(*count), coords.x, coords.y))
+        .map(|(coords, _)| coords)
+}
+
+/// Ids of the symbol layers drawn from vector tiles.
+fn vector_symbol_layer_ids(style: &Style) -> Vec<String> {
+    style
+        .layers
+        .iter()
+        .filter(|layer| layer.type_ == "symbol" && crate::style::mutation::from_vector_tiles(layer))
+        .map(|layer| layer.id.clone())
+        .collect()
+}
+
 fn prewarm_vector_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
     ctx: &PrewarmContext<'_>,
     frame_style: &mut FrameStyle,
@@ -141,12 +201,9 @@ fn prewarm_vector_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
     out: &mut PrewarmedRequests,
 ) {
     let worker_style = frame_style.filtered_worker_snapshot(false, false);
-    let has_vector = !worker_style.cached_vector_layer_ids().is_empty()
-        || worker_style
-            .layers
-            .iter()
-            .any(|l| l.type_ == "symbol" && crate::style::mutation::from_vector_tiles(l));
-    if !has_vector {
+    if worker_style.cached_vector_layer_ids().is_empty()
+        && vector_symbol_layer_ids(&worker_style).is_empty()
+    {
         return;
     }
     let style = ctx.style;
@@ -161,6 +218,7 @@ fn prewarm_vector_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
         MAX_PREWARM_VECTOR_TILES
     };
     out.requested_vector_layers = Some(style.cached_vector_layer_ids());
+    out.requested_symbol_layers = Some(vector_symbol_layer_ids(&worker_style).into());
     let mut state = VectorDispatchState {
         ctx,
         apc,
@@ -186,6 +244,12 @@ fn prewarm_vector_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
     ) else {
         return;
     };
+    #[cfg(target_arch = "wasm32")]
+    if style.terrain.is_none() {
+        if let Some(overview) = cold_boot_overview_tile(region.iter(), level, max_zoom, min_zoom) {
+            dispatch_vector_tile(&mut state, overview, 0);
+        }
+    }
     for raw in region.iter() {
         if min_zoom.is_some_and(|min| u8::from(raw.z) < min) {
             continue;
@@ -245,6 +309,11 @@ fn prewarm_dem_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
             .prewarm_call(
                 ProcedureTag::FetchDem,
                 Input::new(coords, dem_style.clone(), attempt),
+                crate::terrain::fetch_dem_apc::<
+                    K,
+                    crate::terrain::DefaultDemTransferables,
+                    A::Context,
+                >,
             )
             .is_ok()
         {
@@ -260,7 +329,7 @@ fn prewarm_raster_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
     apc: &A,
     out: &mut PrewarmedRequests,
 ) {
-    let Ok(regions) = crate::render::projection::raster_source_regions(
+    let Ok(regions) = crate::render::eye_covering::raster_source_regions(
         ctx.style,
         ctx.view_state,
         ctx.empty_world,
@@ -291,6 +360,11 @@ fn prewarm_raster_tiles<K: OffscreenKernel, A: AsyncProcedureCall<K>>(
                 .prewarm_call(
                     ProcedureTag::FetchRaster,
                     Input::new(coords, raster_style.clone(), attempt),
+                    crate::raster::fetch_raster_apc::<
+                        K,
+                        crate::raster::DefaultRasterTransferables,
+                        A::Context,
+                    >,
                 )
                 .is_ok()
             {
@@ -343,6 +417,9 @@ impl PrewarmedRequests {
                     self.requested_vector_layers
                         .clone()
                         .unwrap_or_else(|| Arc::from([])),
+                    self.requested_symbol_layers
+                        .clone()
+                        .unwrap_or_else(|| Arc::from([])),
                 );
                 if let Some(tile) = world
                     .tiles
@@ -352,7 +429,7 @@ impl PrewarmedRequests {
                 }
                 tile_retry::started(world, item.coords, RequestKind::Vector, item.attempt, None);
                 let _restarted =
-                    crate::sdf::provided::restarted(world, item.coords, self.pixel_ratio);
+                    crate::sdf::provided::restarted(world, item.coords, self.pixel_ratio, None);
             }
             tile_retry::want(world, RequestKind::Vector, &self.wanted_vectors);
         }

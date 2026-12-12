@@ -57,7 +57,10 @@ export default async function style() {
                 0,
                 14.5,
                 1
-            ]
+            ],
+            'fill-extrusion-ambient-occlusion-intensity': 0.5,
+            'fill-extrusion-ambient-occlusion-radius': 4,
+            'fill-extrusion-ambient-occlusion-wall-radius': 4
         }
     });
     return style;

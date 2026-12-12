@@ -97,6 +97,9 @@ pub fn build_style(mut style: Style) -> Style {
                     14.5,
                     1
                 ]))),
+                fill_extrusion_ambient_occlusion_intensity: Some(StyleProperty::Constant(0.5)),
+                fill_extrusion_ambient_occlusion_radius: Some(StyleProperty::Constant(4.0)),
+                fill_extrusion_ambient_occlusion_wall_radius: Some(StyleProperty::Constant(4.0)),
                 ..Default::default()
             })),
             ..Default::default()

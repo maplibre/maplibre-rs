@@ -52,6 +52,7 @@ The Rust tab of an interactive example drives the map from Rust in the browser, 
 ## 3D Models & Buildings
 
 - [Display Buildings in 3D](./display-buildings-in-3d.md)
+- [Display 3D Mesh Buildings](./display-3d-mesh-buildings.md)
 
 ## Vector & GeoJSON
 

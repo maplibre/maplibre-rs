@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {checkActions,checkConcurrency,checkCredentialedDeploys,checkLockedInstalls,checkStackGating} from './check-actions.mjs';
+import {checkActions,checkBinstallPins,checkConcurrency,checkCredentialedDeploys,checkEvidenceInstalls,checkLockedInstalls,checkStackGating} from './check-actions.mjs';
 const action=name=>`actions/${name}@${'a'.repeat(40)}`;
 const uses=name=>`- uses: ${action(name)} # pinned`;
 test('follows composite dependencies and rejects Node.js 20 with its chain',async()=>{
@@ -61,4 +61,21 @@ test('deploys to Cloudflare only where the credentials are set',()=>{
   checkCredentialedDeploys([['a.yml',`jobs:\n  deploy:\n${env}    steps:\n${step("        if: env.CAN_DEPLOY == 'true'\n")}`]]);
   assert.throws(()=>checkCredentialedDeploys([['b.yml',`jobs:\n  deploy:\n${env}    steps:\n${step('')}`]]),/b\.yml must deploy to Cloudflare only/);
   assert.throws(()=>checkCredentialedDeploys([['c.yml',`jobs:\n  deploy:\n    steps:\n${step("        if: env.CAN_DEPLOY == 'true'\n")}`]]),/c\.yml must set CAN_DEPLOY/);
+});
+
+test('installs cargo-evidence, at one version, before any job runs cargo evidence',()=>{
+  const install=pin=>`      - uses: ./.github/actions/cargo-install\n        with:\n          name: ${pin}\n`;
+  const job=(name,steps)=>`  ${name}:\n    steps:\n${steps}`;
+  const gate='      - run: cargo evidence gate --format=jsonl\n';
+  const workflow=jobs=>`env:\n  CARGO_EVIDENCE: cargo-evidence@0.2.1\njobs:\n${jobs}`;
+  checkEvidenceInstalls([['a.yml',workflow(job('gate',install('${{ env.CARGO_EVIDENCE }}')+gate)+job('other','      - run: true\n'))]]);
+  assert.throws(()=>checkEvidenceInstalls([['b.yml',workflow(job('guards',gate))]]),/b\.yml job guards must install cargo-evidence/);
+  assert.throws(()=>checkEvidenceInstalls([['c.yml',workflow(job('gate',gate+install('${{ env.CARGO_EVIDENCE }}')))]]),/c\.yml job gate/);
+  assert.throws(()=>checkEvidenceInstalls([['d.yml',workflow(job('gate',install('cargo-evidence@0.2.0')+gate))]]),/several versions: 0\.2\.1, 0\.2\.0/);
+});
+
+test('pins cargo-binstall at one version, built or downloaded',()=>{
+  const action=(built,downloaded)=>`cargo install --locked cargo-binstall@${built}\nURL="https://github.com/cargo-bins/cargo-binstall/releases/download/v${downloaded}/$FILE"\n`;
+  checkBinstallPins([['actions/cargo-install',action('1.29.0','1.29.0')]]);
+  assert.throws(()=>checkBinstallPins([['actions/cargo-install',action('1.29.0','1.26.2')]]),/several versions: 1\.29\.0, 1\.26\.2/);
 });

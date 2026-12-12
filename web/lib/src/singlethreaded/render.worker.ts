@@ -1,6 +1,7 @@
 import * as maplibre from "../wasm/maplibre";
 import {initializeWasm} from "../wasm-instance.mjs";
-import {ensureWebGpuCompatibility} from "../webgpu-compat.mjs";
+import {ensureWebGpuCompatibility, releaseTrackedWebGpuResources} from "../webgpu-compat.mjs";
+import {installPreloadFetchInterceptor} from "../style-preload.mjs";
 
 type PreinitMessage = {
     type: "preinit"
@@ -71,6 +72,9 @@ type RenderWorkerMessage =
     | { type: "touch", id: number, phase: number, x: number, y: number }
     | { type: "mods", shift: boolean, alt: boolean, ctrl: boolean }
     | { type: "key", key: string, pressed: boolean }
+    | { type: "preload_begin", urls: string[] }
+    | { type: "preload_asset", url: string, buffer: ArrayBuffer | null }
+    | { type: "preload_sprite_rgba", url: string, width: number, height: number, rgba: ArrayBuffer, rawBuffer?: ArrayBuffer | null }
     | { type: "listen", kind: "camera" | "telemetry", enabled: boolean }
     | { type: "rpc", id: number, method: string, args: unknown[] }
     | { type: "destroy" }
@@ -79,11 +83,24 @@ if (!WEBGL) {
     ensureWebGpuCompatibility(self, {sharedMemory: MULTITHREADED, traceGpuCalls: false});
 }
 
+const preloadInterceptor = installPreloadFetchInterceptor(self);
+let wasmInitialized = false;
+const pendingWasmSeeds: Array<() => void> = [];
+
+const runOrQueueWasmSeed = (fn: () => void) => {
+    if (wasmInitialized) {
+        fn();
+    } else {
+        pendingWasmSeeds.push(fn);
+    }
+};
+
 let runner: any = null;
 let controller: any = null;
 let ready: Promise<void> | null = null;
 let preinitPromise: Promise<any> | null = null;
 let activeWasmMemory: WebAssembly.Memory | undefined;
+let activeCanvas: OffscreenCanvas | null = null;
 let dormantPorts: Array<MessagePort | null> = [];
 let destroyed = false;
 let pendingStyleDeferred: {
@@ -104,6 +121,10 @@ const instantiateAndStartPorts = async (
 ) => {
     const wasm = await initializeWasm(module, memory, true);
     activeWasmMemory = memory ?? wasm.memory;
+    wasmInitialized = true;
+    for (const seed of pendingWasmSeeds.splice(0)) {
+        seed();
+    }
     if (MULTITHREADED && !memory) {
         for (let i = 0; i < eagerCount && i < ports.length; i++) {
             ports[i].postMessage({type: "wasm_init", module, memory: activeWasmMemory});
@@ -144,6 +165,9 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
 
     if (msg.type === "destroy") {
         destroyed = true;
+        wasmInitialized = false;
+        pendingWasmSeeds.length = 0;
+        preloadInterceptor.reset();
         if (pendingStyleDeferred && !pendingStyleDeferred.settled) {
             pendingStyleDeferred.settled = true;
             pendingStyleDeferred.reject(new Error("Offscreen map destroyed"));
@@ -180,12 +204,58 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
             runner.free?.();
             runner = null;
         }
+        if (!WEBGL) {
+            releaseTrackedWebGpuResources(self);
+        } else if (activeCanvas) {
+            try {
+                const gl = (activeCanvas.getContext("webgl2") ?? activeCanvas.getContext("webgl")) as WebGLRenderingContext | null;
+                gl?.getExtension("WEBGL_lose_context")?.loseContext();
+            } catch {
+                // Ignore WebGL context-loss errors during teardown.
+            }
+        }
+        if (activeCanvas) {
+            try {
+                activeCanvas.width = 0;
+                activeCanvas.height = 0;
+            } catch {
+                // Ignore OffscreenCanvas resize errors during teardown.
+            }
+            activeCanvas = null;
+        }
         activeWasmMemory = undefined;
         postMessage({type: "destroyed"});
         return;
     }
 
     if (destroyed) return;
+
+    if (msg.type === "preload_begin") {
+        preloadInterceptor.begin(msg.urls);
+        return;
+    }
+
+    if (msg.type === "preload_asset") {
+        preloadInterceptor.deliver(msg.url, msg.buffer);
+        if (msg.buffer) {
+            const bytes = new Uint8Array(msg.buffer);
+            const url = msg.url;
+            runOrQueueWasmSeed(() => {
+                (maplibre as any).seed_preloaded_asset?.(url, bytes);
+            });
+        }
+        return;
+    }
+
+    if (msg.type === "preload_sprite_rgba") {
+        preloadInterceptor.deliver(msg.url, msg.rawBuffer ?? null);
+        const rgba = new Uint8Array(msg.rgba);
+        const {url, width, height} = msg;
+        runOrQueueWasmSeed(() => {
+            (maplibre as any).seed_preloaded_sprite_rgba?.(url, width, height, rgba);
+        });
+        return;
+    }
 
     if (msg.type === "style_ready") {
         if (pendingStyleDeferred && !pendingStyleDeferred.settled) {
@@ -214,6 +284,7 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
         });
         pendingStyleDeferred = {resolve: resolveStyle, reject: rejectStyle, settled: false};
         const {id, module, memory, canvas, width, height, scaleFactor, ports, eagerWorkerCount} = msg;
+        activeCanvas = canvas;
         const hasSharedMemory = Boolean(memory);
         const initPromise = (async () => {
             const eagerCount = MULTITHREADED
@@ -245,6 +316,7 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
 
     if (msg.type === "preinit") {
         const {module, memory, canvas, width, height, scaleFactor, ports, eagerWorkerCount} = msg;
+        activeCanvas = canvas;
         const hasSharedMemory = Boolean(memory);
         preinitPromise = (async () => {
             const eagerCount = MULTITHREADED
@@ -289,6 +361,7 @@ onmessage = async (event: MessageEvent<RenderWorkerMessage>) => {
 
     if (msg.type === "init") {
         const {id, module, memory, canvas, width, height, scaleFactor, ports, eagerWorkerCount, styleJson} = msg;
+        activeCanvas = canvas;
         const hasSharedMemory = Boolean(memory);
         const initPromise = (async () => {
             const eagerCount = MULTITHREADED

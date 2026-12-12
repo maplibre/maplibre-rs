@@ -1,0 +1,90 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "On the globe, the extrusion's colors follow its height: red at the ground, blue at its 30 km top."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.25,
+                    44.75
+                  ],
+                  [
+                    0.25,
+                    44.75
+                  ],
+                  [
+                    0.25,
+                    45.25
+                  ],
+                  [
+                    -0.25,
+                    45.25
+                  ],
+                  [
+                    -0.25,
+                    44.75
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pitch": 60,
+  "zoom": 7,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 30000,
+        "fill-extrusion-color": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "elevation"
+          ],
+          0,
+          "red",
+          30000,
+          "blue"
+        ]
+      }
+    }
+  ],
+  "center": [
+    0,
+    44.85
+  ],
+  "projection": {
+    "type": "globe"
+  }
+}

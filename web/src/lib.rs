@@ -37,7 +37,11 @@ mod environment;
 mod error;
 #[cfg(feature = "renderer")]
 mod offscreen;
+#[cfg(feature = "renderer")]
+mod offscreen_window;
 mod platform;
+#[cfg(feature = "renderer")]
+mod setup;
 mod startup;
 
 #[cfg(feature = "winit-window")]
@@ -61,4 +65,4 @@ pub use platform::singlethreaded::{
     image_provider::register_image_provider,
     wasm_entries::{bind_worker_reply_port, set_kernel_config, TileWorkerCalls},
 };
-pub use startup::wasm_bindgen_start;
+pub use startup::{seed_preloaded_asset, seed_preloaded_sprite_rgba, wasm_bindgen_start};

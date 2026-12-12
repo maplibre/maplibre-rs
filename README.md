@@ -33,8 +33,6 @@
 
 `maplibre-rs` is a pure-Rust, data-oriented 2D/3D vector and raster map rendering engine built on [`wgpu`](https://wgpu.rs/) and WGSL. It targets MapLibre Style Specification conformance, takes MapLibre GL JS as its behavioural reference, and runs on desktop, mobile, XR/spatial, headless and WebAssembly hosts.
 
-This repository is an experimental fork of [maplibre-rs](https://github.com/maplibre/maplibre-rs). No crate is published and the API is unstable.
-
 ## Description
 
 `maplibre-rs` combines a tile-component system (`TCS`), staged `Schedule` execution, plugins, slab-pooled GPU geometry and metadata buffers, and a modular `RenderGraph` on top of [WebGPU](https://www.w3.org/TR/webgpu/) (`wgpu`). One WGSL shader set and one Rust rendering pipeline run over Metal, Vulkan, DirectX 12, OpenGL ES, and browser WebGPU/WebGL2.
@@ -94,7 +92,11 @@ Features of the `maplibre` crate:
 | Feature | Default | Purpose |
 | --- | --- | --- |
 | `native-io` | yes | Tokio scheduler and Reqwest HTTP client on native targets |
+| `raster` | yes | Raster imagery decoding, upload and rendering |
+| `geojson` | yes | Inline and URL GeoJSON sources, clustering and tessellation |
 | `mlt` | yes | MapLibre Tiles decoding |
+| `font-shaping` | yes | In-process OpenType text shaping and SDF glyph rasterization |
+| `webgpu` | yes | WebGPU backend |
 | `headless` | no | Offscreen rendering, readback and `HeadlessMap` |
 | `web-webgl` | no | WebGL2 backend for the browser |
 | `thread-safe-futures` | no | `Send` futures for multi-threaded hosts |
@@ -126,16 +128,19 @@ Major changes are described through the RFC process in [rfc/0001-rfc-process.md]
 
 ## License
 
-Licensed under either of
+`maplibre-rs` is dual-licensed under either [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option (Web packages under `web/` are licensed under
+[MIT](LICENSE-MIT)).
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+Third-party test fixtures bundled in this repository keep their own licenses:
 
-at your option. Web packages under `web/` are licensed under the MIT license.
-
-Third-party test fixtures keep their own licenses:
-- MapLibre GL JS render-test fixtures: BSD-3-Clause (`render-tests/LICENSE-maplibre-gl-js.txt`).
-- MapLibre Style Specification expression fixtures: BSD-3-Clause (`maplibre/tests/expressions/LICENSE-maplibre-style-spec.txt`).
+- render fixtures and assets under `render-tests/` taken from maplibre-gl-js, under the terms
+  maplibre-gl-js distributes them on (see
+  [render-tests/LICENSE-maplibre-gl-js.txt](render-tests/LICENSE-maplibre-gl-js.txt)); the map
+  data, imagery, sprites and fonts within them remain under their owners' terms;
+- expression conformance cases under `maplibre/tests/expressions` taken from
+  maplibre-style-spec: BSD-3-Clause, see
+  [LICENSE-maplibre-style-spec.txt](maplibre/tests/expressions/LICENSE-maplibre-style-spec.txt).
 
 ## Acknowledgements
 

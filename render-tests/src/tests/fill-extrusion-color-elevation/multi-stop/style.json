@@ -1,0 +1,158 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "Each extrusion darkens toward the ground over its first 10 m, is light above, and blue from 31 m: the 6 m one never gets light, the 25 m one never blue, and the 50 m one has a blue top and roof."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "height": 6
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0003,
+                    -0.00047
+                  ],
+                  [
+                    -0.0003,
+                    -0.00017
+                  ],
+                  [
+                    0,
+                    -0.00017
+                  ],
+                  [
+                    0,
+                    -0.00047
+                  ],
+                  [
+                    -0.0003,
+                    -0.00047
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "height": 25
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00015,
+                    -0.00015
+                  ],
+                  [
+                    -0.00015,
+                    0.00015
+                  ],
+                  [
+                    0.00015,
+                    0.00015
+                  ],
+                  [
+                    0.00015,
+                    -0.00015
+                  ],
+                  [
+                    -0.00015,
+                    -0.00015
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "height": 50
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0,
+                    0.00017
+                  ],
+                  [
+                    0,
+                    0.00047
+                  ],
+                  [
+                    0.0003,
+                    0.00047
+                  ],
+                  [
+                    0.0003,
+                    0.00017
+                  ],
+                  [
+                    0,
+                    0.00017
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pitch": 60,
+  "zoom": 17,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": [
+          "get",
+          "height"
+        ],
+        "fill-extrusion-color": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "elevation"
+          ],
+          0,
+          "#5a5a5a",
+          10,
+          "#a0a0a0",
+          30,
+          "#a0a0a0",
+          31,
+          "#3060c0"
+        ]
+      }
+    }
+  ]
+}

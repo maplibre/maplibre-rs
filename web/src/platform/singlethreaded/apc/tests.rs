@@ -169,7 +169,7 @@ fn malformed_tracking_headers_are_typed_errors() {
 mod image_payloads;
 
 #[wasm_bindgen_test]
-fn a_provided_images_report_round_trips_with_its_attempt() {
+fn a_provided_images_report_round_trips_with_its_attempt_and_sources() {
     use maplibre::sdf::provided::{ProvidedImagesReport, ProvidedImagesState};
     for state in [
         ProvidedImagesState::Awaiting,
@@ -180,6 +180,11 @@ fn a_provided_images_report_round_trips_with_its_attempt() {
             coords: Default::default(),
             attempt: Some(9),
             names: vec!["shield:US:I\n287".to_owned(), "shield:\n609".to_owned()],
+            sources: vec![
+                ("roads".to_owned(), vec!["shield:US:I\n287".to_owned()]),
+                ("places".to_owned(), Vec::new()),
+            ],
+            partial: state == ProvidedImagesState::Settled,
             pixel_ratio: 2.0,
             state,
         };

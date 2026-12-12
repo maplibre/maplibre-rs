@@ -20,11 +20,13 @@ jobs:
         uses: ./.github/actions/setup
         with:
           targets: wasm32-unknown-unknown
-      - name: Install cargo-evidence
-        uses: ./.github/actions/cargo-install
-        with:
-          name: cargo-evidence@0.2.0
-      - run: cargo evidence gate --format=jsonl --base HEAD^1
+      - run: python3 scripts/check-evidence-gate.test.py
+      - run: python3 scripts/check-evidence-gate.py --format=jsonl --base HEAD^1
+      # verify-phase runs the fmt and evidence gates against origin/main, so it needs
+      # nightly rustfmt and the base branch fetched.
+      - run: just nightly-install-rustfmt
+      - run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+      - run: node --test scripts/verify-phase.test.mjs
   module-and-stability-guards:
     runs-on: ubuntu-latest
     steps:
@@ -33,4 +35,4 @@ jobs:
           fetch-depth: 2
       - run: python3 -m unittest scripts/check-release-version.test.py
       - run: python3 scripts/check-release-version.py
-      - run: node --test scripts/verify-phase.test.mjs scripts/check-wasm-size.test.mjs scripts/browser-visual-diff.test.mjs
+      - run: node --test scripts/check-wasm-size.test.mjs scripts/browser-visual-diff.test.mjs

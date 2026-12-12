@@ -37,8 +37,7 @@ embed-static-tiles = ["maplibre-build-tools/sqlite"]
 headless = ["png"]
 raster = []
 geojson = []
-# Reads MapLibre Tile (MLT) vector tiles. Its encoder dependencies reach `getrandom` 0.1,
-# which can be disabled on targets where tokio/reqwest native IO is unavailable.
+# Reads MapLibre Tile (MLT) vector tiles.
 mlt = ["dep:mlt-core"]
 # Full in-process OpenType GSUB/GPOS complex text shaping (`harfrust`), outline SDF rasterization
 # (`skrifa` + `ab_glyph_rasterizer`), and WOFF2 Brotli decompression. On `wasm32` without this
@@ -159,6 +158,7 @@ brotli-decompressor = { workspace = true, optional = true }
 flate2.workspace = true
 futures = { workspace = true, features = ["executor", "async-await"] }
 geozero = { workspace = true, features = ["with-geojson"] }
+mlt-core = { workspace = true, features = ["full-encoding"] }
 # Shaders stay WGSL; a native render node gets them through naga's own backends.
 naga = { workspace = true, features = ["msl-out", "spv-out", "spv-in", "glsl-out"] }
 
@@ -174,42 +174,52 @@ web-sys = { workspace = true, features = ["Window"] }
 
 [[test]]
 name = "headless_symbol_render"
+path = "tests/headless/headless_symbol_render.rs"
 required-features = ["headless"]
 
 [[test]]
 name = "globe_polar_atmosphere"
+path = "tests/headless/globe_polar_atmosphere.rs"
 required-features = ["headless"]
 
 [[test]]
 name = "web_local_scheduler"
+path = "tests/headless/web_local_scheduler.rs"
 required-features = ["headless"]
 
 [[test]]
 name = "web_sources"
+path = "tests/headless/web_sources.rs"
 required-features = ["headless"]
 
 [[test]]
 name = "web_host_gpu_render"
+path = "tests/headless/web_host_gpu_render.rs"
 required-features = ["headless", "raster"]
 
 [[test]]
 name = "empty_tile_test"
+path = "tests/headless/empty_tile_test.rs"
 required-features = ["headless", "raster", "thread-safe-futures"]
 
 [[test]]
 name = "gtest_symbol_rendering"
+path = "tests/headless/gtest_symbol_rendering.rs"
 required-features = ["headless", "raster", "thread-safe-futures"]
 
 [[test]]
 name = "globe_query_conformance"
+path = "tests/headless/globe_query_conformance.rs"
 required-features = ["headless", "raster", "thread-safe-futures"]
 
 [[test]]
 name = "gpu_resource_lifecycle"
+path = "tests/headless/gpu_resource_lifecycle.rs"
 required-features = ["headless", "raster", "thread-safe-futures"]
 
 [[test]]
 name = "line_dasharray_zoom"
+path = "tests/headless/line_dasharray_zoom.rs"
 required-features = ["headless", "geojson"]
 
 [build-dependencies]

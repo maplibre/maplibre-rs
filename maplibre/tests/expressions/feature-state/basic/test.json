@@ -1,38 +1,30 @@
 {
   "expression": [
-    "case",
-    ["boolean", ["feature-state", "hover"], false],
-    ["+", ["number", ["feature-state", "boost"], 0], 10],
-    0
+    "number",
+    [
+      "feature-state",
+      "x"
+    ]
   ],
   "inputs": [
     [
-      {
-        "featureState": {
-          "hover": true,
-          "boost": 5
-        }
-      },
+      {},
       {}
     ],
     [
+      {},
       {
-        "featureState": {
-          "hover": true
-        }
-      },
-      {}
+        "featureState": {}
+      }
     ],
     [
+      {},
       {
         "featureState": {
-          "hover": false,
-          "boost": 99
+          "x": 1
         }
-      },
-      {}
-    ],
-    [{}, {}]
+      }
+    ]
   ],
   "expected": {
     "compiled": {
@@ -41,6 +33,14 @@
       "isZoomConstant": true,
       "type": "number"
     },
-    "outputs": [15, 10, 0, 0]
+    "outputs": [
+      {
+        "error": "layers[0].paint.some-property: Expected value to be of type number, but found null instead."
+      },
+      {
+        "error": "layers[0].paint.some-property: Expected value to be of type number, but found null instead."
+      },
+      1
+    ]
   }
 }

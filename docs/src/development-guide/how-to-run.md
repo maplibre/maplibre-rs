@@ -5,6 +5,7 @@ There are multiple demos of maplibre-rs for different targets. Some targets have
 depending on your operating system.
 
 * **maplibre-demo** - targets Windows, macOS and Linux, it is built directly with cargo.
+* **apple** - targets iOS and macOS and relies on the xcode IDE.
 * **android** - targets 64-bit Android devices and emulators (`arm64-v8a` and `x86_64`, `minSdk 23`) in Android Studio / Gradle.
 * **web** - targets browsers via WebAssembly (`wasm32-unknown-unknown`) with WebGPU and WebGL2 backends.
 * **maplibre (`--features headless`)** - renders maps offscreen without a windowing system via `maplibre::headless::map::HeadlessMap` (used by server rendering, multi-view hosts, and the `render-tests` conformance runner).

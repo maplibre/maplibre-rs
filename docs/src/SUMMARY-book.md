@@ -16,6 +16,7 @@
   - [Add a Hillshade Layer](./examples/add-a-hillshade-layer.md)
   - [Add a Color Relief Layer](./examples/add-a-color-relief-layer.md)
   - [Display Buildings in 3D](./examples/display-buildings-in-3d.md)
+  - [Display 3D Mesh Buildings](./examples/display-3d-mesh-buildings.md)
   - [Add a GeoJSON Line](./examples/add-a-geojson-line.md)
   - [Add a GeoJSON Polygon](./examples/add-a-geojson-polygon.md)
   - [Add a Raster Tile Source](./examples/add-a-raster-tile-source.md)

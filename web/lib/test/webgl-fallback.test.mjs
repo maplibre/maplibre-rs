@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {
     probeWebGpuAvailable,
@@ -95,4 +96,23 @@ test('WebGL release builds preserve primitive/enum Debug formatting via -Zfmt-de
 
     const workerFlags = releaseRustFlags({release: true, webgl: true, worker: true});
     assert.ok(workerFlags.includes('-Zfmt-debug=none'));
+});
+
+test('release WASM builds enable +simd128 and pass --enable-simd to wasm-opt', () => {
+    const releaseVariants = [
+        {release: true, webgl: false, multithreaded: false, worker: false},
+        {release: true, webgl: false, multithreaded: false, worker: true},
+        {release: true, webgl: true, multithreaded: false, worker: false},
+        {release: true, webgl: false, multithreaded: true, worker: false},
+    ];
+    for (const opts of releaseVariants) {
+        const cfg = wasmTargetConfig(opts);
+        assert.ok(cfg.includes('+simd128'), `expected +simd128 in ${JSON.stringify(opts)}`);
+    }
+
+    assert.ok(!wasmTargetConfig({release: false, multithreaded: false}).includes('+simd128'));
+    assert.ok(!wasmTargetConfig({release: false, multithreaded: true}).includes('+simd128'));
+
+    const buildSource = readFileSync(new URL('../build.mjs', import.meta.url), 'utf8');
+    assert.ok(buildSource.includes('"--enable-simd"'));
 });

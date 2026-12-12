@@ -15,16 +15,28 @@ use std::{
 };
 
 use maplibre::style::expression::{
-    EvaluationContext, Expression, FeatureProperties, LegacyPropertySpec, PropertyKind, Type,
-    Value, FEATURE_STATE_PREFIX, GEOMETRY_PROPERTY,
+    EvaluationContext, FeatureProperties, LegacyPropertySpec, PropertyKind, Type, Value,
+    FEATURE_STATE_PREFIX, GEOMETRY_PROPERTY,
 };
 use serde_json::Value as Json;
 
 /// Passing cases the vendored suite must keep producing.
-const MIN_PASSING_CASES: usize = 451;
+const MIN_PASSING_CASES: usize = 597;
 
-/// Ratcheted map of exact `<group>/<case>` IDs expected not to pass, paired with explicit reasons.
-const EXPECTED_FAILURES: &[(&str, &str)] = &[];
+/// Ratcheted list of `<group>/<case>\t<reason>` entries expected not to pass.
+const EXPECTED_FAILURES_RAW: &str = include_str!("expressions/expected_failures.txt");
+
+fn expected_failures() -> Vec<(&'static str, &'static str)> {
+    EXPECTED_FAILURES_RAW
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            line.split_once('\t')
+                .expect("expected_failures.txt lines must be `<id>\\t<reason>`")
+        })
+        .collect()
+}
 
 enum Outcome {
     Pass,
@@ -41,14 +53,14 @@ fn the_engine_agrees_with_the_style_specification() {
     assert!(!cases.is_empty(), "no cases under {}", root.display());
 
     let mut expected_map = BTreeMap::new();
-    for (id, reason) in EXPECTED_FAILURES {
+    for (id, reason) in expected_failures() {
         assert!(
             !reason.trim().is_empty(),
-            "EXPECTED_FAILURES entry `{id}` must have a non-empty reason"
+            "expected_failures.txt entry `{id}` must have a non-empty reason"
         );
         assert!(
-            expected_map.insert(*id, *reason).is_none(),
-            "duplicate EXPECTED_FAILURES entry `{id}`"
+            expected_map.insert(id, reason).is_none(),
+            "duplicate expected_failures.txt entry `{id}`"
         );
     }
 
@@ -136,13 +148,20 @@ fn collect_cases(directory: &Path, cases: &mut Vec<std::path::PathBuf>) {
 fn run_case(path: &Path) -> Outcome {
     let case: Json = serde_json::from_str(&fs::read_to_string(path).expect("readable case"))
         .expect("valid JSON");
-    let spec = property_spec(case.get("propertySpec"));
     let expected = &case["expected"];
     let compiled = &expected["compiled"];
-    // The suite treats every case as a property expression; without a specification the
-    // property accepts any value.
-    let spec = spec.unwrap_or_else(|| LegacyPropertySpec::stepped(PropertyKind::Value));
-    let parsed = Expression::parse_property(&case["expression"], &spec);
+    let is_filter = case
+        .get("propertySpec")
+        .and_then(|s| s.get("type"))
+        .and_then(Json::as_str)
+        == Some("filter");
+    let parsed = if is_filter {
+        maplibre::style::expression::parse_filter(&case["expression"])
+    } else {
+        let spec = property_spec(case.get("propertySpec"))
+            .unwrap_or_else(|| LegacyPropertySpec::stepped(PropertyKind::Value));
+        maplibre::style::expression::parse_property(&case["expression"], &spec)
+    };
     // An unknown operator passes a case expecting an error only when that error is the unknown
     // operator itself; otherwise an operator the engine lacks would pass for a type error.
     let expects_unknown = compiled["errors"]
@@ -201,6 +220,7 @@ fn run_case(path: &Path) -> Outcome {
         }
         if let Some(feature_state) = globals
             .get("featureState")
+            .or_else(|| feature.get("featureState"))
             .or_else(|| feature.get("state"))
             .and_then(Json::as_object)
         {
@@ -238,6 +258,8 @@ fn run_case(path: &Path) -> Outcome {
         let accumulated = globals.get("accumulated").map(Value::from_json);
         let context = EvaluationContext {
             zoom: globals.get("zoom").and_then(Json::as_f64).unwrap_or(0.0),
+            pitch: globals.get("pitch").and_then(Json::as_f64).unwrap_or(0.0),
+            bearing: globals.get("bearing").and_then(Json::as_f64).unwrap_or(0.0),
             elevation: globals
                 .get("elevation")
                 .and_then(Json::as_f64)
@@ -431,4 +453,24 @@ fn the_vendored_suite_covers_every_supported_operator() {
         );
     }
     let _ = Type::Value;
+}
+
+#[test]
+fn the_vendored_pin_matches_scripts_style_spec_pin() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pin_json: Json = serde_json::from_str(
+        &fs::read_to_string(manifest_dir.join("../scripts/style-spec-pin.json"))
+            .expect("readable scripts/style-spec-pin.json"),
+    )
+    .expect("valid scripts/style-spec-pin.json");
+    let expected_commit = pin_json["commit"]
+        .as_str()
+        .expect("commit string in style-spec-pin.json")
+        .trim();
+    let expr_pin = fs::read_to_string(manifest_dir.join("tests/expressions/PIN"))
+        .expect("readable tests/expressions/PIN");
+    let render_pin = fs::read_to_string(manifest_dir.join("../render-tests/STYLE_SPEC_PIN"))
+        .expect("readable render-tests/STYLE_SPEC_PIN");
+    assert_eq!(expr_pin.trim(), expected_commit);
+    assert_eq!(render_pin.trim(), expected_commit);
 }

@@ -17,15 +17,20 @@ use maplibre::{
         apc::{Context, IntoMessage, Message, SendError},
         tile_retry::{RequestDisposition, RequestKind, TileRequestOutcome},
     },
-    sdf::provided::{ProvidedImagesReport, ProvidedImagesState},
+    sdf::provided::ProvidedImagesReport,
 };
 #[cfg(any(test, feature = "renderer"))]
 use thiserror::Error;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DedicatedWorkerGlobalScope, MessagePort};
 
+#[cfg(any(test, feature = "renderer"))]
+use self::provided::decode_provided_report;
+use self::provided::encode_provided_report;
 use super::WebMessageTag;
 use crate::{error::WebError, platform::singlethreaded::transferables::FlatBufferTransferable};
+
+mod provided;
 
 pub(crate) const BATCH_ITEM_HEADER_BYTES: usize = 20;
 
@@ -410,68 +415,5 @@ fn decode_outcome(slice: &[u8]) -> Option<TileRequestOutcome> {
         kind,
         attempt,
         disposition,
-    })
-}
-
-fn encode_provided_report(report: &ProvidedImagesReport) -> Vec<u8> {
-    let extra: usize = report.names.iter().map(|s| 4 + s.len()).sum();
-    let mut out = Vec::with_capacity(27 + extra);
-    out.extend_from_slice(&report.coords.x.to_le_bytes());
-    out.extend_from_slice(&report.coords.y.to_le_bytes());
-    out.push(u8::from(report.coords.z));
-    out.push(match report.state {
-        ProvidedImagesState::Awaiting => 0,
-        ProvidedImagesState::Settled => 1,
-        ProvidedImagesState::Retry => 2,
-    });
-    out.push(u8::from(report.attempt.is_some()));
-    out.extend_from_slice(&report.attempt.unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&report.pixel_ratio.to_le_bytes());
-    out.extend_from_slice(&(report.names.len() as u32).to_le_bytes());
-    for name in &report.names {
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-    }
-    out
-}
-
-#[cfg(any(test, feature = "renderer"))]
-fn decode_provided_report(slice: &[u8]) -> Option<ProvidedImagesReport> {
-    let (hdr, mut rest) = slice.split_first_chunk::<27>()?;
-    let coords = WorldTileCoords {
-        x: i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
-        y: i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
-        z: ZoomLevel::new(hdr[8]),
-    };
-    let state = match hdr[9] {
-        0 => ProvidedImagesState::Awaiting,
-        1 => ProvidedImagesState::Settled,
-        2 => ProvidedImagesState::Retry,
-        _ => return None,
-    };
-    let attempt = match hdr[10] {
-        0 => None,
-        1 => Some(u64::from_le_bytes([
-            hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18],
-        ])),
-        _ => return None,
-    };
-    let pixel_ratio = f32::from_le_bytes([hdr[19], hdr[20], hdr[21], hdr[22]]);
-    let count = u32::from_le_bytes([hdr[23], hdr[24], hdr[25], hdr[26]]) as usize;
-    let mut names = Vec::with_capacity(count.min(256));
-    for _ in 0..count {
-        let (len_bytes, after_len) = rest.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*len_bytes) as usize;
-        let (name_bytes, after_name) = after_len.split_at_checked(len)?;
-        let name = std::str::from_utf8(name_bytes).ok()?;
-        names.push(name.to_owned());
-        rest = after_name;
-    }
-    rest.is_empty().then_some(ProvidedImagesReport {
-        coords,
-        attempt,
-        names,
-        pixel_ratio,
-        state,
     })
 }

@@ -1,5 +1,6 @@
 # Design Principles & Trade-offs
 
+This document records the core engineering decisions behind `maplibre` and how they shape day-to-day development across `maplibre`, `maplibre-winit`, `web`, and mobile/headless hosts.
 
 ## 1. Domain-Specific TCS Over Generic ECS
 
@@ -24,6 +25,7 @@ GPU applications in browsers, mobile apps, and XR headsets routinely face recove
 
 ## 3. Worker Offload via `Environment` and `Transferables`
 
+To hold `60–90+ FPS` (especially on XR/high-refresh hosts where missed frame deadlines cause visible judder), the render thread performs **no** network I/O, protobuf/MLT parsing, polygon tessellation, or font glyph rasterization:
 
 - `Environment` parameterizes `Kernel<E>` over `MapWindowConfig`, `AsyncProcedureCall`, `Scheduler`, and `OffscreenKernelEnvironment`.
 - `VectorTransferables`, `RasterTransferables`, and `DemTransferables` let native builds pass heap-allocated buffers directly across channels while single-threaded Web Worker builds serialize into FlatBuffers transferred via zero-copy `postMessage` transfer lists.

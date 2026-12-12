@@ -11,7 +11,7 @@ use maplibre::{
     benchmarking::tessellation::{IndexDataType, OverAlignedVertexBuffer, PrepackedGpuGeometry},
     coords::WorldTileCoords,
     render::{
-        shaders::{GpuShaderVertex, PoolVertex},
+        shaders::{encode_prepacked_vertices, CompactVertexFormat, GpuShaderVertex},
         ShaderVertex,
     },
 };
@@ -34,12 +34,16 @@ pub(super) const LAYER_TESSELLATED_PREPACKED_U16_MAGIC: u32 = 0x4D4C_5655;
 pub(super) const LAYER_TESSELLATED_PREPACKED_U32_MAGIC: u32 = 0x4D4C_5656;
 pub(super) const LAYER_TESSELLATED_COMPACT_EXTRUSION_U16_MAGIC: u32 = 0x4D4C_5657;
 pub(super) const LAYER_TESSELLATED_COMPACT_EXTRUSION_U32_MAGIC: u32 = 0x4D4C_5658;
+pub(super) const LAYER_TESSELLATED_COMPACT_FILL_U16_MAGIC: u32 = 0x4D4C_5659;
+pub(super) const LAYER_TESSELLATED_COMPACT_FILL_U32_MAGIC: u32 = 0x4D4C_565A;
+pub(super) const LAYER_TESSELLATED_COMPACT_OUTLINED_FILL_U16_MAGIC: u32 = 0x4D4C_565B;
+pub(super) const LAYER_TESSELLATED_COMPACT_OUTLINED_FILL_U32_MAGIC: u32 = 0x4D4C_565C;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WireFormat {
     pub prepacked: bool,
     pub u16_indices: bool,
-    pub compact_extrusion: bool,
+    pub compact: CompactVertexFormat,
 }
 
 pub(super) fn format_for_magic(magic: u32) -> Option<WireFormat> {
@@ -47,27 +51,47 @@ pub(super) fn format_for_magic(magic: u32) -> Option<WireFormat> {
         LAYER_TESSELLATED_RAW_MAGIC => Some(WireFormat {
             prepacked: false,
             u16_indices: false,
-            compact_extrusion: false,
+            compact: CompactVertexFormat::Standard,
         }),
         LAYER_TESSELLATED_PREPACKED_U16_MAGIC => Some(WireFormat {
             prepacked: true,
             u16_indices: true,
-            compact_extrusion: false,
+            compact: CompactVertexFormat::Standard,
         }),
         LAYER_TESSELLATED_PREPACKED_U32_MAGIC => Some(WireFormat {
             prepacked: true,
             u16_indices: false,
-            compact_extrusion: false,
+            compact: CompactVertexFormat::Standard,
         }),
         LAYER_TESSELLATED_COMPACT_EXTRUSION_U16_MAGIC => Some(WireFormat {
             prepacked: true,
             u16_indices: true,
-            compact_extrusion: true,
+            compact: CompactVertexFormat::Extrusion,
         }),
         LAYER_TESSELLATED_COMPACT_EXTRUSION_U32_MAGIC => Some(WireFormat {
             prepacked: true,
             u16_indices: false,
-            compact_extrusion: true,
+            compact: CompactVertexFormat::Extrusion,
+        }),
+        LAYER_TESSELLATED_COMPACT_FILL_U16_MAGIC => Some(WireFormat {
+            prepacked: true,
+            u16_indices: true,
+            compact: CompactVertexFormat::Fill,
+        }),
+        LAYER_TESSELLATED_COMPACT_FILL_U32_MAGIC => Some(WireFormat {
+            prepacked: true,
+            u16_indices: false,
+            compact: CompactVertexFormat::Fill,
+        }),
+        LAYER_TESSELLATED_COMPACT_OUTLINED_FILL_U16_MAGIC => Some(WireFormat {
+            prepacked: true,
+            u16_indices: true,
+            compact: CompactVertexFormat::OutlinedFill,
+        }),
+        LAYER_TESSELLATED_COMPACT_OUTLINED_FILL_U32_MAGIC => Some(WireFormat {
+            prepacked: true,
+            u16_indices: false,
+            compact: CompactVertexFormat::OutlinedFill,
         }),
         _ => None,
     }
@@ -76,10 +100,8 @@ pub(super) fn format_for_magic(magic: u32) -> Option<WireFormat> {
 impl WireFormat {
     #[inline]
     pub(super) fn vertex_stride(self) -> usize {
-        if self.compact_extrusion {
-            8
-        } else if self.prepacked {
-            std::mem::size_of::<GpuShaderVertex>()
+        if self.prepacked {
+            self.compact.stride_bytes()
         } else {
             std::mem::size_of::<ShaderVertex>()
         }
@@ -102,48 +124,40 @@ struct PreparedPrepack {
     owned_vertices: Vec<GpuShaderVertex>,
     raw_indices_owned: Vec<u32>,
     logical_vertex_count: usize,
-    compact_extrusion: bool,
+    compact: CompactVertexFormat,
 }
 
 impl PreparedPrepack {
     fn from_input(
-        mut buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
+        buffer: OverAlignedVertexBuffer<ShaderVertex, IndexDataType>,
         has_colors_or_paint: bool,
         style_type: &str,
     ) -> Self {
-        let shared_key = buffer.shared_geometry_key().unwrap_or(0);
-        let usable_indices = buffer.usable_indices;
-        let shared_pre = buffer.take_prepacked_gpu_arc();
-        let raw_indices_owned = buffer.buffer.indices;
+        let parts = buffer.into_raw_parts();
+        let shared_key = parts.shared_geometry_key.unwrap_or(0);
+        let usable_indices = parts.usable_indices;
+        let shared_pre = parts.prepacked_gpu;
+        let raw_indices_owned = parts.indices;
         if let Some(pre) = shared_pre.as_deref() {
             return Self {
                 shared_key,
                 usable_indices,
                 logical_vertex_count: pre.logical_len(),
-                compact_extrusion: pre.compact_extrusion,
+                compact: pre.compact_format,
                 shared_pre,
                 owned_vertices: Vec::new(),
                 raw_indices_owned,
             };
         }
-        let raw_vertices = buffer.buffer.vertices;
+        let raw_vertices = parts.vertices;
         let logical_vertex_count = raw_vertices.len();
         let mut owned_vertices = Vec::new();
-        let compact_extrusion = shared_key == 0
-            && !has_colors_or_paint
-            && <ShaderVertex as PoolVertex>::try_encode_compact_extrusion(
-                style_type,
-                &raw_vertices,
-                &mut owned_vertices,
-            )
-            .is_some();
-        if !compact_extrusion {
-            let _encoded = <ShaderVertex as PoolVertex>::encode_vertices(
-                style_type,
-                &raw_vertices,
-                &mut owned_vertices,
-            );
-        }
+        let compact = encode_prepacked_vertices(
+            style_type,
+            shared_key == 0 && !has_colors_or_paint,
+            &raw_vertices,
+            &mut owned_vertices,
+        );
         Self {
             shared_key,
             usable_indices,
@@ -151,7 +165,7 @@ impl PreparedPrepack {
             owned_vertices,
             raw_indices_owned,
             logical_vertex_count,
-            compact_extrusion,
+            compact,
         }
     }
 
@@ -179,11 +193,21 @@ impl PreparedPrepack {
 
 fn pick_prepacked_index_plan(prep: &PreparedPrepack) -> (u32, usize, Option<usize>) {
     let pick_magic = |u16_indices: bool| -> u32 {
-        match (prep.compact_extrusion, u16_indices) {
-            (true, true) => LAYER_TESSELLATED_COMPACT_EXTRUSION_U16_MAGIC,
-            (true, false) => LAYER_TESSELLATED_COMPACT_EXTRUSION_U32_MAGIC,
-            (false, true) => LAYER_TESSELLATED_PREPACKED_U16_MAGIC,
-            (false, false) => LAYER_TESSELLATED_PREPACKED_U32_MAGIC,
+        match (prep.compact, u16_indices) {
+            (CompactVertexFormat::Extrusion, true) => LAYER_TESSELLATED_COMPACT_EXTRUSION_U16_MAGIC,
+            (CompactVertexFormat::Extrusion, false) => {
+                LAYER_TESSELLATED_COMPACT_EXTRUSION_U32_MAGIC
+            }
+            (CompactVertexFormat::Fill, true) => LAYER_TESSELLATED_COMPACT_FILL_U16_MAGIC,
+            (CompactVertexFormat::Fill, false) => LAYER_TESSELLATED_COMPACT_FILL_U32_MAGIC,
+            (CompactVertexFormat::OutlinedFill, true) => {
+                LAYER_TESSELLATED_COMPACT_OUTLINED_FILL_U16_MAGIC
+            }
+            (CompactVertexFormat::OutlinedFill, false) => {
+                LAYER_TESSELLATED_COMPACT_OUTLINED_FILL_U32_MAGIC
+            }
+            (CompactVertexFormat::Standard, true) => LAYER_TESSELLATED_PREPACKED_U16_MAGIC,
+            (CompactVertexFormat::Standard, false) => LAYER_TESSELLATED_PREPACKED_U32_MAGIC,
         }
     };
     if let Some(u16s) = prep.existing_u16() {
@@ -211,11 +235,7 @@ pub(super) fn encode_prepacked_layer_tessellated(
     let prep = PreparedPrepack::from_input(input.buffer, has_colors_or_paint, input.style_type);
     let paint_slice = input.paint_bytes.unwrap_or_default();
     let (magic, out_index_count, use_u16_usable) = pick_prepacked_index_plan(&prep);
-    let vert_stride = if prep.compact_extrusion {
-        8
-    } else {
-        std::mem::size_of::<GpuShaderVertex>()
-    };
+    let vert_stride = prep.compact.stride_bytes();
     let vert_bytes_len = prep.logical_vertex_count * vert_stride;
     let index_stride = if prep.existing_u16().is_some() || use_u16_usable.is_some() {
         2
@@ -312,11 +332,7 @@ pub(super) fn build_decoded_buffer(
         );
     }
 
-    let word_count = if format.compact_extrusion {
-        vertex_count.div_ceil(2)
-    } else {
-        vertex_count
-    };
+    let word_count = format.compact.word_count(vertex_count);
     let vert_bytes = vertex_count * format.vertex_stride();
     let mut gpu_vertices = vec![GpuShaderVertex::zeroed(); word_count];
     let logical_vertex_count = u32::try_from(vertex_count).unwrap_or(u32::MAX);
@@ -330,7 +346,7 @@ pub(super) fn build_decoded_buffer(
                     vertices: gpu_vertices,
                     indices_u16: Some(indices_u16),
                     indices_u32: None,
-                    compact_extrusion: format.compact_extrusion,
+                    compact_format: format.compact,
                     logical_vertex_count,
                 })
                 .with_shared_geometry_key(shared_geometry_key),
@@ -345,7 +361,7 @@ pub(super) fn build_decoded_buffer(
                     vertices: gpu_vertices,
                     indices_u16: None,
                     indices_u32: Some(indices),
-                    compact_extrusion: format.compact_extrusion,
+                    compact_format: format.compact,
                     logical_vertex_count,
                 })
                 .with_shared_geometry_key(shared_geometry_key),

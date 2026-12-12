@@ -27,7 +27,7 @@ fn enable_tracing() {
 /// Installs logging and panic reporting for each wasm instance.
 pub fn wasm_bindgen_start() {
     #[cfg(target_arch = "wasm32")]
-    maplibre::tcs::system::timings::register_wasm_clock(maplibre_perf_now_ms);
+    maplibre::schedule::system::timings::register_wasm_clock(maplibre_perf_now_ms);
     #[cfg(debug_assertions)]
     {
         console_log::init_with_level(log::Level::Info).ok();
@@ -41,4 +41,16 @@ pub fn wasm_bindgen_start() {
 
     #[cfg(feature = "trace")]
     enable_tracing();
+}
+
+/// Seeds a preloaded GET response body into the in-memory HTTP cache for this WASM worker.
+#[cfg_attr(feature = "renderer", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn seed_preloaded_asset(url: &str, bytes: &[u8]) {
+    maplibre::platform::http_client::cache::seed_memory_cache(url, bytes);
+}
+
+/// Seeds a single pre-decoded RGBA sprite image into this WASM worker's decoded sprite cache.
+#[cfg_attr(feature = "renderer", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn seed_preloaded_sprite_rgba(url: &str, width: u32, height: u32, rgba: Vec<u8>) -> bool {
+    maplibre::platform::http_client::cache::seed_decoded_rgba_memory(url, width, height, rgba)
 }

@@ -45,7 +45,16 @@ pub fn generate_minified_wgsl_blocking() -> BuildResult {
     let mut files = Vec::new();
     collect_wgsl_files(&src_dir, &mut files)?;
     files.sort();
+    let mut dirs: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
     let mut stdout = io::stdout().lock();
+    for dir in dirs {
+        writeln!(stdout, "cargo:rerun-if-changed={}", dir.display())?;
+    }
     for path in files {
         writeln!(stdout, "cargo:rerun-if-changed={}", path.display())?;
         let rel = path.strip_prefix(&src_dir)?;

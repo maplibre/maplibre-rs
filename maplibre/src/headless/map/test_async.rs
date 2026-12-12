@@ -86,7 +86,7 @@ pub(super) fn run_async_multi_thread<F: Future>(future: F) -> F::Output {
 }
 
 /// Yields control for one poll cycle using `std::future::poll_fn`.
-pub(super) async fn yield_once() {
+pub(crate) async fn yield_once() {
     let mut yielded = false;
     poll_fn(|cx| {
         if yielded {

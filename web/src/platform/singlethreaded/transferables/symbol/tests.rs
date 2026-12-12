@@ -91,10 +91,52 @@ fn parse_symbol_header_uses_total_len_and_roundtrips_bucket() {
     assert_eq!(bucket.coords, coords);
     assert_eq!(bucket.source_layer, "transportation_name");
     assert_eq!(bucket.style_layer_id, "road-label");
-    assert_eq!(bucket.buffer.buffer.vertices.len(), 4);
-    assert_eq!(bucket.buffer.buffer.indices.len(), 6);
+    assert_eq!(bucket.buffer.vertices.len(), 4);
+    assert_eq!(bucket.buffer.indices.len(), 6);
     assert_eq!(bucket.features.len(), 1);
     assert_eq!(bucket.features[0].str, "Amstel");
     assert_eq!(bucket.features[0].data.source_feature_index, Some(17));
     assert_eq!(bucket.atlas.as_ref().expect("atlas").size, [4, 1]);
+
+    // Alpha-only atlas roundtrips at 1 byte per pixel without RGBA expansion.
+    let alpha_coords = WorldTileCoords::from((13, 34, 6_u8.into()));
+    let alpha_atlas = Arc::new(SymbolAtlas::with_wasm_staging_format(
+        [4, 1],
+        vec![128; 4],
+        true,
+    ));
+    let alpha_msg = <FlatBufferTransferable as SymbolLayerTessellated>::build_from(
+        alpha_coords,
+        OverAlignedVertexBuffer::from_vecs(
+            vec![
+                ShaderSymbolVertex {
+                    a_pos_offset: [1, 2, 3, 4],
+                    a_data: [5, 6, 7, 8],
+                    a_pixel_and_height: [9, 10],
+                };
+                4
+            ],
+            vec![0_u32, 1, 2, 0, 2, 3],
+            6,
+        ),
+        Vec::new(),
+        Some(alpha_atlas),
+        Layer {
+            version: 2,
+            name: "place".to_owned(),
+            extent: Some(4096),
+            ..Default::default()
+        },
+        "place-label".to_owned(),
+    );
+    let alpha_js_buf = js_sys::Uint8Array::from(alpha_msg.data()).buffer();
+    let alpha_direct =
+        js_wire::decode_symbol_layer_from_js(&alpha_js_buf, 0, alpha_msg.data().len() as u32)
+            .expect("alpha-only direct decode");
+    assert!(alpha_direct.atlas.as_ref().expect("alpha atlas").alpha_only);
+    let alpha_bucket = SymbolLayerTessellated::to_bucket(alpha_msg);
+    let decoded_alpha = alpha_bucket.atlas.as_ref().expect("alpha atlas");
+    assert!(decoded_alpha.alpha_only);
+    assert_eq!(decoded_alpha.bytes_per_pixel(), 1);
+    assert_eq!(decoded_alpha.with_pixels(<[u8]>::len), 4);
 }

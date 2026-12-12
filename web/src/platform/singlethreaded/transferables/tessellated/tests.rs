@@ -78,7 +78,7 @@ fn layer_tessellated_preserves_all_shader_vertex_fields_and_feature_paint() {
     assert_eq!(*paint[0].properties, props);
 
     let bucket = transferable.to_bucket();
-    let output = bucket.buffer.buffer.vertices[0];
+    let output = bucket.buffer.vertices[0];
     assert_eq!(output.position, input.position);
     assert_eq!(output.normal, input.normal);
     assert_eq!(output.distance, input.distance);
@@ -309,8 +309,8 @@ fn prepacked_wire_round_trips_u16_odd_even_and_u32_dense_fallback() {
     assert!(odd_msg.take_feature_paint().is_some());
     assert_eq!(odd_msg.style_layer_id(), "road-primary");
     let odd_bucket = odd_msg.to_bucket();
-    assert!(odd_bucket.buffer.buffer.vertices.is_empty());
-    assert!(odd_bucket.buffer.buffer.indices.is_empty());
+    assert!(odd_bucket.buffer.vertices.is_empty());
+    assert!(odd_bucket.buffer.indices.is_empty());
     assert_eq!(odd_bucket.buffer.usable_indices, 3);
     assert_eq!(odd_bucket.buffer.vertex_count(), 3);
     assert_eq!(odd_bucket.buffer.cpu_index_len(), 4);
@@ -359,6 +359,62 @@ fn prepacked_wire_round_trips_u16_odd_even_and_u32_dense_fallback() {
         pre_dense.indices_u32.as_deref(),
         Some(&[0_u32, 65_536, 1, 2][..])
     );
-    assert!(dense_bucket.buffer.buffer.indices.is_empty());
+    assert!(dense_bucket.buffer.indices.is_empty());
     let _: GpuShaderVertex = pre_dense.vertices[0];
+}
+
+#[wasm_bindgen_test]
+fn prepacked_wire_roundtrips_compact_fill_with_poles_and_u16_indices() {
+    use maplibre::render::shaders::{
+        unpack_compact_fill_vertices, CompactVertexFormat, PoolVertex,
+    };
+
+    let coords = WorldTileCoords {
+        x: 0,
+        y: 0,
+        z: ZoomLevel::new(2),
+    };
+    let verts = vec![
+        ShaderVertex::new([-32768.0, 32767.0], [0.0, 0.0]),
+        ShaderVertex::new([0.0, 4096.0], [0.0, 0.0]),
+        ShaderVertex::new([32767.0, -32768.0], [0.0, 0.0]),
+        ShaderVertex::new([256.0, 512.0], [0.0, 0.0]),
+        ShaderVertex::new([1024.0, -128.0], [0.0, 0.0]),
+    ];
+    let mut expected = Vec::new();
+    <ShaderVertex as PoolVertex>::encode_vertices("fill", &verts, &mut expected);
+    let buf = OverAlignedVertexBuffer::from_iters(verts, [0_u32, 1, 2, 2, 3, 4], 6);
+    let msg = <FlatBufferTransferable as LayerTessellated>::build_from_with_paint_typed(
+        TessellatedLayerPayload {
+            coords,
+            buffer: buf,
+            feature_indices: Vec::new(),
+            feature_colors: Vec::new(),
+            feature_sort_keys: Vec::new(),
+            layer_data: Layer {
+                version: 2,
+                name: "water".into(),
+                ..Default::default()
+            },
+            style_layer_id: "water-fill".into(),
+            entries: Vec::new(),
+        },
+        "fill",
+        true,
+    );
+    let bucket = msg.to_bucket();
+    let pre = bucket
+        .buffer
+        .prepacked_gpu()
+        .expect("compact fill prepacked");
+    assert_eq!(pre.compact_format, CompactVertexFormat::Fill);
+    assert_eq!(pre.logical_vertex_count, 5);
+    assert_eq!(pre.vertices.len(), 2);
+    assert_eq!(
+        pre.indices_u16.as_deref(),
+        Some(&[0_u16, 1, 2, 2, 3, 4][..])
+    );
+    let mut unpacked = Vec::new();
+    unpack_compact_fill_vertices(&pre.vertices, 5, &mut unpacked);
+    assert_eq!(unpacked, expected);
 }

@@ -48,3 +48,15 @@ pub fn bind_worker_reply_port(port: Option<MessagePort>) {
 pub fn register_image_provider(namespace: &str, generation: &str, draw: Function) {
     web::register_image_provider(namespace, generation, draw);
 }
+
+/// Seeds a preloaded GET response body into the in-memory HTTP cache for this tile worker.
+#[wasm_bindgen]
+pub fn seed_preloaded_asset(url: &str, bytes: &[u8]) {
+    web::seed_preloaded_asset(url, bytes);
+}
+
+/// Seeds a single pre-decoded RGBA sprite image into this tile worker's decoded sprite cache.
+#[wasm_bindgen]
+pub fn seed_preloaded_sprite_rgba(url: &str, width: u32, height: u32, rgba: Vec<u8>) -> bool {
+    web::seed_preloaded_sprite_rgba(url, width, height, rgba)
+}

@@ -34,6 +34,10 @@ compile_error!("android works only on android.");
 
 /// Default `NativeActivity` entrypoint preserved for the Android Gradle demo application.
 #[cfg(target_os = "android")]
+#[expect(
+    unsafe_code,
+    reason = "Android NativeActivity entrypoint requires an unmangled C ABI symbol"
+)]
 #[unsafe(no_mangle)]
 pub fn android_main(app: maplibre_winit::android_activity::AndroidApp) {
     android_logger::init_once(
@@ -48,6 +52,10 @@ pub fn android_main(app: maplibre_winit::android_activity::AndroidApp) {
 }
 
 /// Legacy JNI smoke entrypoint preserved for `org.maplibre_rs.MapLibreRs.android_main()`.
+#[expect(
+    unsafe_code,
+    reason = "JNI entrypoint requires an unmangled C ABI symbol"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_maplibre_1rs_MapLibreRs_android_1main(
     _env: EnvUnowned,

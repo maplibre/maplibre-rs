@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Display 3D Mesh Buildings</title>
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #0b0e14;
+        }
+        #maplibre {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="maplibre"></canvas>
+    <script type="module">
+        import { startMapLibre } from 'maplibre-rs';
+
+        async function style() {
+            const style = await (await fetch('https://tiles.openfreemap.org/styles/bright')).json();
+            style.projection = { type: 'globe' };
+            style.center = [7.7501, 48.5818];
+            style.zoom = 16.5;
+            style.pitch = 58;
+            style.bearing = -32;
+
+            style.sources['strasbourg-mesh'] = {
+                type: 'vector',
+                tiles: [
+                    'https://maplibre.org/maplibre-rs/docs/book/examples/assets/strasbourg-mesh/{z}/{x}/{y}.mlt'
+                ],
+                minzoom: 15,
+                maxzoom: 15,
+                bounds: [7.746, 48.579, 7.753, 48.584],
+                attribution:
+                    '<a href="https://data.strasbourg.eu/explore/dataset/odata3d_maquette_2022/" target="_blank">' +
+                    '&copy; Ville et Eurom&eacute;tropole de Strasbourg &mdash; Maquette 3D 2022 (Licence Ouverte v2.0)</a>'
+            };
+
+            const labelLayer = style.layers.findIndex(
+                (layer) => layer.type === 'symbol' && layer.layout?.['text-field']
+            );
+            style.layers.splice(labelLayer < 0 ? style.layers.length : labelLayer, 0, {
+                id: 'strasbourg-lod2-mesh',
+                type: 'mesh',
+                source: 'strasbourg-mesh',
+                'source-layer': 'buildings',
+                minzoom: 14,
+                paint: {
+                    'mesh-color': [
+                        'case',
+                        ['>=', ['get', 'height'], 80], '#c98a73',
+                        ['==', ['get', 'part'], 'roof'], '#b85d43',
+                        '#e8dfd1'
+                    ],
+                    'mesh-opacity': 1
+                }
+            });
+            return style;
+        }
+
+        const map = await startMapLibre(undefined, undefined, JSON.stringify(await style()));
+        map.on('click', async (event) => {
+            const features = await map.queryRenderedFeatures(event.point, {
+                layers: ['strasbourg-lod2-mesh']
+            });
+            if (features[0]) {
+                console.log('Clicked building:', features[0].properties);
+            }
+        });
+    </script>
+</body>
+</html>

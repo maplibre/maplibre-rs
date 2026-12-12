@@ -81,6 +81,29 @@ export function checkCredentialedDeploys(workflows){
   }
 }
 
+// A job that invokes `cargo evidence` installs cargo-evidence first, and every workflow pins
+// the one version: a binary missing from a runner fails every pull request alike.
+export function checkEvidenceInstalls(workflows){
+  const pins=new Set();
+  for(const [name,text] of workflows){
+    for(const pin of text.matchAll(/\bcargo-evidence@([^\s"']+)/g))pins.add(pin[1]);
+    for(const [job,block] of jobBlocks(text)){
+      const use=block.search(/\bcargo evidence\b/);
+      if(use<0)continue;
+      const install=block.search(/^\s*name: \$\{\{ env\.CARGO_EVIDENCE \}\}$|^\s*name: cargo-evidence@/m);
+      if(install<0||install>use)throw Error(`${name} job ${job} must install cargo-evidence before running the evidence gate`);
+    }
+  }
+  if(pins.size>1)throw Error(`workflows pin cargo-evidence at several versions: ${[...pins].join(', ')}`);
+}
+// The cargo-install action builds binstall from source on some runners and downloads its
+// release on others; one version keeps every runner resolving crates the same way.
+export function checkBinstallPins(files){
+  for(const [name,text] of files){
+    const pins=new Set([...text.matchAll(/cargo-binstall@(\d[\w.-]*)|cargo-binstall\/releases\/download\/v(\d[\w.-]*)\//g)].map(match=>match[1]??match[2]));
+    if(pins.size>1)throw Error(`${name} pins cargo-binstall at several versions: ${[...pins].join(', ')}`);
+  }
+}
 async function loadAction(action){
   if(action.startsWith('./.github/')){
     if(action.includes('..'))throw Error('Invalid local action path');
@@ -105,9 +128,11 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
   checkConcurrency(files.map((name,index)=>[name,workflows[index]]));
   checkStackGating(files.map((name,index)=>[name,workflows[index]]));
   checkCredentialedDeploys(files.map((name,index)=>[name,workflows[index]]));
+  checkEvidenceInstalls(files.map((name,index)=>[name,workflows[index]]));
   const actionsDirectory=new URL('../.github/actions/',import.meta.url);
   const local=await Promise.all((await readdir(actionsDirectory)).map(async name=>[`actions/${name}`,await readFile(new URL(`${name}/action.yml`,actionsDirectory),'utf8')]));
   checkLockedInstalls([...files.map((name,index)=>[name,workflows[index]]),...local]);
+  checkBinstallPins([...files.map((name,index)=>[name,workflows[index]]),...local]);
   const actions=await checkActions(workflows,loadAction);
   console.log(`Verified ${actions.length} direct and transitive actions: Node.js 24, composite, or Docker.`);
 }

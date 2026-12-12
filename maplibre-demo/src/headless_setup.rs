@@ -16,11 +16,9 @@ use maplibre::{
     },
     platform::native_http_client,
     plugin::Plugin,
-    render::{
-        settings::{BufferPoolSizes, Msaa, RendererSettings},
-        RenderPlugin,
-    },
+    render::settings::{BufferPoolSizes, Msaa, RendererSettings},
     style::{source::Source, Style},
+    RenderPlugin,
 };
 
 pub fn style_has_vector(style: &Style) -> bool {
@@ -74,6 +72,9 @@ pub fn headless_plugins(
         plugins.push(Box::<
             maplibre::sdf::SdfPlugin<maplibre::vector::DefaultVectorTransferables>,
         >::default());
+        plugins.push(Box::<
+            maplibre::mesh::MeshPlugin<maplibre::vector::DefaultVectorTransferables>,
+        >::default());
         plugins.push(Box::new(maplibre::heatmap::HeatmapPlugin));
     }
     if has_raster {
@@ -84,7 +85,7 @@ pub fn headless_plugins(
     }
     if style.terrain.is_some() {
         plugins.push(Box::<
-            maplibre::terrain::TerrainPlugin<maplibre::terrain::DefaultDemTransferables>,
+            maplibre::map::TerrainPlugin<maplibre::terrain::DefaultDemTransferables>,
         >::default());
     }
     plugins
