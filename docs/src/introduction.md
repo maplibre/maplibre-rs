@@ -2,7 +2,10 @@
 
 # Introduction
 
-maplibre-rs is a portable and performant vector maps renderer. 
+maplibre-rs is a portable and performant vector and raster maps renderer.
+
+Its API documentation is published
+[alongside this book](https://maplibre.org/maplibre-rs/docs/api/maplibre/).
 
 
 ## Name

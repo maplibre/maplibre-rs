@@ -1,0 +1,111 @@
+// The terrain surface of one tile: its uniforms, DEM decoding and the heights its mesh is
+// drawn at. A stage that includes it declares `terrain_tile` and `dem_texture` at the bind
+// group its pipeline gives the terrain tile, so this part is checked only where included.
+
+struct TerrainTileUniforms {
+    transform: mat4x4<f32>,
+    globe_transform: mat4x4<f32>,
+    globe_origin: vec4<f32>,
+    dem_matrix: mat4x4<f32>,
+    drape_matrix: mat4x4<f32>,
+    tile_mercator_coords: vec4<f32>,
+    dem_unpack: vec4<f32>,
+    dem_dim: f32,
+    exaggeration: f32,
+    skirt_length: f32,
+    relief_strength: f32,
+    fog_color: vec4<f32>,
+    horizon_color: vec4<f32>,
+    fog_range: vec4<f32>,
+    fog_opacity: vec4<f32>,
+    surface_color: vec4<f32>,
+    fog_position: vec4<f32>,
+    daylight: vec4<f32>,
+    twilight: vec4<f32>,
+    moonlight: vec4<f32>,
+    procedural_relief: vec4<f32>,
+    procedural_grid: vec4<f32>,
+    edge_index: vec4<u32>,
+};
+
+const TERRAIN_EXTENT: f32 = 4096.0;
+
+// Decodes one DEM sample; the border texels stand in beyond the tile edges.
+fn dem_sample(texel: vec2<i32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(dem_texture)) - vec2<i32>(1, 1);
+    let rgb = textureLoad(dem_texture, clamp(texel, vec2<i32>(0, 0), last), 0).rgb * 255.0;
+    return dot(rgb, terrain_tile.dem_unpack.xyz) - terrain_tile.dem_unpack.w;
+}
+
+// Bilinear elevation in metres at a tile position, read from the DEM tile this tile falls in.
+fn terrain_height_gradient(position: vec2<f32>) -> vec3<f32> {
+    // The two border texels shift the index by two; a sample sits at its texel's integer coordinate,
+    // as in GL JS.
+    let coord = (terrain_tile.dem_matrix * vec4<f32>(position, 0.0, 1.0)).xy * terrain_tile.dem_dim + 2.0;
+    let f = fract(coord);
+    let corner = vec2<i32>(floor(coord));
+    let a = dem_sample(corner);
+    let b = dem_sample(corner + vec2<i32>(1, 0));
+    let c = dem_sample(corner + vec2<i32>(0, 1));
+    let d = dem_sample(corner + vec2<i32>(1, 1));
+    let units = terrain_tile.dem_matrix[0][0] * terrain_tile.dem_dim;
+    return vec3<f32>(mix(mix(a,b,f.x), mix(c,d,f.x), f.y),
+        mix(b-a,d-c,f.y)*units, mix(c-a,d-b,f.x)*units) * terrain_tile.exaggeration;
+}
+fn terrain_elevation(position: vec2<f32>) -> f32 { return terrain_height_gradient(position).x; }
+
+// Edge samples follow the coarsest touching mesh, so refinement never opens a crack.
+fn edge_height(t: f32, edge: u32) -> f32 {
+    let edge_idx = terrain_tile.edge_index.x;
+    let i = u32(clamp(round(t / 32.0), 0.0, 128.0));
+    return textureLoad(edge_heights, vec2<u32>(i, edge_idx), 0)[edge] * terrain_tile.exaggeration;
+}
+
+fn stitched_elevation(position: vec2<f32>, height: f32) -> f32 {
+    if terrain_tile.edge_index.x >= textureDimensions(edge_heights).y { return height; }
+    let p = clamp(position, vec2<f32>(0.0), vec2<f32>(TERRAIN_EXTENT));
+    let w = 1.0 - smoothstep(vec4<f32>(0.0), vec4<f32>(64.0),
+        vec4<f32>(p.y, TERRAIN_EXTENT - p.y, p.x, TERRAIN_EXTENT - p.x));
+    if all(w == vec4<f32>(0.0)) { return height; }
+    let delta = vec4<f32>(
+        edge_height(p.x, 0u) - terrain_elevation(vec2<f32>(p.x, 0.0)),
+        edge_height(p.x, 1u) - terrain_elevation(vec2<f32>(p.x, TERRAIN_EXTENT)),
+        edge_height(p.y, 2u) - terrain_elevation(vec2<f32>(0.0, p.y)),
+        edge_height(p.y, 3u) - terrain_elevation(vec2<f32>(TERRAIN_EXTENT, p.y)));
+    let corner = vec4<f32>(
+        edge_height(0.0, 0u) - terrain_elevation(vec2<f32>(0.0, 0.0)),
+        edge_height(TERRAIN_EXTENT, 0u) - terrain_elevation(vec2<f32>(TERRAIN_EXTENT, 0.0)),
+        edge_height(0.0, 1u) - terrain_elevation(vec2<f32>(0.0, TERRAIN_EXTENT)),
+        edge_height(TERRAIN_EXTENT, 1u) - terrain_elevation(vec2<f32>(TERRAIN_EXTENT)));
+    return height + dot(w, delta) - dot(corner, vec4<f32>(w.x*w.z, w.x*w.w, w.y*w.z, w.y*w.w));
+}
+
+// Cells per tile edge of the terrain mesh, `TERRAIN_MESH_SIZE`.
+const TERRAIN_MESH_CELLS: f32 = 128.0;
+
+// The height of a mesh vertex at a tile position, as the terrain vertex shader lifts it.
+fn terrain_vertex_elevation(position: vec2<f32>) -> f32 {
+    return stitched_elevation(position, terrain_elevation(position));
+}
+
+// The height of the drawn mesh at a tile position, and its slope in metres per tile unit along
+// x and y: planar between the vertices of the two triangles each cell is split into along its
+// top-left to bottom-right diagonal.
+fn terrain_mesh_height_gradient(position: vec2<f32>) -> vec3<f32> {
+    let cell = TERRAIN_EXTENT / TERRAIN_MESH_CELLS;
+    let grid = clamp(position, vec2<f32>(0.0), vec2<f32>(TERRAIN_EXTENT)) / cell;
+    let corner = min(floor(grid), vec2<f32>(TERRAIN_MESH_CELLS - 1.0));
+    let f = grid - corner;
+    let origin = corner * cell;
+    let top_left = terrain_vertex_elevation(origin);
+    let bottom_right = terrain_vertex_elevation(origin + vec2<f32>(cell));
+    var slope: vec2<f32>;
+    if f.y >= f.x {
+        let bottom_left = terrain_vertex_elevation(origin + vec2<f32>(0.0, cell));
+        slope = vec2<f32>(bottom_right - bottom_left, bottom_left - top_left);
+    } else {
+        let top_right = terrain_vertex_elevation(origin + vec2<f32>(cell, 0.0));
+        slope = vec2<f32>(top_right - top_left, bottom_right - top_right);
+    }
+    return vec3<f32>(top_left + dot(f, slope), slope / cell);
+}

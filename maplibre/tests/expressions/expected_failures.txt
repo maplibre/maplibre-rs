@@ -1,0 +1,60 @@
+# Ratcheted map of exact <group>/<case> IDs expected not to pass, tab-separated with an explicit reason.
+collator/accent-equals-de	Unicode search collation accent equivalence not yet implemented
+collator/comparison-number-error	Collator strict non-string comparison error not yet enforced
+collator/equals-non-string-error	Collator strict non-string equality error not yet enforced
+collator/variable-gt	Unicode collation locale ordering difference
+collator/variable-lteq	Unicode collation locale ordering difference
+distance/basic	MVT 16-bit snapping vs exact geodesic distance
+distance/from-line/to-point-on-line	MVT 16-bit snapping vs exact geodesic distance
+distance/from-line/to-point-on-line-middle	MVT 16-bit snapping vs exact geodesic distance
+distance/from-point/to-line-through-point-horizontal	MVT 16-bit snapping vs exact geodesic distance
+distance/from-point/to-line-through-point-vertical	MVT 16-bit snapping vs exact geodesic distance
+distance/from-point/to-point-different-location	MVT 16-bit snapping vs exact geodesic distance
+distance/from-point/to-point-same-location	MVT 16-bit snapping vs exact geodesic distance
+distance/from-point/to-polygon-hole	MVT 16-bit snapping vs exact geodesic distance
+distance/from-simple-polygon/to-point-on-edge	MVT 16-bit snapping vs exact geodesic distance
+feature-state/expression-arg	feature-state dynamic expression key not yet implemented
+interpolate-oklab/linear-color	CSS Color 4 oklab interpolation not yet implemented
+interpolate-oklab/linear-color-array	CSS Color 4 oklab colorArray interpolation not yet implemented
+interpolate-oklab/outside-srgb	CSS Color 4 oklab interpolation not yet implemented
+interpolate-oklab/premultiplied-alpha	CSS Color 4 oklab interpolation not yet implemented
+interpolate-oklab/uninterpolable-output/number	CSS Color 4 oklab interpolation not yet implemented
+interpolate-oklch/linear-color	CSS Color 4 oklch interpolation not yet implemented
+interpolate-oklch/linear-color-array	CSS Color 4 oklch colorArray interpolation not yet implemented
+interpolate-oklch/missing-hue	CSS Color 4 oklch interpolation not yet implemented
+interpolate-oklch/outside-srgb	CSS Color 4 oklch interpolation not yet implemented
+interpolate-oklch/premultiplied-alpha	CSS Color 4 oklch interpolation not yet implemented
+interpolate-oklch/shorter-hue	CSS Color 4 oklch interpolation not yet implemented
+interpolate-oklch/uninterpolable-output/number	CSS Color 4 oklch interpolation not yet implemented
+join/numbers	join coerces numeric elements rather than rejecting them
+legacy/exponential/color-oklab	CSS Color 4 oklab legacy function interpolation not yet implemented
+legacy/exponential/color-oklch	CSS Color 4 oklch legacy function interpolation not yet implemented
+legacy/exponential/composite-color-oklab	CSS Color 4 oklab legacy function interpolation not yet implemented
+legacy/exponential/composite-color-oklch	CSS Color 4 oklch legacy function interpolation not yet implemented
+number-format/currency-and-unit	number-format unit option not yet implemented
+number-format/unit	number-format unit option not yet implemented
+parse/empty	parse_property wraps non-operator arrays as literal arrays
+parse/non-string	parse_property wraps non-operator arrays as literal arrays
+pitch/property-unsupported	pitch expression not yet supported
+semiliteral/at	semiliteral operator not yet implemented
+semiliteral/directional-offset	semiliteral operator not yet implemented
+semiliteral/empty	semiliteral operator not yet implemented
+semiliteral/empty-array	semiliteral operator not yet implemented
+semiliteral/extra-arg	semiliteral operator not yet implemented
+semiliteral/get-offset-components	semiliteral operator not yet implemented
+semiliteral/invalid-child	semiliteral operator not yet implemented
+semiliteral/mixed-expressions	semiliteral operator not yet implemented
+semiliteral/mixed-primitives	semiliteral operator not yet implemented
+semiliteral/number-array	semiliteral operator not yet implemented
+semiliteral/scale-offset	semiliteral operator not yet implemented
+semiliteral/string	semiliteral operator not yet implemented
+semiliteral/string-array	semiliteral operator not yet implemented
+semiliteral/text-offset	semiliteral operator not yet implemented
+semiliteral/text-offset-dynamic	semiliteral operator not yet implemented
+semiliteral/text-variable-anchor-offset	semiliteral operator not yet implemented
+to-color/display-p3	CSS Color 4 display-p3 parsing not yet implemented
+to-color/oklab	CSS Color 4 oklab parsing not yet implemented
+to-color/oklch	CSS Color 4 oklch parsing not yet implemented
+unknown/prototype-member	parse_property wraps non-operator arrays as literal arrays
+within/meridian-issue-point-1	antimeridian crossing not yet handled in within
+within/meridian-issue-point-2	antimeridian crossing not yet handled in within

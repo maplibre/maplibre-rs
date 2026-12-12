@@ -3,6 +3,9 @@ include "basic.fbs";
 struct FlatShaderVertex {
     position: [float:2];
     normal: [float:2];
+    elevation: float;
+    edge_distance: float;
+    corner_code: float;
 }
 
 table FlatLayerTessellated {
@@ -17,6 +20,11 @@ table FlatLayerTessellated {
     style_layer_id: string;
     // Per-feature RGBA colors (4 floats per feature, flattened).
     feature_colors: [float];
+    vertex_distances: [float];
+    // Per-feature `circle-sort-key` values, in feature order; empty without one.
+    feature_sort_keys: [float];
+    // Compact wire-encoded `BucketFeatureEntry` table for in-place paint and `feature-state` updates.
+    feature_paint: [ubyte];
 }
 
 root_type FlatLayerTessellated;

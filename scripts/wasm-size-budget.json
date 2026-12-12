@@ -1,0 +1,59 @@
+{
+  "tolerance": 0.03,
+  "variants": {
+    "webgpu": {
+      "artifacts": {
+        "assets/maplibre_bg.wasm": {
+          "rawBytes": 3357869,
+          "gzipBytes": 1201209
+        },
+        "assets/maplibre_tile_worker_bg.wasm": {
+          "rawBytes": 2340099,
+          "gzipBytes": 882245
+        },
+        "module.js": {
+          "rawBytes": 216600,
+          "gzipBytes": 63114
+        }
+      },
+      "totalRawBytes": 5914568,
+      "totalGzipBytes": 2146568
+    },
+    "webgl": {
+      "artifacts": {
+        "assets/maplibre_bg.wasm": {
+          "rawBytes": 4738565,
+          "gzipBytes": 1730715
+        },
+        "assets/maplibre_tile_worker_bg.wasm": {
+          "rawBytes": 2340099,
+          "gzipBytes": 882245
+        },
+        "module.js": {
+          "rawBytes": 198653,
+          "gzipBytes": 52204
+        }
+      },
+      "totalRawBytes": 7277317,
+      "totalGzipBytes": 2665164
+    },
+    "webgl-mt": {
+      "artifacts": {
+        "assets/maplibre_bg.wasm": {
+          "rawBytes": 5722387,
+          "gzipBytes": 2188577
+        },
+        "assets/maplibre_tile_worker_bg.wasm": {
+          "rawBytes": 8,
+          "gzipBytes": 28
+        },
+        "module.js": {
+          "rawBytes": 183314,
+          "gzipBytes": 48585
+        }
+      },
+      "totalRawBytes": 5905709,
+      "totalGzipBytes": 2237190
+    }
+  }
+}

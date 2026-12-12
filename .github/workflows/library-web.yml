@@ -26,7 +26,7 @@ jobs:
     name: Build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
         uses: ./.github/actions/setup
         with:
@@ -42,10 +42,15 @@ jobs:
         # We want a specific, as Cargo uses a pinned version of wasm-bindgen as dependency of the web crate
         with:
           # Update version in flake.nix and Cargo.toml
-          name: wasm-bindgen-cli@0.2.126
+          name: wasm-bindgen-cli@0.2.130
       - name: Build lib
         shell: bash
         run: just web-lib build --release ${{ inputs.webgl && '--webgl' || '' }} ${{ inputs.multithreaded && '--multithreaded' || '' }}
+      - name: Check WASM size budget
+        shell: bash
+        run: |
+          variant="${{ inputs.webgl && 'webgl' || 'webgpu' }}${{ inputs.multithreaded && '-mt' || '' }}"
+          node scripts/check-wasm-size.mjs --variant "$variant"
       - name: Build demo
         shell: bash
         run: just web-demo build
@@ -54,8 +59,10 @@ jobs:
         run: just nightly-check web wasm32-unknown-unknown ${{ inputs.webgl && 'web-webgl' || '""' }}
       - name: Test
         shell: bash
-        run: just web-test "web-webgl"
-      - uses: actions/upload-artifact@v4
+        # Chrome draws WebGL in software (SwiftShader, set in web/webdriver.json), since the
+        # runner has no GPU; the runner's chromedriver matches its Chrome.
+        run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" just web-test "web-webgl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.name }}
           path: web/demo/dist/
@@ -65,9 +72,12 @@ jobs:
     if: inputs.deploy
     name: Deploy
     runs-on: ubuntu-22.04
+    env:
+      # A fork without the Cloudflare credentials builds the demo but publishes nothing.
+      CAN_DEPLOY: ${{ secrets.CF_API_TOKEN != '' && secrets.CF_ACCOUNT_ID != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.name }}
           path: demo
@@ -78,7 +88,12 @@ jobs:
           echo "/*
             Cross-Origin-Opener-Policy: same-origin
             Cross-Origin-Embedder-Policy: require-corp" > demo/_headers
+      - name: Skip without credentials
+        if: env.CAN_DEPLOY != 'true'
+        shell: bash
+        run: echo "::notice::No Cloudflare credentials; ${{ inputs.name }} is built but not published."
       - name: Deploy
+        if: env.CAN_DEPLOY == 'true'
         uses: ./.github/actions/cloudflare-deploy
         with:
           project: ${{ inputs.name }}

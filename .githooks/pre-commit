@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+set -eu
+if command -v cargo-evidence >/dev/null 2>&1 && cargo evidence gate --help >/dev/null 2>&1; then
+    cargo evidence gate --format=jsonl
+else
+    python3 scripts/check-evidence-gate.py --format=jsonl
+fi
